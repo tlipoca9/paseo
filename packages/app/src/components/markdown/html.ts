@@ -1,5 +1,7 @@
 import { Parser } from "htmlparser2";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTable } from "micromark-extension-gfm-table";
 import { decodeString } from "micromark-util-decode-string";
 import type { Nodes } from "mdast";
 
@@ -33,13 +35,25 @@ const EMPHASIS: Readonly<Record<string, string>> = { b: "**", strong: "**", i: "
 /** Convert comment HTML to Markdown while preserving the original spelling of code. */
 export function normalizeMarkdownHtml(source: string): string {
   if (!source.includes("<")) return source;
-  const htmlRanges: { start: number; end: number }[] = [];
-  function findHtml(node: Nodes) {
+  const htmlRanges: { start: number; end: number; inTable: boolean }[] = [];
+  function findHtml(node: Nodes, inTable = false) {
     if (node.type === "html" && node.position) {
-      htmlRanges.push({ start: node.position.start.offset!, end: node.position.end.offset! });
-    } else if ("children" in node) node.children.forEach(findHtml);
+      htmlRanges.push({
+        start: node.position.start.offset!,
+        end: node.position.end.offset!,
+        inTable,
+      });
+    } else if ("children" in node) {
+      const nextInTable = inTable || node.type === "table";
+      node.children.forEach((child) => findHtml(child, nextInTable));
+    }
   }
-  findHtml(fromMarkdown(source));
+  findHtml(
+    fromMarkdown(source, {
+      extensions: [gfmTable()],
+      mdastExtensions: [gfmTableFromMarkdown()],
+    }),
+  );
   const codeRanges: { start: number; end: number }[] = [];
   // Disable HTML parsing so code inside <details> remains visible to the Markdown parser.
   const tree = fromMarkdown(source, {
@@ -55,7 +69,7 @@ export function normalizeMarkdownHtml(source: string): string {
   protectCode(tree);
   const links: (string | undefined)[] = [];
   let previousTag: { name: string; end: number } | null = null;
-  const convert = (raw: string, offset: number): string => {
+  const convert = (raw: string, offset: number, inTable: boolean): string => {
     if (codeRanges.some(({ start, end }) => offset >= start && offset < end)) return raw;
     if (raw.startsWith("<!--")) return "";
     const summary = /^<summary\b[^>]*>([\s\S]*?)<\/summary\s*>$/i.exec(raw);
@@ -66,7 +80,7 @@ export function normalizeMarkdownHtml(source: string): string {
       const inline = fromMarkdown(title)
         .children.map(({ position }) => title.slice(position!.start.offset!, position!.end.offset!))
         .join(" ");
-      return `**${inline}**\n\n`;
+      return inTable ? `**${inline}** ` : `**${inline}**\n\n`;
     }
     const code = /^<code\b[^>]*>([\s\S]*?)<\/code\s*>$/i.exec(raw);
     if (code)
@@ -84,7 +98,15 @@ export function normalizeMarkdownHtml(source: string): string {
       : /^\s*$/.test(source.slice(0, offset));
     previousTag = { name, end: offset + raw.length };
     if (EMPHASIS[name]) return EMPHASIS[name];
-    const boundary = layoutBoundary(name, source, raw, offset, closing, startsAfterBoundary);
+    const boundary = layoutBoundary(
+      name,
+      source,
+      raw,
+      offset,
+      closing,
+      startsAfterBoundary,
+      inTable,
+    );
     if (boundary !== null) return boundary;
     if (name === "a") return markdownAnchor(raw, closing, links);
     if (name === "img" && !closing) {
@@ -104,7 +126,7 @@ export function normalizeMarkdownHtml(source: string): string {
     const end = paired ? Math.max(range.end, range.start + paired[0].length) : range.end;
     result += source
       .slice(range.start, end)
-      .replace(HTML, (raw, offset) => convert(raw, range.start + offset));
+      .replace(HTML, (raw, offset) => convert(raw, range.start + offset, range.inTable));
     cursor = end;
   }
   return result + source.slice(cursor);
@@ -148,6 +170,7 @@ function blockBoundary(
   offset: number,
   closing: boolean,
   startsAfterBoundary: boolean,
+  inTable: boolean,
 ): string {
   if (closing) {
     const following = source.slice(offset + raw.length);
@@ -157,7 +180,7 @@ function blockBoundary(
   } else if (startsAfterBoundary) {
     return "";
   }
-  return "\n\n";
+  return inTable ? " " : "\n\n";
 }
 
 function layoutBoundary(
@@ -167,12 +190,18 @@ function layoutBoundary(
   offset: number,
   closing: boolean,
   startsAfterBoundary: boolean,
+  inTable: boolean,
 ): string | null {
-  if (name === "br") return closing ? "" : "  \n";
-  if (name === "summary") return closing ? "**\n\n" : "**";
+  if (name === "br") return closing ? "" : inTable ? " " : "  \n";
+  if (name === "summary") return closing ? (inTable ? "** " : "**\n\n") : "**";
   if (name === "details")
-    return (closing ? offset + raw.length === source.length : offset === 0) ? "" : "\n\n";
-  if (BLOCK_TAGS.has(name)) return blockBoundary(source, raw, offset, closing, startsAfterBoundary);
+    return (closing ? offset + raw.length === source.length : offset === 0)
+      ? ""
+      : inTable
+        ? " "
+        : "\n\n";
+  if (BLOCK_TAGS.has(name))
+    return blockBoundary(source, raw, offset, closing, startsAfterBoundary, inTable);
   if ((name === "td" || name === "th") && closing)
     return /^<t[dh]\b/i.test(source.slice(offset + raw.length)) ? " " : "";
   return null;

@@ -882,6 +882,23 @@ it("keeps paragraph, heading and table-row boundaries when stripping HTML", () =
   expect(rendered).toBe("First\n\nSecond  \nline\n\nHeading\n\nA B\n\nC D");
 });
 
+it("keeps GFM pipe tables intact when cells contain <br> or block HTML tags", async () => {
+  const source = [
+    "| Dir | Size | Notes |",
+    "| --- | --- | --- |",
+    "| `ags_ops/` | 26 files | **Core**:<br>• `core/`<br/>• `providers/` |",
+    "| `scripts/` | 15 files | <div>Line 1</div><p>Line 2</p> |",
+    "| `tests/` | 18 files | Plain row |",
+  ].join("\n");
+  const rendered = prepareMarkdownSource(source).render();
+  expect(rendered.split("\n")).toHaveLength(5);
+  expect(rendered).toContain("| `ags_ops/` | 26 files | **Core**: • `core/` • `providers/` |");
+  const tree = await parseMarkdown(rendered, { hardSoftBreaks: true, latexMath: false });
+  expect(tree.children?.map((node) => node.type)).toEqual(["Table"]);
+  const body = tree.children?.[0]?.children?.find((node) => node.type === "TableBody");
+  expect(body?.children).toHaveLength(3);
+});
+
 it("normalizes images following HTML code in the same HTML block", () => {
   const prepared = prepareMarkdownSource('<code>\nx\n</code>\n<img src="shot.png">');
   expect(prepared.images.map((image) => image.source)).toEqual(["shot.png"]);
