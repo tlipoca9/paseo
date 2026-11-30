@@ -216,8 +216,12 @@ describe("CursorACPAgentClient session start", () => {
     config: Partial<AgentSessionConfig>,
     session: {
       currentModelId: string;
+      availableModels?: Array<{ modelId: string; name: string; description: string | null }>;
       configOptions: SessionConfigOption[];
+      unstableSetSessionModel?: ReturnType<typeof vi.fn>;
       setSessionConfigOption?: (request: {
+        sessionId: string;
+        configId: string;
         value: string;
       }) => Promise<{ configOptions: SessionConfigOption[] }>;
     } = { currentModelId: "kimi-k3", configOptions: KIMI_K3_CONFIG_OPTIONS },
@@ -232,7 +236,7 @@ describe("CursorACPAgentClient session start", () => {
               sessionId: "session-1",
               models: {
                 currentModelId: session.currentModelId,
-                availableModels: [
+                availableModels: session.availableModels ?? [
                   { modelId: "composer-2.5", name: "Composer 2.5", description: null },
                   { modelId: "kimi-k3", name: "Kimi K3", description: null },
                 ],
@@ -240,7 +244,8 @@ describe("CursorACPAgentClient session start", () => {
               configOptions: session.configOptions,
             }),
             // cursor-agent switches the model without returning refreshed config options.
-            unstable_setSessionModel: vi.fn().mockResolvedValue(undefined),
+            unstable_setSessionModel:
+              session.unstableSetSessionModel ?? vi.fn().mockResolvedValue(undefined),
             setSessionConfigOption:
               session.setSessionConfigOption ??
               vi.fn().mockResolvedValue({ configOptions: session.configOptions }),
@@ -403,6 +408,262 @@ describe("CursorACPAgentClient session start", () => {
     );
 
     await expect(session.initializeNewSession()).rejects.toThrow("Invalid params");
+  });
+
+  function parameterizedCursorModels() {
+    const availableModels = [
+      { modelId: "gpt-5.4-mini", name: "GPT-5.4 Mini", description: null },
+      { modelId: "gemini-4-neon", name: "Gemini 4 Neon", description: null },
+      { modelId: "composer-2.5", name: "Composer 2.5", description: null },
+    ];
+    const modelOption = (currentValue: string): SessionConfigOption => ({
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue,
+      options: availableModels.map((model) => ({ value: model.modelId, name: model.name })),
+    });
+    const reasoningOption = (currentValue: string): SessionConfigOption => ({
+      id: "reasoning",
+      name: "Reasoning",
+      category: "thought_level",
+      type: "select",
+      currentValue,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra High" },
+      ],
+    });
+    const reasoningEffortOption = (currentValue: string): SessionConfigOption => ({
+      id: "reasoning_effort",
+      name: "Effort",
+      category: "thought_level",
+      type: "select",
+      currentValue,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra High" },
+      ],
+    });
+    return { availableModels, modelOption, reasoningOption, reasoningEffortOption };
+  }
+
+  test("switches models via session/set_config_option so thought_level uses the new model's configId", async () => {
+    // Cursor's gpt-5.4-mini uses configId `reasoning`, whereas gemini-4-neon uses `reasoning_effort`.
+    // Switching via setSessionConfigOption refreshes configOptions before setThinkingOption runs.
+    const { availableModels, modelOption, reasoningOption, reasoningEffortOption } =
+      parameterizedCursorModels();
+    let activeModel = "gpt-5.4-mini";
+    let neonEffort = "high";
+    const unstableSetSessionModel = vi.fn().mockResolvedValue(undefined);
+    const setSessionConfigOption = vi.fn(
+      async (request: { sessionId: string; configId: string; value: string }) => {
+        if (request.configId === "model") {
+          activeModel = request.value;
+          if (activeModel === "gemini-4-neon") {
+            return {
+              configOptions: [modelOption("gemini-4-neon"), reasoningEffortOption(neonEffort)],
+            };
+          }
+          if (activeModel === "composer-2.5") {
+            return { configOptions: [modelOption("composer-2.5"), fastConfigOption("false")] };
+          }
+          return { configOptions: [modelOption("gpt-5.4-mini"), reasoningOption("medium")] };
+        }
+        if (activeModel === "gemini-4-neon" && request.configId === "reasoning_effort") {
+          neonEffort = request.value;
+          return {
+            configOptions: [modelOption("gemini-4-neon"), reasoningEffortOption(neonEffort)],
+          };
+        }
+        throw Object.assign(new Error("Invalid params"), {
+          code: -32602,
+          data: { message: `Unknown model config option: ${request.configId}` },
+        });
+      },
+    );
+
+    const session = createCursorSession(
+      { model: "gemini-4-neon", thinkingOptionId: "xhigh" },
+      {
+        currentModelId: "gpt-5.4-mini",
+        availableModels,
+        configOptions: [modelOption("gpt-5.4-mini"), reasoningOption("medium")],
+        unstableSetSessionModel,
+        setSessionConfigOption,
+      },
+    );
+
+    await session.initializeNewSession();
+
+    expect(unstableSetSessionModel).not.toHaveBeenCalled();
+    expect(setSessionConfigOption).toHaveBeenNthCalledWith(1, {
+      sessionId: "session-1",
+      configId: "model",
+      value: "gemini-4-neon",
+    });
+    expect(setSessionConfigOption).toHaveBeenNthCalledWith(2, {
+      sessionId: "session-1",
+      configId: "reasoning_effort",
+      value: "xhigh",
+    });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      model: "gemini-4-neon",
+      thinkingOptionId: "xhigh",
+    });
+  });
+
+  test("re-applies configured thinking level when the switched-to model defaults to another value", async () => {
+    // Startup model defaults to `medium`, target model defaults to `xhigh`, and user asked for `medium`.
+    const { availableModels, modelOption, reasoningOption, reasoningEffortOption } =
+      parameterizedCursorModels();
+    const setSessionConfigOption = vi.fn(
+      async (request: { sessionId: string; configId: string; value: string }) => {
+        if (request.configId === "model") {
+          return { configOptions: [modelOption("gemini-4-neon"), reasoningEffortOption("xhigh")] };
+        }
+        return {
+          configOptions: [modelOption("gemini-4-neon"), reasoningEffortOption(request.value)],
+        };
+      },
+    );
+
+    const session = createCursorSession(
+      { model: "gemini-4-neon", thinkingOptionId: "medium" },
+      {
+        currentModelId: "gpt-5.4-mini",
+        availableModels,
+        configOptions: [modelOption("gpt-5.4-mini"), reasoningOption("medium")],
+        setSessionConfigOption,
+      },
+    );
+
+    await session.initializeNewSession();
+
+    expect(setSessionConfigOption).toHaveBeenNthCalledWith(1, {
+      sessionId: "session-1",
+      configId: "model",
+      value: "gemini-4-neon",
+    });
+    expect(setSessionConfigOption).toHaveBeenNthCalledWith(2, {
+      sessionId: "session-1",
+      configId: "reasoning_effort",
+      value: "medium",
+    });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      model: "gemini-4-neon",
+      thinkingOptionId: "medium",
+    });
+  });
+
+  test("starts cleanly when switching to a model that drops thought_level while a thinking option is configured", async () => {
+    const { availableModels, modelOption, reasoningOption } = parameterizedCursorModels();
+    const warn = captureWarnings();
+    const setSessionConfigOption = vi.fn(async () => ({
+      configOptions: [modelOption("composer-2.5"), fastConfigOption("false")],
+    }));
+
+    const session = createCursorSession(
+      { model: "composer-2.5", thinkingOptionId: "medium" },
+      {
+        currentModelId: "gpt-5.4-mini",
+        availableModels,
+        configOptions: [modelOption("gpt-5.4-mini"), reasoningOption("medium")],
+        setSessionConfigOption,
+      },
+      warn.logger,
+    );
+
+    await session.initializeNewSession();
+
+    expect(setSessionConfigOption).toHaveBeenCalledTimes(1);
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      model: "composer-2.5",
+      thinkingOptionId: null,
+    });
+    expect(warn.messages()).toContain(
+      "acp cannot apply ACP thinking option 'medium' to the current model; keeping the provider default",
+    );
+  });
+
+  test("uses refreshed thought_level configId on live setThinkingOption after live setModel", async () => {
+    const { availableModels, modelOption, reasoningOption, reasoningEffortOption } =
+      parameterizedCursorModels();
+    const setSessionConfigOption = vi.fn(
+      async (request: { sessionId: string; configId: string; value: string }) => {
+        if (request.configId === "model" && request.value === "gemini-4-neon") {
+          return { configOptions: [modelOption("gemini-4-neon"), reasoningEffortOption("high")] };
+        }
+        if (request.configId === "reasoning_effort") {
+          return {
+            configOptions: [modelOption("gemini-4-neon"), reasoningEffortOption(request.value)],
+          };
+        }
+        throw Object.assign(new Error("Invalid params"), {
+          code: -32602,
+          data: { message: `Unknown model config option: ${request.configId}` },
+        });
+      },
+    );
+
+    const session = createCursorSession(
+      { model: "gpt-5.4-mini" },
+      {
+        currentModelId: "gpt-5.4-mini",
+        availableModels,
+        configOptions: [modelOption("gpt-5.4-mini"), reasoningOption("medium")],
+        setSessionConfigOption,
+      },
+    );
+    await session.initializeNewSession();
+
+    await session.setModel("gemini-4-neon");
+    await session.setThinkingOption("xhigh");
+
+    expect(setSessionConfigOption).toHaveBeenNthCalledWith(1, {
+      sessionId: "session-1",
+      configId: "model",
+      value: "gemini-4-neon",
+    });
+    expect(setSessionConfigOption).toHaveBeenNthCalledWith(2, {
+      sessionId: "session-1",
+      configId: "reasoning_effort",
+      value: "xhigh",
+    });
+    await expect(session.getRuntimeInfo()).resolves.toMatchObject({
+      model: "gemini-4-neon",
+      thinkingOptionId: "xhigh",
+    });
+  });
+
+  test("starts cleanly when an unstable_setSessionModel-only switch leaves a stale thought_level option", async () => {
+    const warn = captureWarnings();
+    const session = createCursorSession(
+      { model: "kimi-k3", thinkingOptionId: "high" },
+      {
+        currentModelId: "composer-2.5",
+        configOptions: KIMI_K3_CONFIG_OPTIONS,
+        setSessionConfigOption: vi.fn().mockRejectedValue(
+          Object.assign(new Error("Invalid params"), {
+            code: -32602,
+            data: { message: "Unknown model config option: reasoning" },
+          }),
+        ),
+      },
+      warn.logger,
+    );
+
+    await session.initializeNewSession();
+
+    expect(session.id).toBe("session-1");
+    expect(warn.messages()).toContain(
+      "acp cannot apply ACP thinking option 'high' to the current model; keeping the provider default",
+    );
   });
 });
 

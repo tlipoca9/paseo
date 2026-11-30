@@ -195,6 +195,10 @@ function isACPInvalidParams(error: unknown): boolean {
   return isACPError(error) && error.code === -32602;
 }
 
+function isACPMethodNotFound(error: unknown): boolean {
+  return isACPError(error) && error.code === -32601;
+}
+
 function extractACPErrorDataMessage(data: unknown): string | null {
   if (!isRecord(data)) {
     return null;
@@ -2433,7 +2437,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }: {
     modelId: string;
     selection: ACPModelSelection;
-  }): Promise<void> {
+  }): Promise<{ switched: boolean; refreshedConfigOptions: boolean }> {
     if (!this.connection || !this.sessionId) {
       throw new Error("ACP session not initialized");
     }
@@ -2445,7 +2449,52 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           ?.map((model) => model.modelId)
           .join(", ")}`,
       );
-      return;
+      return { switched: false, refreshedConfigOptions: false };
+    }
+
+    const modelOption = selection.configOption;
+    // Prefer standard session/set_config_option over unstable_setSessionModel when available:
+    // it returns the new model's refreshed configOptions (e.g., per-model thought_level ids
+    // like Cursor's `reasoning` vs `reasoning_effort` vs `effort` and per-model features).
+    if (
+      modelOption &&
+      selection.configChoice &&
+      typeof this.connection.setSessionConfigOption === "function"
+    ) {
+      const { connection, sessionId } = this;
+      const before = this.featureValues();
+      try {
+        const response = await this.runACPRequest(() =>
+          connection.setSessionConfigOption({
+            sessionId,
+            configId: modelOption.id,
+            value: modelId,
+          }),
+        );
+        this.currentModel = this.applyConfigOptionResponse({
+          response,
+          configId: modelOption.id,
+          category: "model",
+          requestedValue: modelId,
+          label: "model",
+        });
+        this.reportFeatureChanges(before);
+        this.pushEvent({
+          type: "model_changed",
+          provider: this.provider,
+          runtimeInfo: this.runtimeInfo(),
+        });
+        return { switched: true, refreshedConfigOptions: true };
+      } catch (error) {
+        if (
+          !isACPMethodNotFound(error) ||
+          !selection.availableModel ||
+          typeof this.connection.unstable_setSessionModel !== "function"
+        ) {
+          throw error;
+        }
+        // Fall through to unstable_setSessionModel when session/set_config_option is unsupported.
+      }
     }
 
     if (
@@ -2463,13 +2512,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           provider: this.provider,
           runtimeInfo: this.runtimeInfo(),
         });
-        return;
+        return { switched: true, refreshedConfigOptions: false };
       } catch {
-        // Fall through to config option path.
+        // Fall through to config option validation/error path.
       }
     }
 
-    const modelOption = selection.configOption;
     if (!modelOption) {
       throw new Error(this.modelSelectionUnavailableMessage());
     }
@@ -2482,31 +2530,10 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           .map((option) => option.value)
           .join(", ")}`,
       );
-      return;
+      return { switched: false, refreshedConfigOptions: false };
     }
 
-    const { connection, sessionId } = this;
-    const before = this.featureValues();
-    const response = await this.runACPRequest(() =>
-      connection.setSessionConfigOption({
-        sessionId,
-        configId: modelOption.id,
-        value: modelId,
-      }),
-    );
-    this.currentModel = this.applyConfigOptionResponse({
-      response,
-      configId: modelOption.id,
-      category: "model",
-      requestedValue: modelId,
-      label: "model",
-    });
-    this.reportFeatureChanges(before);
-    this.pushEvent({
-      type: "model_changed",
-      provider: this.provider,
-      runtimeInfo: this.runtimeInfo(),
-    });
+    throw new Error(this.modelSelectionUnavailableMessage());
   }
 
   async setThinkingOption(thinkingOptionId: string | null): Promise<void> {
@@ -2536,7 +2563,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       category: "thought_level",
     });
     if (!option) {
-      throw new Error(`${this.provider} does not expose ACP thought-level selection`);
+      throw new Error(this.thinkingOptionUnavailableMessage());
     }
     const { connection, sessionId } = this;
     const before = this.featureValues();
@@ -3236,6 +3263,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   private async writeConfiguredOverrides(): Promise<void> {
+    const initialConfigOptions = this.configOptions;
     const configuredModeId = this.config.modeId;
     if (configuredModeId && configuredModeId !== this.currentMode) {
       const selection = this.resolveModeSelection(configuredModeId);
@@ -3243,13 +3271,15 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     }
     const configuredModelId = this.config.model;
     let switchedModel = false;
+    let refreshedModelConfigOptions = false;
     if (configuredModelId && configuredModelId !== this.currentModel) {
       try {
-        await this.setModelWithSelection({
+        const result = await this.setModelWithSelection({
           modelId: configuredModelId,
           selection: this.resolveModelSelection(configuredModelId),
         });
-        switchedModel = true;
+        switchedModel = result.switched;
+        refreshedModelConfigOptions = result.refreshedConfigOptions;
       } catch (error) {
         if (!this.isModelSelectionUnavailableError(error)) {
           throw error;
@@ -3260,9 +3290,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         );
       }
     }
-    if (this.config.thinkingOptionId && this.config.thinkingOptionId !== this.thinkingOptionId) {
-      await this.setThinkingOption(this.config.thinkingOptionId);
-    }
+    await this.applyConfiguredThinkingOption({
+      refreshedConfigOptions:
+        refreshedModelConfigOptions || (!switchedModel && this.configOptions !== initialConfigOptions),
+      hasStaleModelConfigOptions: switchedModel && !refreshedModelConfigOptions,
+    });
     const configuredFeatureValues = this.config.providerOptions ?? {};
     for (const featureOption of this.configFeatureOptions) {
       if (!Object.prototype.hasOwnProperty.call(configuredFeatureValues, featureOption.id)) {
@@ -3283,6 +3315,64 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     // The options are the state, so every select the session opened with is reported, including
     // ones nobody set (a native default is stored like any other value).
     this.openOptionsPatch = this.featureDifferences(configuredFeatureValues);
+  }
+
+  private async applyConfiguredThinkingOption({
+    refreshedConfigOptions,
+    hasStaleModelConfigOptions,
+  }: {
+    refreshedConfigOptions: boolean;
+    hasStaleModelConfigOptions: boolean;
+  }): Promise<void> {
+    if (refreshedConfigOptions) {
+      // Mode/model writes via session/set_config_option returned the active model's
+      // configOptions, so sync thinkingOptionId before deciding whether to write.
+      this.thinkingOptionId = deriveCurrentConfigValue(this.configOptions, "thought_level");
+    } else if (this.initialHandle) {
+      this.thinkingOptionId =
+        deriveCurrentConfigValue(this.configOptions, "thought_level") ?? this.thinkingOptionId;
+    }
+
+    const requested = this.config.thinkingOptionId;
+    if (!requested || requested === this.thinkingOptionId) {
+      return;
+    }
+
+    try {
+      await this.setThinkingOption(requested);
+    } catch (error) {
+      if (!this.isStaleThinkingOptionError(error, requested, hasStaleModelConfigOptions)) {
+        throw error;
+      }
+      this.logger.warn(
+        { err: error, requested, current: this.thinkingOptionId, model: this.currentModel },
+        `${this.provider} cannot apply ACP thinking option '${requested}' to the current model; keeping the provider default`,
+      );
+    }
+  }
+
+  private isStaleThinkingOptionError(
+    error: unknown,
+    requested: string,
+    hasStaleModelConfigOptions: boolean,
+  ): boolean {
+    if (this.thinkingOptionWriter) {
+      return false;
+    }
+    if (this.isThinkingOptionUnavailableError(error)) {
+      return true;
+    }
+    if (!isACPInvalidParams(error)) {
+      return false;
+    }
+    if (hasStaleModelConfigOptions) {
+      return true;
+    }
+    const option = findSelectConfigOption({
+      configOptions: this.configOptions,
+      category: "thought_level",
+    });
+    return option !== null && !findSelectConfigChoice({ option, value: requested });
   }
 
   /**
@@ -3314,6 +3404,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   private isModelSelectionUnavailableError(error: unknown): boolean {
     return error instanceof Error && error.message === this.modelSelectionUnavailableMessage();
+  }
+
+  private thinkingOptionUnavailableMessage(): string {
+    return `${this.provider} does not expose ACP thought-level selection`;
+  }
+
+  private isThinkingOptionUnavailableError(error: unknown): boolean {
+    return error instanceof Error && error.message === this.thinkingOptionUnavailableMessage();
   }
 
   private featureUnavailableMessage(featureId: string): string {

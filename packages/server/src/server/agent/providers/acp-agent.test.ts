@@ -220,6 +220,7 @@ function createSessionWithConfig(
     provider?: string;
     modeId?: string | null;
     model?: string | null;
+    thinkingOptionId?: string | null;
     providerOptions?: Record<string, unknown>;
   } = {},
   logger: ReturnType<typeof createTestLogger> = createTestLogger(),
@@ -230,6 +231,7 @@ function createSessionWithConfig(
       cwd: "/tmp/paseo-acp-test",
       modeId: config.modeId ?? undefined,
       model: config.model ?? undefined,
+      thinkingOptionId: config.thinkingOptionId ?? undefined,
       providerOptions: config.providerOptions,
     },
     {
@@ -1341,6 +1343,75 @@ describe("ACPAgentSession Zed parity", () => {
       provider: "claude-acp",
       runtimeInfo: expect.objectContaining({ model: "sonnet" }),
     });
+  });
+
+  test("prefers setSessionConfigOption over unstable_setSessionModel when both model selectors exist and falls back on -32601", async () => {
+    const session = createSession();
+    const { internals, setSessionConfigOption, unstableSetSessionModel } =
+      prepareConfiguredOverrideSession(session, {
+        currentModel: "haiku",
+        availableModels: [
+          { modelId: "haiku", name: "Haiku", description: null },
+          { modelId: "sonnet", name: "Sonnet", description: null },
+        ],
+        configOptions: [selectConfigOption("model", ["haiku", "sonnet"], "haiku")],
+      });
+    setSessionConfigOption.mockResolvedValueOnce({
+      configOptions: [selectConfigOption("model", ["haiku", "sonnet"], "sonnet")],
+    });
+
+    await session.setModel("sonnet");
+
+    expect(setSessionConfigOption).toHaveBeenCalledWith({
+      sessionId: "session-1",
+      configId: "model-option",
+      value: "sonnet",
+    });
+    expect(unstableSetSessionModel).not.toHaveBeenCalled();
+
+    setSessionConfigOption.mockRejectedValueOnce(
+      Object.assign(new Error("Method not found"), { code: -32601 }),
+    );
+    await session.setModel("haiku");
+
+    expect(unstableSetSessionModel).toHaveBeenCalledWith({
+      sessionId: "session-1",
+      modelId: "haiku",
+    });
+    expect(internals.currentModel).toBe("haiku");
+  });
+
+  test("tolerates a configured thinking option rejected as invalid params when it is not in the model's choices, while still failing for advertised choices", async () => {
+    const rejectedUnavailable = createSessionWithConfig({ thinkingOptionId: "max" });
+    const unavailableSetup = prepareConfiguredOverrideSession(rejectedUnavailable, {
+      configOptions: [selectConfigOption("thought_level", ["low", "high"], "high")],
+    });
+    unavailableSetup.setSessionConfigOption.mockRejectedValueOnce(
+      Object.assign(new Error("Invalid params"), {
+        code: -32602,
+        data: { message: "Invalid value for thought_level: max" },
+      }),
+    );
+
+    await expect(unavailableSetup.internals.applyConfiguredOverrides()).resolves.toBeUndefined();
+    await expect(rejectedUnavailable.getRuntimeInfo()).resolves.toMatchObject({
+      thinkingOptionId: "high",
+    });
+
+    const rejectedAdvertised = createSessionWithConfig({ thinkingOptionId: "low" });
+    const advertisedSetup = prepareConfiguredOverrideSession(rejectedAdvertised, {
+      configOptions: [selectConfigOption("thought_level", ["low", "high"], "high")],
+    });
+    advertisedSetup.setSessionConfigOption.mockRejectedValueOnce(
+      Object.assign(new Error("Invalid params"), {
+        code: -32602,
+        data: { message: "sessionId is required" },
+      }),
+    );
+
+    await expect(advertisedSetup.internals.applyConfiguredOverrides()).rejects.toThrow(
+      "Invalid params",
+    );
   });
 
   test("uses canonical thinking option returned by setSessionConfigOption response", async () => {
