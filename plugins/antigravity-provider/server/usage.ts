@@ -40,7 +40,9 @@ const response = z.object({
     .optional(),
 });
 
-export type AgyUsageGroup = NonNullable<z.infer<typeof response>["command"]>["data"]["groups"][number];
+export type AgyUsageGroup = NonNullable<
+  z.infer<typeof response>["command"]
+>["data"]["groups"][number];
 
 export async function fetchAgyUsageGroups(launch: ProviderLaunch): Promise<AgyUsageGroup[]> {
   const acpIndex = launch.args.indexOf("acp");
@@ -57,9 +59,7 @@ export async function fetchAgyUsageGroups(launch: ProviderLaunch): Promise<AgyUs
       },
     );
   } catch {
-    throw new Error(
-      "Antigravity usage command failed or timed out. Check that agy is signed in.",
-    );
+    throw new Error("Antigravity usage command failed or timed out. Check that agy is signed in.");
   }
   const data = response.parse(JSON.parse(result.stdout));
   if (data.status !== "SUCCESS") {

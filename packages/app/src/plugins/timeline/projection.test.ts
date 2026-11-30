@@ -57,6 +57,98 @@ describe("plugin timeline projection", () => {
     },
   );
 
+  it("passes tool-call metadata to timeline transformers", () => {
+    const source: StreamItem = {
+      kind: "tool_call",
+      id: "tool-intent",
+      timestamp: new Date(0),
+      payload: {
+        source: "agent",
+        data: {
+          provider: "omp",
+          callId: "call-1",
+          name: "bash",
+          status: "running",
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+          metadata: { intent: "Inspect files" },
+        },
+      },
+    };
+    const seen: unknown[] = [];
+    const transform: TimelineItemTransform = ({ item }) => {
+      if (item.type === "tool_call") seen.push(item.metadata?.intent);
+      return undefined;
+    };
+
+    projectPluginTimelineItems([source], transform);
+
+    expect(seen).toEqual(["Inspect files"]);
+  });
+
+  it("keeps repeated plugin output IDs distinct across source messages", () => {
+    const transform: TimelineItemTransform = ({ item }) => [
+      {
+        type: "plugin",
+        id: "part-0",
+        pluginId: "split",
+        kind: "part",
+        version: 1,
+        data: { text: item.type === "assistant_message" ? item.text : "" },
+      },
+    ];
+    const first: StreamItem = {
+      kind: "assistant_message",
+      id: "message-1",
+      text: "Short",
+      timestamp: new Date("2026-01-01T00:00:00.000Z"),
+    };
+    const second: StreamItem = { ...first, id: "message-2", text: "A much longer reply" };
+    const rows = projectPluginTimelineItems([first, second], transform);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+    expect(rows).toMatchObject([
+      { source: { id: "message-1" }, pluginItemId: "part-0", data: { text: "Short" } },
+      {
+        source: { id: "message-2" },
+        pluginItemId: "part-0",
+        data: { text: "A much longer reply" },
+      },
+    ]);
+    const updated = projectPluginTimelineItems(
+      [{ ...second, text: "Updated reply" }],
+      transform,
+      "streaming",
+    );
+    expect(updated[0].id).toBe(rows[1].id);
+    const completed = projectPluginTimelineItems([{ ...second, text: "Final reply" }], transform);
+    expect(completed[0].id).toBe(rows[1].id);
+    const prepended = projectPluginTimelineItems(
+      [{ ...first, id: "older-message" }, first, second],
+      transform,
+    );
+    expect(prepended.slice(1).map((row) => row.id)).toEqual(rows.map((row) => row.id));
+  });
+
+  it("keeps source and output ID separators unambiguous", () => {
+    const rows = projectPluginTimelineItems(
+      [
+        { ...thought("First"), id: "message/a" },
+        { ...thought("Second"), id: "message" },
+      ],
+      ({ sourceId }) => [
+        {
+          type: "plugin",
+          id: sourceId === "message/a" ? "b" : "a/b",
+          pluginId: "split",
+          kind: "part",
+          version: 1,
+          data: null,
+        },
+      ],
+    );
+    expect(rows[0].id).not.toBe(rows[1].id);
+  });
+
   it("does not expose mutable tool detail from stream state", () => {
     const detail = { type: "read" as const, filePath: "/repo/original.ts" };
     const source: StreamItem = {
@@ -101,9 +193,8 @@ describe("plugin timeline projection", () => {
     expect(projectPluginTimelineItems([thought("First")], transform)).toMatchObject([
       {
         kind: "plugin",
-        id: "inline-thinking/thought-1/0",
-        sourceId: "thought-1",
-        sourceKind: "thought",
+        source: { kind: "thought", id: "thought-1" },
+        pluginItemId: "thought-1/0",
         data: { text: "First", phase: "streaming" },
       },
     ]);
@@ -190,10 +281,11 @@ describe("plugin timeline projection", () => {
     ]);
     const filtered = projectPluginTimelineItems([source], () => []);
 
-    expect(exploded.map((item) => item.id)).toEqual([
-      "split/thought-1/left",
-      "split/thought-1/right",
+    expect(exploded).toMatchObject([
+      { source: { id: "thought-1" }, pluginItemId: "thought-1/left" },
+      { source: { id: "thought-1" }, pluginItemId: "thought-1/right" },
     ]);
+    expect(new Set(exploded.map((item) => item.id)).size).toBe(2);
     expect(filtered).toEqual([]);
   });
 
@@ -201,11 +293,26 @@ describe("plugin timeline projection", () => {
     const t1 = new Date("2026-01-01T00:00:01.000Z");
     const t2 = new Date("2026-01-01T00:00:02.000Z");
     const t3 = new Date("2026-01-01T00:00:03.000Z");
+    const makeSource = (id: string, name: string, timestamp: Date): StreamItem => ({
+      kind: "tool_call",
+      id,
+      timestamp,
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: id,
+          name,
+          status: "completed",
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+        },
+      },
+    });
     const makeTool = (id: string, name: string, timestamp: Date): StreamItem => ({
       kind: "plugin",
       id: `beautiful-chat/${id}/0`,
-      sourceId: id,
-      sourceKind: "tool_call",
+      source: makeSource(id, name, timestamp),
       timestamp,
       pluginId: "beautiful-chat",
       pluginItemId: `${id}/0`,
@@ -235,7 +342,7 @@ describe("plugin timeline projection", () => {
     expect(grouped.items[0]).toMatchObject({
       kind: "plugin",
       id: "beautiful-chat/group:tool-1",
-      sourceId: "tool-1",
+      source: { id: "tool-1", kind: "tool_call" },
       itemKind: "omp-activity-group",
       data: {
         groupKey: "activity",
@@ -265,12 +372,32 @@ describe("plugin timeline projection", () => {
   it("merges streaming head items into a matching trailing grouped tail item", () => {
     const t1 = new Date("2026-01-01T00:00:01.000Z");
     const t2 = new Date("2026-01-01T00:00:02.000Z");
+    const makeSource = (
+      id: string,
+      name: string,
+      status: "completed" | "running",
+      timestamp: Date,
+    ): StreamItem => ({
+      kind: "tool_call",
+      id,
+      timestamp,
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: id,
+          name,
+          status,
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+        },
+      },
+    });
     const tail = groupAdjacentPluginItems([
       {
         kind: "plugin",
         id: "beautiful-chat/tool-1/0",
-        sourceId: "tool-1",
-        sourceKind: "tool_call",
+        source: makeSource("tool-1", "read_file", "completed", t1),
         timestamp: t1,
         pluginId: "beautiful-chat",
         pluginItemId: "tool-1/0",
@@ -287,8 +414,7 @@ describe("plugin timeline projection", () => {
       {
         kind: "plugin",
         id: "beautiful-chat/tool-2/0",
-        sourceId: "tool-2",
-        sourceKind: "tool_call",
+        source: makeSource("tool-2", "run_command", "running", t2),
         timestamp: t2,
         pluginId: "beautiful-chat",
         pluginItemId: "tool-2/0",
@@ -326,8 +452,23 @@ describe("plugin timeline projection", () => {
     const makeTool = (id: string, timestamp: Date, turnId?: string): StreamItem => ({
       kind: "plugin",
       id: `lumen/${id}/0`,
-      sourceId: id,
-      sourceKind: "tool_call",
+      source: {
+        kind: "tool_call",
+        id,
+        timestamp,
+        ...(turnId ? { turnId } : {}),
+        payload: {
+          source: "agent",
+          data: {
+            provider: "codex",
+            callId: id,
+            name: "read_file",
+            status: "completed",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+          },
+        },
+      },
       timestamp,
       ...(turnId ? { turnId } : {}),
       pluginId: "lumen",
@@ -378,5 +519,55 @@ describe("plugin timeline projection", () => {
       id: "lumen/group:tool-3",
       data: { isTail: false, endedAt: t2.getTime() },
     });
+  });
+
+  it("keeps the replaced reply on every card it was split into", () => {
+    const source: StreamItem = {
+      kind: "assistant_message",
+      id: "assistant-1",
+      messageId: "provider-msg-1",
+      timelineCursor: { epoch: "e1", seq: 7, anchorSeq: 7 },
+      turnId: "turn-1",
+      text: 'Summary\n\n```ui\nCard("Hi", [])\n```',
+      timestamp: new Date("2026-01-01T00:00:02.000Z"),
+    };
+    const split: TimelineItemTransform = ({ sourceId }) => [
+      {
+        type: "plugin",
+        id: `${sourceId}/text`,
+        pluginId: "genui",
+        kind: "genui-text",
+        version: 1,
+        data: { part: "text" },
+      },
+      {
+        type: "plugin",
+        id: `${sourceId}/card`,
+        pluginId: "genui",
+        kind: "genui-block",
+        version: 1,
+        data: { part: "card" },
+      },
+    ];
+    const projected = projectPluginTimelineItems([source], split);
+
+    expect(projected).toMatchObject([
+      {
+        kind: "plugin",
+        pluginItemId: "assistant-1/text",
+        timelineCursor: { epoch: "e1", seq: 7, anchorSeq: 7 },
+        turnId: "turn-1",
+      },
+      {
+        kind: "plugin",
+        pluginItemId: "assistant-1/card",
+        timelineCursor: { epoch: "e1", seq: 7, anchorSeq: 7 },
+        turnId: "turn-1",
+      },
+    ]);
+    expect(projected.map((item) => item.kind === "plugin" && item.source)).toEqual([
+      source,
+      source,
+    ]);
   });
 });

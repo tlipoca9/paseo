@@ -75,10 +75,10 @@ function buildGroupedPluginItem(
 ): PluginTimelineStreamItem {
   const first = members[0]!;
   const last = members[members.length - 1]!;
-  const firstAnchor = first.sourceId ?? first.id;
+  const firstAnchor = first.source?.id ?? first.id;
   const entries: PluginGroupEntryPayload[] = members.map((member) => ({
     id: member.id,
-    sourceId: member.sourceId ?? member.id,
+    sourceId: member.source?.id ?? member.id,
     kind: member.itemKind,
     timestamp: member.timestamp.getTime(),
     data: stripGroupDescriptor(member.data),
@@ -95,8 +95,7 @@ function buildGroupedPluginItem(
   const grouped: PluginTimelineStreamItem = {
     kind: "plugin",
     id: groupId,
-    sourceId: first.sourceId,
-    sourceKind: first.sourceKind,
+    ...(first.source ? { source: first.source } : {}),
     timestamp: last.timestamp,
     pluginId: first.pluginId,
     pluginItemId: `group:${firstAnchor}`,
@@ -150,8 +149,9 @@ export function groupAdjacentPluginItems(
     out.push(grouped);
     for (const member of run) {
       hostIdByMemberId.set(member.id, grouped.id);
-      if (member.sourceId && member.sourceId !== grouped.id) {
-        hostIdByMemberId.set(member.sourceId, grouped.id);
+      const memberSourceId = member.source?.id;
+      if (memberSourceId && memberSourceId !== grouped.id) {
+        hostIdByMemberId.set(memberSourceId, grouped.id);
       }
     }
     run = [];
@@ -382,6 +382,7 @@ function sourceTimelineItem(item: StreamItem): AgentTimelineItem | null {
         ...(item.preTokens !== undefined ? { preTokens: item.preTokens } : {}),
       };
     case "plugin":
+    case "provider_switch":
     case "turn_summary":
       return null;
   }
@@ -411,9 +412,10 @@ function transformSourceItem(
   return transformed.map((pluginItem) => {
     const projected: PluginTimelineStreamItem = {
       kind: "plugin",
-      id: `${pluginItem.pluginId}/${pluginItem.id}`,
-      sourceId: item.id,
-      sourceKind: item.kind,
+      // Output IDs are local to a source item. Encode each part so separators in
+      // source or output IDs cannot alias another replacement.
+      id: JSON.stringify([pluginItem.pluginId, item.id, pluginItem.id]),
+      source: item,
       timestamp: item.timestamp,
       pluginId: pluginItem.pluginId,
       pluginItemId: pluginItem.id,
