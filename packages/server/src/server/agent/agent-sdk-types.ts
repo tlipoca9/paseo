@@ -1110,4 +1110,9 @@ export interface AgentClient {
    * shuts down. Must be idempotent.
    */
   shutdown?(): Promise<void>;
+  /**
+   * Optional pre-warmed shell adapter for providers that support initializing a
+   * workspace-agnostic process before session creation or resume.
+   */
+  createWarmPoolAdapter?(): import("./warm-pool/warm-provider-pool.js").WarmProviderAdapter | null;
 }

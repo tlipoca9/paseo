@@ -556,6 +556,7 @@ export interface AgentManagerOptions {
   providerDefinitions?: ProviderEnabledMap;
   catalogCache?: ProviderCatalogCache;
   getProviderCatalogIdentity?: (provider: AgentProvider) => ProviderCatalogIdentity;
+  warmProvider?: (provider: AgentProvider) => void;
   idFactory?: () => string;
   registry?: AgentStorage;
   onAgentAttention?: AgentAttentionCallback;
@@ -1441,6 +1442,7 @@ export class AgentManager {
   ) => ProviderPaseoToolsPolicy | undefined;
   private catalogCache!: ProviderCatalogCache;
   private getProviderCatalogIdentity!: (provider: AgentProvider) => ProviderCatalogIdentity;
+  private readonly warmProviderCallback?: (provider: AgentProvider) => void;
   private providerRegistryInitialized = false;
   private appendSystemPrompt: string;
   private onAgentAttention?: AgentAttentionCallback;
@@ -1486,6 +1488,7 @@ export class AgentManager {
         );
       },
     });
+    this.warmProviderCallback = options.warmProvider;
     this.updateProviderRegistry({
       providerDefinitions: options.providerDefinitions ?? {},
       clients: options.clients ?? {},
@@ -1501,6 +1504,10 @@ export class AgentManager {
   private configureCatalogCache(options: AgentManagerOptions): void {
     this.catalogCache = options.catalogCache ?? new ProviderCatalogCache(null, this.logger);
     this.getProviderCatalogIdentity = options.getProviderCatalogIdentity ?? (() => ({}));
+  }
+
+  warmProvider(provider: AgentProvider): void {
+    this.warmProviderCallback?.(provider);
   }
 
   registerClient(provider: AgentProvider, client: AgentClient): void {

@@ -26,6 +26,11 @@ import { readSpeechSettings } from "./speech/speech-settings.js";
 import { mergeHostnames, parseHostnamesEnv, type HostnamesConfig } from "./hostnames.js";
 import { resolveGitProcessPolicy } from "../utils/git-process-scheduler.js";
 import { normalizeDaemonToolGroups, type ResolvedDaemonToolsConfig } from "./tools-config.js";
+import { DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS } from "./agent/idle-runtime-cleanup/index.js";
+import {
+  normalizeWarmPoolProviders,
+  type WarmPoolConfig,
+} from "./agent/warm-pool/warm-provider-pool.js";
 
 export {
   loadPersistedConfig,
@@ -636,6 +641,8 @@ export type ResolvedDaemonSettings = Pick<
   | "relayRequireProtectedSecurity"
   | "appBaseUrl"
   | "idleRuntimeCleanup"
+  | "idleRuntimeCleanupTimeoutMs"
+  | "warmPool"
   | "resumeOnStartup"
   | "resumePrompt"
   | "providerCatalogRefreshTimeoutMs"
@@ -719,19 +726,37 @@ export function resolveReloadableConfig(
     corsAllowedOrigins: resolveCorsAllowedOrigins(env, persisted),
     git: resolveGitProcessConfig(env, persisted),
     enableTerminalAgentHooks: persisted.daemon?.enableTerminalAgentHooks ?? false,
-    skillSelection: persisted.agents?.skills?.selection,
     pluginsEnabled: persisted.pluginsEnabled ?? false,
     plugins: persisted.plugins,
     relayEnabled: relay.enabled,
     relayRequireProtectedSecurity: relay.requireProtectedSecurity,
-    idleRuntimeCleanup: persisted.agents?.idleRuntimeCleanup ?? true,
-    ...resolveRestartRecoveryConfig(persisted.agents),
-    providerCatalogRefreshTimeoutMs: persisted.agents?.catalogRefreshTimeoutMs,
-    metadataGeneration: persisted.agents?.metadataGeneration,
-    providerOverrides: extractProviderOverrides(
-      persisted.agents?.providers as Record<string, unknown> | undefined,
-    ),
+    ...resolveAgentsReloadableConfig(persisted.agents),
     overrideControlledPaths: resolveOverrideControlledPaths(env, cli, persisted),
+  };
+}
+
+function resolveAgentsReloadableConfig(agents: PersistedConfig["agents"]) {
+  return {
+    skillSelection: agents?.skills?.selection,
+    idleRuntimeCleanup: agents?.idleRuntimeCleanup ?? true,
+    idleRuntimeCleanupTimeoutMs:
+      agents?.idleRuntimeCleanupTimeoutMs ?? DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+    warmPool: resolveWarmPoolConfig(agents?.warmPool),
+    ...resolveRestartRecoveryConfig(agents),
+    providerCatalogRefreshTimeoutMs: agents?.catalogRefreshTimeoutMs,
+    metadataGeneration: agents?.metadataGeneration,
+    providerOverrides: extractProviderOverrides(
+      agents?.providers as Record<string, unknown> | undefined,
+    ),
+  };
+}
+
+function resolveWarmPoolConfig(
+  persisted: NonNullable<PersistedConfig["agents"]>["warmPool"],
+): WarmPoolConfig {
+  return {
+    enabled: persisted?.enabled !== false,
+    providers: normalizeWarmPoolProviders(persisted?.providers),
   };
 }
 

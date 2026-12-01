@@ -2,7 +2,15 @@ import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { sendPromptToAgent, unarchiveAgentState } from "./agent/agent-prompt.js";
 import { createChangeRequestWatches } from "./agent/change-request-watches/index.js";
-import { createIdleRuntimeCleanup } from "./agent/idle-runtime-cleanup/index.js";
+import {
+  createIdleRuntimeCleanup,
+  DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+} from "./agent/idle-runtime-cleanup/index.js";
+import {
+  normalizeWarmPoolProviders,
+  type WarmPoolConfig,
+  type WarmProviderPool,
+} from "./agent/warm-pool/warm-provider-pool.js";
 import {
   createFinishSubscriptions,
   createFinishObservation,
@@ -412,6 +420,8 @@ export interface PaseoDaemonConfig {
   downloadTokenTtlMs?: number;
   agentProviderSettings?: AgentProviderRuntimeSettingsMap;
   idleRuntimeCleanup?: boolean;
+  idleRuntimeCleanupTimeoutMs?: number;
+  warmPool?: WarmPoolConfig;
   resumeOnStartup?: boolean;
   resumePrompt?: string;
   providerCatalogRefreshTimeoutMs?: number;
@@ -575,6 +585,12 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
     autoArchiveAfterMerge: config.autoArchiveAfterMerge ?? false,
     enableTerminalAgentHooks: config.enableTerminalAgentHooks ?? false,
     idleRuntimeCleanup: config.idleRuntimeCleanup !== false,
+    idleRuntimeCleanupTimeoutMs:
+      config.idleRuntimeCleanupTimeoutMs ?? DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+    warmPool: {
+      enabled: config.warmPool?.enabled !== false,
+      providers: normalizeWarmPoolProviders(config.warmPool?.providers),
+    },
     resumeOnStartup: config.resumeOnStartup === true,
     resumePrompt: config.resumePrompt ?? "Resume working.",
     appendSystemPrompt: config.appendSystemPrompt ?? "",
@@ -1044,6 +1060,7 @@ async function assemblePaseoDaemon({
   const agentProviderRuntime = await createAgentProviderRuntime({
     paseoHome: config.paseoHome,
     logger,
+    warmPool: config.warmPool,
     snapshotManager: {
       refreshTimeoutMs: config.providerCatalogRefreshTimeoutMs,
       runtimeSettings: config.agentProviderSettings,
@@ -1056,6 +1073,10 @@ async function assemblePaseoDaemon({
     },
   });
   const providerSnapshotManager = agentProviderRuntime.snapshotManager;
+  const unsubscribeWarmPoolConfig = connectWarmProviderPoolConfig(
+    daemonConfigStore,
+    agentProviderRuntime.warmPool,
+  );
   daemonConfigStore.onFieldChange("catalogRefreshTimeoutMs", (value) => {
     providerSnapshotManager.setRefreshTimeoutMs(typeof value === "number" ? value : undefined);
   });
@@ -1078,6 +1099,7 @@ async function assemblePaseoDaemon({
     catalogCache: providerSnapshotManager.getCatalogCache() ?? undefined,
     getProviderCatalogIdentity: (provider) =>
       providerSnapshotManager.getProviderCatalogIdentity(provider),
+    warmProvider: (provider) => agentProviderRuntime.warmPool.warmProvider(provider),
     registry: agentStorage,
     timeline,
     appendSystemPrompt: config.appendSystemPrompt,
@@ -1621,6 +1643,9 @@ async function assemblePaseoDaemon({
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
+    idleTimeoutMs:
+      daemonConfigStore.get().idleRuntimeCleanupTimeoutMs ??
+      DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
     isProtected: (agentId) =>
       finishSubscriptions.hasPendingForCaller(agentId) ||
@@ -2072,6 +2097,7 @@ async function assemblePaseoDaemon({
             await changeRequestWatches.start();
             await listeners.apply(config.listen);
             wsServer.beginAcceptingConnections();
+            agentProviderRuntime.warmPool.warmConfiguredProviders();
             const relaySecurityLogger = logger.child({ module: "relay-security" });
             relayRuntime = createRelayRuntime({
               config: {
@@ -2136,6 +2162,7 @@ async function assemblePaseoDaemon({
       unsubscribeObservedUsage();
       await pluginRuntime.stopAllPlugins().catch(() => undefined);
       await serviceProxy.stopStandalone().catch(() => undefined);
+      unsubscribeWarmPoolConfig();
       await agentProviderRuntime.shutdown().catch(() => undefined);
       await listeners.stop();
       await loopbackAgentEndpoint?.stop().catch(() => undefined);
@@ -2166,6 +2193,7 @@ async function assemblePaseoDaemon({
       workspaceReconciliation.dispose();
       scriptHealthMonitor.stop();
       unsubscribeIdleRuntimeCleanup();
+      unsubscribeWarmPoolConfig();
       await idleRuntimeCleanup.close();
       // Freeze both ingress and registration before taking the agent closure snapshot.
       wsServer?.prepareForShutdown();
@@ -2302,8 +2330,46 @@ async function closeAllAgents(logger: Logger, agentManager: AgentManager): Promi
 
 export function connectIdleRuntimeCleanupConfig(
   store: DaemonConfigStore,
-  cleanup: Pick<ReturnType<typeof createIdleRuntimeCleanup>, "setEnabled">,
+  cleanup: Pick<ReturnType<typeof createIdleRuntimeCleanup>, "setEnabled" | "setIdleTimeoutMs">,
 ): () => void {
-  cleanup.setEnabled(store.get().idleRuntimeCleanup !== false);
-  return store.onFieldChange("idleRuntimeCleanup", (value) => cleanup.setEnabled(value !== false));
+  const initial = store.get();
+  cleanup.setEnabled(initial.idleRuntimeCleanup !== false);
+  cleanup.setIdleTimeoutMs(
+    initial.idleRuntimeCleanupTimeoutMs ?? DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+  );
+  const unsubscribeEnabled = store.onFieldChange("idleRuntimeCleanup", (value) =>
+    cleanup.setEnabled(value !== false),
+  );
+  const unsubscribeTimeout = store.onFieldChange("idleRuntimeCleanupTimeoutMs", (value) =>
+    cleanup.setIdleTimeoutMs(
+      typeof value === "number" ? value : DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+    ),
+  );
+  return () => {
+    unsubscribeEnabled();
+    unsubscribeTimeout();
+  };
+}
+
+function parseWarmPoolValue(raw: unknown): WarmPoolConfig {
+  if (typeof raw !== "object" || raw === null) {
+    return { enabled: true, providers: normalizeWarmPoolProviders(undefined) };
+  }
+  const enabled = "enabled" in raw && typeof raw.enabled === "boolean" ? raw.enabled : true;
+  const providers =
+    "providers" in raw && Array.isArray(raw.providers)
+      ? raw.providers.filter((item): item is string => typeof item === "string")
+      : undefined;
+  return { enabled, providers: normalizeWarmPoolProviders(providers) };
+}
+
+export function connectWarmProviderPoolConfig(
+  store: DaemonConfigStore,
+  pool: Pick<WarmProviderPool, "configure">,
+): () => void {
+  const apply = (raw: unknown) => {
+    void pool.configure(parseWarmPoolValue(raw));
+  };
+  apply(store.get().warmPool);
+  return store.onFieldChange("warmPool", (value) => apply(value));
 }
