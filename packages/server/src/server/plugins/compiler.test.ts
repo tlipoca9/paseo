@@ -1,11 +1,14 @@
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import * as zod from "zod";
 import { ZodError } from "zod";
+import { ContentAddressedCompileCache } from "./compile-cache.js";
 import {
+  PluginCompiler,
   compilePlugin,
   compileDirectoryPlugin,
   resolveExistingAsarUnpackedEsbuildBinary,
@@ -1171,5 +1174,353 @@ it("preserves filesystem error metadata for a missing entry", async () => {
     errno: expect.any(Number),
     syscall: "realpath",
     path: server,
+  });
+});
+
+describe("static native .node addon detection", () => {
+  it("reports hasNativeAddon=false for regular JS/TS plugins", async () => {
+    const entries = await createSplitPlugin();
+    const compiled = await compilePlugin(entries);
+    expect(compiled.hasNativeAddon).toBe(false);
+  });
+
+  it("detects direct server imports and requires of .node binaries and keeps them external", async () => {
+    const entries = await createSplitPlugin();
+    const addonPath = path.join(entries.directory, "server", "binding.node");
+    await writeFile(addonPath, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+    await writeFile(
+      entries.server,
+      `import addon from "./server/binding.node";
+export default function contribute() { return addon; }`,
+    );
+    const compiled = await compilePlugin({ client: null, server: entries.server });
+    expect(compiled.hasNativeAddon).toBe(true);
+    expect(compiled.serverBundle).toContain(realpathSync.native(addonPath));
+
+    await writeFile(
+      entries.server,
+      `const addon = require("./server/binding.node");
+export default function contribute() { return addon; }`,
+    );
+    const viaRequire = await compilePlugin({ client: null, server: entries.server });
+    expect(viaRequire.hasNativeAddon).toBe(true);
+    expect(viaRequire.serverBundle).toContain(realpathSync.native(addonPath));
+  });
+
+  it("detects .node addons resolved via node_modules package main, native loader packages, and process.dlopen", async () => {
+    const entries = await createSplitPlugin();
+    const nativePkg = path.join(entries.directory, "node_modules", "native-pkg");
+    await mkdir(path.join(nativePkg, "build", "Release"), { recursive: true });
+    await writeFile(
+      path.join(nativePkg, "package.json"),
+      JSON.stringify({ name: "native-pkg", main: "build/Release/addon.node" }),
+    );
+    const pkgAddon = path.join(nativePkg, "build", "Release", "addon.node");
+    await writeFile(pkgAddon, Buffer.from([0x00, 0x01, 0x02]));
+    await writeFile(
+      entries.server,
+      `import native from "native-pkg";
+export default function contribute() { return native; }`,
+    );
+    const viaPkg = await compilePlugin({ client: null, server: entries.server });
+    expect(viaPkg.hasNativeAddon).toBe(true);
+    expect(viaPkg.serverBundle).toContain(realpathSync.native(pkgAddon));
+
+    await writeFile(
+      entries.server,
+      `export default function contribute() {
+  return process.dlopen({ exports: {} }, "./addon.node");
+}`,
+    );
+    const viaDlopen = await compilePlugin({ client: null, server: entries.server });
+    expect(viaDlopen.hasNativeAddon).toBe(true);
+
+    const gypPkg = path.join(entries.directory, "node_modules", "node-gyp-build");
+    await mkdir(gypPkg, { recursive: true });
+    await writeFile(
+      path.join(gypPkg, "package.json"),
+      JSON.stringify({ name: "node-gyp-build", main: "index.js" }),
+    );
+    await writeFile(path.join(gypPkg, "index.js"), "module.exports = () => ({});");
+    await writeFile(
+      entries.server,
+      `import load from "node-gyp-build";
+export default function contribute() { return load(__dirname); }`,
+    );
+    const viaLoaderPkg = await compilePlugin({ client: null, server: entries.server });
+    expect(viaLoaderPkg.hasNativeAddon).toBe(true);
+
+    await writeFile(
+      entries.server,
+      `export default function contribute() {
+  try { return require("./server/optional-missing.node"); } catch { return null; }
+}`,
+    );
+    const viaOptional = await compilePlugin({ client: null, server: entries.server });
+    expect(viaOptional.hasNativeAddon).toBe(true);
+  });
+
+  it("rejects .node addons from client bundles, shared modules, and paths outside the plugin root", async () => {
+    const entries = await createSplitPlugin();
+    const addonPath = path.join(entries.directory, "server", "binding.node");
+    await writeFile(addonPath, Buffer.from([0x01]));
+    await writeFile(
+      entries.client,
+      `import addon from "./server/binding.node";
+export default function contribute() { return addon; }`,
+    );
+    await expect(compilePlugin({ client: entries.client, server: null })).rejects.toThrow(
+      /native addon|server-only/i,
+    );
+
+    await writeFile(
+      path.join(entries.directory, "shared", "labels.ts"),
+      `const addon = require("../server/binding.node");
+export const clientLabel = addon;
+export const serverLabel = addon;`,
+    );
+    await expect(compilePlugin({ client: null, server: entries.server })).rejects.toThrow(
+      /native addon|plugin shared|server-only/i,
+    );
+
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paseo-plugin-outside-native-"));
+    temporaryDirectories.push(outsideDir);
+    const outsideAddon = path.join(outsideDir, "secret.node");
+    await writeFile(outsideAddon, Buffer.from([0x02]));
+    await writeFile(
+      entries.server,
+      `import addon from ${JSON.stringify(outsideAddon)};
+export default function contribute() { return addon; }`,
+    );
+    await expect(compilePlugin({ client: null, server: entries.server })).rejects.toThrow(
+      "Plugin modules belong in client/, server/, or shared/",
+    );
+  });
+});
+
+describe("PluginCompiler ContentAddressedCompileCache integration", () => {
+  async function createCachedPlugin(
+    id: string,
+    manifestExtras: Record<string, unknown> = {},
+  ): Promise<{ directory: string; cacheDirectory: string }> {
+    const entries = await createSplitPlugin();
+    await writeFile(
+      path.join(entries.directory, "paseo-plugin.json"),
+      JSON.stringify({ id, requirements: { paseo: ">=0.18.0" }, ...manifestExtras }),
+    );
+    const cacheDirectory = await mkdtemp(path.join(tmpdir(), "paseo-plugin-compiler-cache-"));
+    temporaryDirectories.push(cacheDirectory);
+    return { directory: entries.directory, cacheDirectory };
+  }
+
+  it("hits disk cache after restart in < 5ms with 0 worker spawns, 0 esbuild calls, and valid V8 bytecode", async () => {
+    const { directory, cacheDirectory } = await createCachedPlugin("cached-demo", {
+      runtime: {
+        isolation: "shared",
+        activationEvents: ["onHook:agent.turn.finish.before"],
+        idleUnloadMs: 30_000,
+      },
+    });
+
+    const compiler1 = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({ cacheDirectory }),
+    });
+    let coldResult;
+    try {
+      coldResult = await compiler1.compileDirectory(directory, "0.18.2");
+      expect(coldResult.cacheHit).toBe(false);
+      expect(coldResult.hasNativeAddon).toBe(false);
+      expect(coldResult.clientBundleHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(coldResult.serverBytecode).toBeInstanceOf(Uint8Array);
+      expect(compiler1.getStats()).toEqual({
+        workerSpawns: 1,
+        esbuildCompilations: 1,
+        cacheHits: 0,
+        cacheMisses: 1,
+      });
+    } finally {
+      await compiler1.dispose();
+    }
+
+    // Fresh cache + fresh compiler simulates a full daemon restart.
+    const compiler2 = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({ cacheDirectory }),
+    });
+    try {
+      const start = performance.now();
+      const warmResult = await compiler2.compileDirectory(directory, "0.18.2");
+      const elapsedMs = performance.now() - start;
+
+      expect(warmResult.cacheHit).toBe(true);
+      expect(warmResult.manifest).toEqual(coldResult.manifest);
+      expect(warmResult.clientBundle).toBe(coldResult.clientBundle);
+      expect(warmResult.clientBundleHash).toBe(coldResult.clientBundleHash);
+      expect(warmResult.serverBundle).toBe(coldResult.serverBundle);
+      expect(warmResult.hasNativeAddon).toBe(false);
+      expect(warmResult.serverBytecode).toBeInstanceOf(Uint8Array);
+      expect(compiler2.getStats()).toEqual({
+        workerSpawns: 0,
+        esbuildCompilations: 0,
+        cacheHits: 1,
+        cacheMisses: 0,
+      });
+
+      const script = new vm.Script(warmResult.serverBundle!, {
+        cachedData: warmResult.serverBytecode!,
+      });
+      expect(script.cachedDataRejected).toBe(false);
+
+      // Measure repeated warm cache hits for the < 5ms SLO gate.
+      const samples: number[] = [elapsedMs];
+      for (let i = 0; i < 5; i += 1) {
+        const t0 = performance.now();
+        const repeated = await compiler2.compileDirectory(directory, "0.18.2");
+        samples.push(performance.now() - t0);
+        expect(repeated.cacheHit).toBe(true);
+      }
+      samples.sort((a, b) => a - b);
+      const medianMs = samples[Math.floor(samples.length / 2)]!;
+      expect(medianMs).toBeLessThan(5);
+      expect(compiler2.getStats().workerSpawns).toBe(0);
+      expect(compiler2.getStats().esbuildCompilations).toBe(0);
+    } finally {
+      await compiler2.dispose();
+    }
+  });
+
+  it("invalidates cache immediately when a transitive source file, manifest, or ABI version changes", async () => {
+    const { directory, cacheDirectory } = await createCachedPlugin("reload-demo");
+    const compiler = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({
+        cacheDirectory,
+        runtimeAbiVersion: "abi-1",
+      }),
+    });
+    try {
+      const initial = await compiler.compileDirectory(directory, "0.18.2");
+      expect(initial.cacheHit).toBe(false);
+      expect(initial.serverBundle).toContain("Server contribution");
+
+      const hit = await compiler.compileDirectory(directory, "0.18.2");
+      expect(hit.cacheHit).toBe(true);
+
+      // Edit a transitive shared dependency file
+      await writeFile(
+        path.join(directory, "shared", "labels.ts"),
+        `export const clientLabel = "Updated client";\nexport const serverLabel = "Updated server";`,
+      );
+      const afterSourceEdit = await compiler.compileDirectory(directory, "0.18.2");
+      expect(afterSourceEdit.cacheHit).toBe(false);
+      expect(afterSourceEdit.serverBundle).toContain("Updated server");
+      expect(afterSourceEdit.clientBundle).toContain("Updated client");
+
+      // Edit manifest
+      await writeFile(
+        path.join(directory, "paseo-plugin.json"),
+        JSON.stringify({
+          id: "reload-demo",
+          requirements: { paseo: ">=0.18.0" },
+          runtime: { isolation: "process" },
+        }),
+      );
+      const afterManifestEdit = await compiler.compileDirectory(directory, "0.18.2");
+      expect(afterManifestEdit.cacheHit).toBe(false);
+      expect(afterManifestEdit.manifest.runtime).toEqual({ isolation: "process" });
+    } finally {
+      await compiler.dispose();
+    }
+
+    // ABI upgrade invalidates previously cached entries
+    const upgradedCompiler = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({
+        cacheDirectory,
+        runtimeAbiVersion: "abi-2",
+      }),
+    });
+    try {
+      const afterAbiBump = await upgradedCompiler.compileDirectory(directory, "0.18.2");
+      expect(afterAbiBump.cacheHit).toBe(false);
+      expect(upgradedCompiler.getStats().esbuildCompilations).toBe(1);
+    } finally {
+      await upgradedCompiler.dispose();
+    }
+  });
+
+  it("recovers transparently from corrupt on-disk cache entries by recompiling cleanly", async () => {
+    const { directory, cacheDirectory } = await createCachedPlugin("corrupt-recovery");
+    const compiler = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({ cacheDirectory }),
+    });
+    try {
+      const first = await compiler.compileDirectory(directory, "0.18.2");
+      expect(first.cacheHit).toBe(false);
+
+      const entryHashes = await readdir(path.join(cacheDirectory, "entries"));
+      expect(entryHashes).toHaveLength(1);
+      await writeFile(
+        path.join(cacheDirectory, "entries", entryHashes[0]!, "server.cjs"),
+        "corrupted-bundle-bytes",
+      );
+
+      const recovered = await compiler.compileDirectory(directory, "0.18.2");
+      expect(recovered.cacheHit).toBe(false);
+      expect(recovered.serverBundle).toBe(first.serverBundle);
+
+      // Next compile hits the repaired cache cleanly.
+      const hitAgain = await compiler.compileDirectory(directory, "0.18.2");
+      expect(hitAgain.cacheHit).toBe(true);
+      expect(hitAgain.serverBundle).toBe(first.serverBundle);
+    } finally {
+      await compiler.dispose();
+    }
+  });
+
+  it("caches static .node addon flag and invalidates when the .node binary changes", async () => {
+    const { directory, cacheDirectory } = await createCachedPlugin("native-cached");
+    const addonPath = path.join(directory, "server", "binding.node");
+    await writeFile(addonPath, Buffer.from([0x01, 0x02, 0x03]));
+    await writeFile(
+      path.join(directory, "index.server.ts"),
+      `import addon from "./server/binding.node";\nexport default function contribute() { return addon; }`,
+    );
+
+    const compiler = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({ cacheDirectory }),
+    });
+    try {
+      const cold = await compiler.compileDirectory(directory, "0.18.2");
+      expect(cold.cacheHit).toBe(false);
+      expect(cold.hasNativeAddon).toBe(true);
+
+      const warm = await compiler.compileDirectory(directory, "0.18.2");
+      expect(warm.cacheHit).toBe(true);
+      expect(warm.hasNativeAddon).toBe(true);
+
+      // Updating the native addon binary invalidates the cache.
+      await writeFile(addonPath, Buffer.from([0x09, 0x08, 0x07]));
+      const rebuilt = await compiler.compileDirectory(directory, "0.18.2");
+      expect(rebuilt.cacheHit).toBe(false);
+      expect(rebuilt.hasNativeAddon).toBe(true);
+    } finally {
+      await compiler.dispose();
+    }
+  });
+
+  it("coalesces concurrent cold compiles of the same plugin directory into one esbuild run", async () => {
+    const { directory, cacheDirectory } = await createCachedPlugin("concurrent-cold");
+    const compiler = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({ cacheDirectory }),
+    });
+    try {
+      const [first, second] = await Promise.all([
+        compiler.compileDirectory(directory, "0.18.2"),
+        compiler.compileDirectory(directory, "0.18.2"),
+      ]);
+      expect(first.serverBundle).toBe(second.serverBundle);
+      expect(compiler.getStats().esbuildCompilations).toBe(1);
+      expect(compiler.getStats().cacheHits).toBe(1);
+    } finally {
+      await compiler.dispose();
+    }
   });
 });

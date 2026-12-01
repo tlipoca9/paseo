@@ -53,6 +53,7 @@ import {
   type ProviderInput,
 } from "@getpaseo/plugin/server/provider";
 import type { PluginLogEntry } from "@getpaseo/protocol/messages";
+import { ContentAddressedCompileCache } from "./compile-cache.js";
 import { compileDirectoryPlugin } from "./compiler.js";
 import type { PluginRequirements } from "@getpaseo/protocol/messages";
 import type {
@@ -221,6 +222,8 @@ interface RemoteTunnelExposure {
 
 interface PluginRuntimeDependencies {
   settingsDirectory?: string;
+  compileCacheDirectory?: string;
+  compileCache?: ContentAddressedCompileCache;
   onSettingsChanged?: (pluginId: string, settingsId: string) => void;
   onTunnelProvidersChanged?: (pluginId: string) => void;
   spawnChild?: () => PluginChild;
@@ -403,6 +406,7 @@ export class PluginRuntime {
   private readonly logTails = new Map<string, PluginLogTail>();
   private readonly logger: pino.Logger;
   private readonly spawnChild: () => PluginChild;
+  private readonly compileCache: ContentAddressedCompileCache | null;
   private sessionHost: PluginPaseoSessionHost | null;
   private readonly listeners = new Set<(pluginId: string, error?: string) => void>();
   private readonly notifications: PluginNotificationDispatcher;
@@ -416,6 +420,11 @@ export class PluginRuntime {
   ) {
     this.logger = logger.child({ module: "plugins" });
     this.spawnChild = dependencies.spawnChild ?? spawnPluginChild;
+    this.compileCache =
+      dependencies.compileCache ??
+      (dependencies.compileCacheDirectory
+        ? new ContentAddressedCompileCache({ cacheDirectory: dependencies.compileCacheDirectory })
+        : null);
     this.sessionHost = dependencies.sessionHost ?? null;
     this.notifications = new PluginNotificationDispatcher({
       deliver: (notification) => this.sessionHost?.sendPluginNotification?.(notification),
@@ -469,7 +478,9 @@ export class PluginRuntime {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
     this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
     const directory = path.resolve(input.directory);
-    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion, input.id);
+    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion, input.id, {
+      cache: this.compileCache,
+    });
     const { manifest } = bundles;
     if (!bundles.serverBundle) throw new Error(`Built-in plugin ${input.id} needs a server entry`);
     const loaded = await this.launchPlugin({
@@ -479,13 +490,16 @@ export class PluginRuntime {
       child: new InternalPluginChild(evaluateBundle(bundles.serverBundle)),
       bundle: "",
       clientBundle: bundles.clientBundle ?? "",
+      clientBundleHash: bundles.clientBundleHash,
     });
     this.plugins.set(input.id, loaded);
     this.appendLog(input.id, "stdout", "[paseo] Plugin ready");
   }
 
   async validatePlugin(configuredPath: string): Promise<void> {
-    await compileDirectoryPlugin(path.resolve(configuredPath), this.daemonVersion);
+    await compileDirectoryPlugin(path.resolve(configuredPath), this.daemonVersion, undefined, {
+      cache: this.compileCache,
+    });
   }
 
   async stopPluginById(pluginId: string): Promise<boolean> {
@@ -1240,7 +1254,9 @@ export class PluginRuntime {
     canPublish: () => boolean,
   ): Promise<LoadedPlugin> {
     const directory = path.resolve(configuredPath);
-    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion);
+    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion, undefined, {
+      cache: this.compileCache,
+    });
     const { manifest } = bundles;
     if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
     const serverBundle = bundles.serverBundle;
@@ -1250,7 +1266,7 @@ export class PluginRuntime {
         id: pluginId,
         instanceId: randomUUID(),
         clientBundle,
-        clientBundleHash: hashClientBundle(clientBundle),
+        clientBundleHash: bundles.clientBundleHash ?? hashClientBundle(clientBundle),
         requirements: manifest.requirements,
         methods: new Set(),
         subscriptionMethods: new Set(),
@@ -1277,6 +1293,7 @@ export class PluginRuntime {
       child: this.spawnChild(),
       bundle: serverBundle,
       clientBundle: bundles.clientBundle ?? "",
+      clientBundleHash: bundles.clientBundleHash,
     });
   }
 
@@ -1287,6 +1304,7 @@ export class PluginRuntime {
     child: PluginChild;
     bundle: string;
     clientBundle: string;
+    clientBundleHash: string | null;
   }): Promise<LoadedPlugin> {
     const { pluginId, requirements, child, bundle, clientBundle } = input;
     const sessionHost = this.sessionHost;
@@ -1385,7 +1403,7 @@ export class PluginRuntime {
       id: pluginId,
       instanceId: randomUUID(),
       clientBundle,
-      clientBundleHash: hashClientBundle(clientBundle),
+      clientBundleHash: input.clientBundleHash ?? hashClientBundle(clientBundle),
       requirements,
       methods: new Set(ready.methods),
       subscriptionMethods: new Set(ready.subscriptions ?? []),
