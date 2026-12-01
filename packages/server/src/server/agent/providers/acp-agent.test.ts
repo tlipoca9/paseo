@@ -6439,3 +6439,366 @@ describe("ACPAgentSession interrupt settlement and hung-cancel retirement (#3256
     }
   });
 });
+
+describe("ACP system prompt fallback injection", () => {
+  function makeSystemPromptSession(args: {
+    config?: Partial<AgentSessionConfig>;
+    handle?: AgentPersistenceHandle;
+    promptImpl?: (params: {
+      sessionId: string;
+      messageId?: string;
+      prompt: ContentBlock[];
+    }) => Promise<PromptResponse>;
+    loadSessionImpl?: (session: ACPAgentSession) => Promise<void>;
+  }) {
+    const promptCalls: Array<{ sessionId: string; messageId?: string; prompt: ContentBlock[] }> =
+      [];
+    const promptFn = vi.fn(
+      async (params: { sessionId: string; messageId?: string; prompt: ContentBlock[] }) => {
+        promptCalls.push(params);
+        if (args.promptImpl) {
+          return await args.promptImpl(params);
+        }
+        return { stopReason: "end_turn" as const };
+      },
+    );
+    const newSessionFn = vi.fn().mockResolvedValue({
+      sessionId: "acp-sys-1",
+      modes: null,
+      models: null,
+      configOptions: [],
+    });
+    let sessionRef!: ACPAgentSession;
+    const loadSessionFn = vi.fn(async () => {
+      if (args.loadSessionImpl) {
+        await args.loadSessionImpl(sessionRef);
+      }
+      return {
+        sessionId: args.handle?.sessionId ?? "acp-sys-1",
+        modes: null,
+        models: null,
+        configOptions: [],
+      };
+    });
+
+    class TestSession extends ACPAgentSession {
+      protected override async spawnProcess(): Promise<SpawnedACPProcess> {
+        return {
+          child: createProbeChildStub(),
+          connection: {
+            signal: new AbortController().signal,
+            newSession: newSessionFn,
+            loadSession: loadSessionFn,
+            prompt: promptFn,
+          } as unknown as ClientSideConnection,
+          initialize: {
+            agentCapabilities: { loadSession: true },
+          },
+        } as SpawnedACPProcess;
+      }
+    }
+
+    sessionRef = new TestSession(
+      {
+        provider: "cursor",
+        cwd: "/tmp/paseo-acp-sys",
+        ...args.config,
+      },
+      {
+        provider: "cursor",
+        logger: createTestLogger(),
+        defaultCommand: ["cursor-agent", "acp"],
+        defaultModes: [],
+        capabilities: {
+          supportsStreaming: true,
+          supportsSessionPersistence: true,
+          supportsDynamicModes: true,
+          supportsMcpServers: true,
+          supportsReasoningStream: true,
+          supportsToolInvocations: true,
+        },
+        handle: args.handle,
+      },
+    );
+
+    return { session: sessionRef, promptCalls, promptFn };
+  }
+
+  test("injects composed systemPrompt, daemonAppendSystemPrompt, and pluginAppendSystemPrompt on turn 1 only while keeping timeline user_message clean", async () => {
+    const { session, promptCalls } = makeSystemPromptSession({
+      config: {
+        systemPrompt: "Agent profile instructions.",
+        daemonAppendSystemPrompt: "Daemon instructions.",
+        pluginAppendSystemPrompt: ["Plugin one.", "Plugin two."],
+      },
+    });
+    const timelineItems: AgentTimelineItem[] = [];
+    session.subscribe((event) => {
+      if (event.type === "timeline") {
+        timelineItems.push(event.item);
+      }
+    });
+
+    await session.initializeNewSession();
+
+    // No turn has run yet, so persistence must not claim instructions were delivered.
+    const beforeTurn = session.describePersistence();
+    expect(beforeTurn?.metadata).not.toHaveProperty("paseoInstructionReceipt");
+    expect(beforeTurn?.metadata).not.toHaveProperty("daemonAppendSystemPrompt");
+    expect(beforeTurn?.metadata).not.toHaveProperty("pluginAppendSystemPrompt");
+    expect(beforeTurn?.metadata?.systemPrompt).toBe("Agent profile instructions.");
+
+    await session.run("First message");
+    await session.run("Second message");
+
+    expect(promptCalls).toHaveLength(2);
+    expect(promptCalls[0]?.prompt).toEqual([
+      {
+        type: "text",
+        text: [
+          "<system_instructions>",
+          "Agent profile instructions.",
+          "",
+          "Daemon instructions.",
+          "",
+          "Plugin one.",
+          "",
+          "Plugin two.",
+          "</system_instructions>",
+        ].join("\n"),
+      },
+      { type: "text", text: "First message" },
+    ]);
+    expect(promptCalls[1]?.prompt).toEqual([{ type: "text", text: "Second message" }]);
+
+    // Timeline user_message entries must not expose the injected instructions block.
+    expect(timelineItems).toEqual([
+      expect.objectContaining({ type: "user_message", text: "First message" }),
+      expect.objectContaining({ type: "user_message", text: "Second message" }),
+    ]);
+
+    const afterTurn = session.describePersistence();
+    expect(afterTurn?.metadata?.paseoInstructionReceipt).toEqual({
+      sessionId: "acp-sys-1",
+      digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+  });
+
+  test("skips re-injection when resuming with unchanged instructions and re-injects once when instructions change", async () => {
+    const first = makeSystemPromptSession({
+      config: {
+        systemPrompt: "Agent instructions.",
+        pluginAppendSystemPrompt: ["Plugin v1."],
+      },
+    });
+    await first.session.initializeNewSession();
+    await first.session.run("Turn 1");
+    const handle = first.session.describePersistence();
+    expect(handle).not.toBeNull();
+
+    // Resume with identical composed instructions -> no injection.
+    const resumedSame = makeSystemPromptSession({
+      config: {
+        systemPrompt: "Agent instructions.",
+        pluginAppendSystemPrompt: ["Plugin v1."],
+      },
+      handle: handle!,
+    });
+    await resumedSame.session.initializeResumedSession();
+    await resumedSame.session.run("Turn 2");
+    expect(resumedSame.promptCalls[0]?.prompt).toEqual([{ type: "text", text: "Turn 2" }]);
+
+    // Resume with updated plugin instructions -> inject once, then stop.
+    const resumedChanged = makeSystemPromptSession({
+      config: {
+        systemPrompt: "Agent instructions.",
+        pluginAppendSystemPrompt: ["Plugin v2."],
+      },
+      handle: handle!,
+    });
+    await resumedChanged.session.initializeResumedSession();
+    await resumedChanged.session.run("Turn 3");
+    await resumedChanged.session.run("Turn 4");
+    expect(resumedChanged.promptCalls[0]?.prompt).toEqual([
+      {
+        type: "text",
+        text: "<system_instructions>\nAgent instructions.\n\nPlugin v2.\n</system_instructions>",
+      },
+      { type: "text", text: "Turn 3" },
+    ]);
+    expect(resumedChanged.promptCalls[1]?.prompt).toEqual([{ type: "text", text: "Turn 4" }]);
+
+    const updatedHandle = resumedChanged.session.describePersistence();
+    expect(updatedHandle?.metadata?.paseoInstructionReceipt).not.toEqual(
+      handle?.metadata?.paseoInstructionReceipt,
+    );
+  });
+
+  test("retries injecting system instructions when turn 1 fails with an RPC error", async () => {
+    let attempts = 0;
+    const { session, promptCalls } = makeSystemPromptSession({
+      config: { systemPrompt: "Do not use tools." },
+      promptImpl: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("Transient RPC failure");
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    await session.initializeNewSession();
+    await expect(session.run("Try 1")).rejects.toThrow("Transient RPC failure");
+    expect(session.describePersistence()?.metadata).not.toHaveProperty("paseoInstructionReceipt");
+
+    await session.run("Try 2");
+    expect(promptCalls).toHaveLength(2);
+    expect(promptCalls[0]?.prompt[0]).toEqual({
+      type: "text",
+      text: "<system_instructions>\nDo not use tools.\n</system_instructions>",
+    });
+    expect(promptCalls[1]?.prompt[0]).toEqual({
+      type: "text",
+      text: "<system_instructions>\nDo not use tools.\n</system_instructions>",
+    });
+  });
+
+  test("strips injected system_instructions from loadSession history replay and import prompt previews", async () => {
+    const { session } = makeSystemPromptSession({
+      handle: { sessionId: "acp-replay-1", provider: "cursor" },
+      loadSessionImpl: async (s) => {
+        await s.sessionUpdate({
+          sessionId: "acp-replay-1",
+          update: {
+            sessionUpdate: "user_message_chunk",
+            messageId: "u-1",
+            content: {
+              type: "text",
+              text: "<system_instructions>\nBe concise.\n</system_instructions>\nReal first prompt",
+            },
+          } as SessionUpdate,
+        });
+        await s.sessionUpdate({
+          sessionId: "acp-replay-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "a-1",
+            content: { type: "text", text: "Reply 1" },
+          } as SessionUpdate,
+        });
+        await s.sessionUpdate({
+          sessionId: "acp-replay-1",
+          update: {
+            sessionUpdate: "user_message_chunk",
+            messageId: "u-only-sys",
+            content: {
+              type: "text",
+              text: "<system_instructions>\nOnly instructions\n</system_instructions>",
+            },
+          } as SessionUpdate,
+        });
+        await s.sessionUpdate({
+          sessionId: "acp-replay-1",
+          update: {
+            sessionUpdate: "user_message_chunk",
+            messageId: "u-2",
+            content: { type: "text", text: "Follow up" },
+          } as SessionUpdate,
+        });
+      },
+    });
+
+    await session.initializeResumedSession();
+    const history: AgentStreamEvent[] = [];
+    for await (const event of session.streamHistory()) {
+      history.push(event);
+    }
+
+    expect(history).toEqual([
+      {
+        type: "timeline",
+        provider: "cursor",
+        item: { type: "user_message", text: "Real first prompt", messageId: "u-1" },
+      },
+      {
+        type: "timeline",
+        provider: "cursor",
+        item: { type: "assistant_message", text: "Reply 1", messageId: "a-1" },
+      },
+      {
+        type: "timeline",
+        provider: "cursor",
+        item: { type: "user_message", text: "Follow up", messageId: "u-2" },
+      },
+    ]);
+
+    // Verify listImportableSessions also strips the injected prefix from prompt previews.
+    const terminator = new FakeTerminator();
+    const child = createProbeChildStub();
+    let probeClient: ACPClient | undefined;
+    class ImportPreviewClient extends ACPAgentClient {
+      protected override async spawnProcess(
+        _launchEnv?: Record<string, string>,
+        options?: { client?: ACPClient },
+      ): Promise<SpawnedACPProcess> {
+        probeClient = options?.client;
+        return {
+          child,
+          connection: {
+            listSessions: vi.fn().mockResolvedValue({
+              sessions: [
+                {
+                  sessionId: "acp-import-1",
+                  cwd: "/tmp/paseo-acp-sys",
+                  title: "Imported",
+                  updatedAt: "2026-12-01T00:00:00.000Z",
+                },
+              ],
+              nextCursor: null,
+            }),
+            loadSession: vi.fn(async () => {
+              await probeClient?.sessionUpdate({
+                sessionId: "acp-import-1",
+                update: {
+                  sessionUpdate: "user_message_chunk",
+                  messageId: "u-1",
+                  content: {
+                    type: "text",
+                    text: "<system_instructions>\nHidden instructions\n</system_instructions>\nVisible question",
+                  },
+                } as SessionUpdate,
+              });
+              return { modes: null, models: null, configOptions: [] };
+            }),
+            unstable_closeSession: vi.fn().mockResolvedValue({}),
+          },
+          initialize: {
+            agentCapabilities: {
+              loadSession: true,
+              sessionCapabilities: { list: {}, close: {} },
+            },
+          },
+        } as unknown as SpawnedACPProcess;
+      }
+    }
+
+    const importClient = new ImportPreviewClient({
+      provider: "cursor",
+      logger: createTestLogger(),
+      defaultCommand: ["cursor-agent", "acp"],
+      defaultModes: [],
+      terminateProcess: terminator.terminate,
+    });
+
+    await expect(importClient.listImportableSessions({ limit: 5 })).resolves.toEqual([
+      {
+        providerHandleId: "acp-import-1",
+        cwd: "/tmp/paseo-acp-sys",
+        title: "Imported",
+        firstPromptPreview: "Visible question",
+        lastPromptPreview: "Visible question",
+        lastActivityAt: new Date("2026-12-01T00:00:00.000Z"),
+      },
+    ]);
+  });
+});

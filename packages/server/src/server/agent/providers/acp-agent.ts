@@ -121,6 +121,7 @@ import {
 } from "../create-agent-mode.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
 import { StaleProviderSessionError } from "../stale-provider-session-error.js";
+import { composeAgentSystemPrompt } from "../system-prompt.js";
 import {
   checkProviderLaunchAvailable,
   createProviderEnv,
@@ -656,7 +657,8 @@ class ACPImportHistoryCollector {
     current: { messageId: string | null; text: string } | null;
     hasConversation: boolean;
   }): void {
-    if (state.current?.text.trim()) state.completed.push(state.current.text);
+    const text = state.current ? stripInjectedACPSystemInstructions(state.current.text) : "";
+    if (text.trim()) state.completed.push(text);
     state.current = null;
   }
 }
@@ -2065,6 +2067,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private readonly resumePurpose: AgentResumePurpose;
 
   private readonly config: AgentSessionConfig;
+  private readonly composedSystemPrompt: string | undefined;
+  private readonly configuredSystemPromptDigest: string | null;
+  private instructionReceipt: ACPInstructionReceipt | null;
+  private pendingTurnInstructionReceipt: {
+    turnId: string;
+    receipt: ACPInstructionReceipt;
+  } | null = null;
   private child: ChildProcessWithoutNullStreams | null = null;
   private connection: ClientSideConnection | null = null;
   private agentCapabilities: ACPAgentCapabilities | null = null;
@@ -2144,6 +2153,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.initialHandle = options.handle;
     this.resumePurpose = options.resumePurpose ?? "interactive";
     this.config = { ...config, provider: options.provider };
+    this.composedSystemPrompt = composeAgentSystemPrompt(this.config);
+    this.configuredSystemPromptDigest = this.composedSystemPrompt
+      ? hashACPSystemPrompt(this.composedSystemPrompt)
+      : null;
+    this.instructionReceipt = readACPInstructionReceipt(
+      options.handle?.metadata?.paseoInstructionReceipt,
+    );
     this.currentMode = config.modeId ?? null;
     this.currentModel = config.model ?? null;
     this.thinkingOptionId = config.thinkingOptionId ?? null;
@@ -2348,6 +2364,19 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
     this.emitSubmittedUserMessage(prompt, messageId, turnId, options?.clientMessageId);
 
+    const pendingSystemPrompt = this.pendingSystemPromptForTurn();
+    if (pendingSystemPrompt && this.configuredSystemPromptDigest) {
+      this.pendingTurnInstructionReceipt = {
+        turnId,
+        receipt: {
+          sessionId: this.sessionId,
+          digest: this.configuredSystemPromptDigest,
+        },
+      };
+    } else {
+      this.pendingTurnInstructionReceipt = null;
+    }
+
     const connection = this.connection;
     const child = this.child;
     const failOnDisconnect = () => void this.failDisconnectedTurn(turnId, child);
@@ -2356,7 +2385,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       .prompt({
         sessionId: this.sessionId,
         messageId,
-        prompt: toACPContentBlocks(prompt),
+        prompt: toACPContentBlocks(prompt, pendingSystemPrompt),
       })
       .then((response) => {
         if (this.closed || this.retiringForInterrupt || this.activeForegroundTurnId !== turnId) {
@@ -3020,7 +3049,16 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     if (!this.sessionId) {
       return null;
     }
-    const { providerOptions: _providerOptions, ...persistedConfig } = this.config;
+    const {
+      providerOptions: _providerOptions,
+      daemonAppendSystemPrompt: _daemonAppendSystemPrompt,
+      pluginAppendSystemPrompt: _pluginAppendSystemPrompt,
+      ...persistedConfig
+    } = this.config;
+    const instructionReceipt =
+      this.instructionReceipt?.sessionId === this.sessionId
+        ? { ...this.instructionReceipt }
+        : undefined;
     return {
       provider: this.provider,
       sessionId: this.sessionId,
@@ -3028,6 +3066,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       metadata: {
         ...persistedConfig,
         title: this.currentTitle,
+        ...(instructionReceipt ? { paseoInstructionReceipt: instructionReceipt } : {}),
       },
     };
   }
@@ -3911,10 +3950,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       return [];
     }
     this.pendingUserMessage = null;
+    const text = stripInjectedACPSystemInstructions(pending.text);
+    if (!text.trim()) {
+      return [];
+    }
     return [
       this.wrapTimeline({
         type: "user_message",
-        text: pending.text,
+        text,
         ...(pending.messageId ? { messageId: pending.messageId } : {}),
       }),
     ];
@@ -4075,7 +4118,28 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     });
   }
 
+  private pendingSystemPromptForTurn(): string | undefined {
+    if (!this.composedSystemPrompt || !this.configuredSystemPromptDigest || !this.sessionId) {
+      return undefined;
+    }
+    if (
+      this.instructionReceipt?.sessionId === this.sessionId &&
+      this.instructionReceipt.digest === this.configuredSystemPromptDigest
+    ) {
+      return undefined;
+    }
+    return this.composedSystemPrompt;
+  }
+
+  private commitPendingInstructionReceipt(turnId: string): void {
+    if (this.pendingTurnInstructionReceipt?.turnId === turnId) {
+      this.instructionReceipt = this.pendingTurnInstructionReceipt.receipt;
+      this.pendingTurnInstructionReceipt = null;
+    }
+  }
+
   private handlePromptResponse(response: PromptResponse, turnId: string): void {
+    this.commitPendingInstructionReceipt(turnId);
     this.currentTurnUsage = mapACPUsage(response.usage) ?? this.currentTurnUsage;
 
     switch (response.stopReason) {
@@ -4184,6 +4248,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     }
     this.activeForegroundTurnId = null;
     this.fallbackAssistantMessageId = null;
+    if (
+      this.pendingTurnInstructionReceipt &&
+      (!event.turnId || this.pendingTurnInstructionReceipt.turnId === event.turnId)
+    ) {
+      this.pendingTurnInstructionReceipt = null;
+    }
     if (this.submittedUserMessageTurnId === event.turnId) {
       this.submittedUserMessageTurnId = null;
     }
@@ -4432,12 +4502,56 @@ function normalizeMcpServers(servers?: Record<string, McpServerConfig>): McpServ
   });
 }
 
-function toACPContentBlocks(prompt: AgentPromptInput): ContentBlock[] {
-  if (typeof prompt === "string") {
-    return [{ type: "text", text: prompt }];
+interface ACPInstructionReceipt {
+  sessionId: string;
+  digest: string;
+}
+
+const ACP_SYSTEM_INSTRUCTIONS_PREFIX_RE =
+  /^<system_instructions>\r?\n[\s\S]*?\r?\n<\/system_instructions>(?:\r?\n)*/;
+
+function hashACPSystemPrompt(instructions: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ version: 1, instructions }))
+    .digest("hex");
+}
+
+function readACPInstructionReceipt(value: unknown): ACPInstructionReceipt | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const receipt = value as Record<string, unknown>;
+  if (typeof receipt.sessionId !== "string" || typeof receipt.digest !== "string") {
+    return null;
+  }
+  if (!/^[a-f0-9]{64}$/.test(receipt.digest)) {
+    return null;
+  }
+  return { sessionId: receipt.sessionId, digest: receipt.digest };
+}
+
+function formatACPSystemInstructionsBlock(instructions: string): string {
+  return `<system_instructions>\n${instructions}\n</system_instructions>`;
+}
+
+function stripInjectedACPSystemInstructions(text: string): string {
+  return text.replace(ACP_SYSTEM_INSTRUCTIONS_PREFIX_RE, "");
+}
+
+function toACPContentBlocks(prompt: AgentPromptInput, systemInstructions?: string): ContentBlock[] {
+  const contentBlocks: ContentBlock[] = [];
+  if (systemInstructions) {
+    contentBlocks.push({
+      type: "text",
+      text: formatACPSystemInstructionsBlock(systemInstructions),
+    });
   }
 
-  const contentBlocks: ContentBlock[] = [];
+  if (typeof prompt === "string") {
+    contentBlocks.push({ type: "text", text: prompt });
+    return contentBlocks;
+  }
+
   for (const block of prompt) {
     switch (block.type) {
       case "text":
@@ -4949,7 +5063,13 @@ function coerceSessionConfigMetadata(
   if (!metadata || typeof metadata !== "object") {
     return {};
   }
-  return metadata as Partial<AgentSessionConfig>;
+  const {
+    paseoInstructionReceipt: _receipt,
+    daemonAppendSystemPrompt: _daemonAppendSystemPrompt,
+    pluginAppendSystemPrompt: _pluginAppendSystemPrompt,
+    ...rest
+  } = metadata as Record<string, unknown>;
+  return rest as Partial<AgentSessionConfig>;
 }
 
 async function settlesWithin(promise: Promise<void>, timeoutMs: number): Promise<boolean> {
