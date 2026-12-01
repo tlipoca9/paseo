@@ -191,6 +191,9 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
   ): Promise<AgentTimelineFetchResult> {
     return this.defer(() => this.inner.fetch(scope, options));
   }
+  hydrateRows(scope: TimelineScope, seqStarts: readonly number[]): Promise<ProjectedTimelineRow[]> {
+    return this.defer(() => this.inner.hydrateRows(scope, seqStarts));
+  }
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     this.readRowsCalls += 1;
     return this.defer(() => this.inner.readRows(scope));
@@ -200,5 +203,8 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
   }
   lastAssistantMessage(scope: TimelineScope): Promise<string | null> {
     return this.defer(() => this.inner.lastAssistantMessage(scope));
+  }
+  close(): Promise<void> {
+    return this.defer(() => this.inner.close?.());
   }
 }
