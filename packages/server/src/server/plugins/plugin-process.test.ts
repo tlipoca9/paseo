@@ -70,6 +70,18 @@ it("keeps React, esbuild, TypeScript, undici, and heavy protocol/Zod v3 graphs o
                 errors: [{ text: `Heavy dependency ${path} imported by ${importer}` }],
               }),
             );
+            context.onResolve(
+              { filter: /^\.\/daemon-protocol-codec-strict\.js$/ },
+              ({ path, kind, importer }) => {
+                if (
+                  kind === "dynamic-import" &&
+                  /[\\/]daemon-protocol-codec-loader\.js$/.test(importer)
+                ) {
+                  return { path, external: true };
+                }
+                return null;
+              },
+            );
             context.onLoad(
               {
                 filter: /(ws-outbound\.aot\.js|protocol\/dist\/messages\.js|zod\/v3\/)/,

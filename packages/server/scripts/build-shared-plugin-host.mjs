@@ -37,6 +37,27 @@ function resolveZodLocalesEntryPath() {
   return path.join(path.dirname(zodPackageJson), "v4", "locales", "index.js");
 }
 
+function resolveStrictProtocolCodecEntryPath() {
+  const clientCorePath = localRequire.resolve("@getpaseo/client/internal/daemon-client-core");
+  return path.join(path.dirname(clientCorePath), "daemon-protocol-codec-strict.js");
+}
+
+function generateLazyStrictProtocolCodecLoaderModule() {
+  return [
+    'import path from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    "let cachedStrictCodec = null;",
+    "export function getLoadedStrictProtocolCodec() { return cachedStrictCodec; }",
+    "export function loadStrictProtocolCodec() {",
+    "  if (!cachedStrictCodec) {",
+    '    const sidecar = path.join(path.dirname(fileURLToPath(import.meta.url)), "daemon-protocol-codec-strict.cjs");',
+    "    cachedStrictCodec = require(sidecar).strictProtocolCodec;",
+    "  }",
+    "  return Promise.resolve(cachedStrictCodec);",
+    "}",
+  ].join("\n");
+}
+
 function generateLazyZodLocalesModule(sourceText) {
   const names = [];
   for (const match of sourceText.matchAll(/export\s*\{\s*default\s+as\s+([A-Za-z0-9_$]+)\s*\}/g)) {
@@ -68,6 +89,8 @@ export async function buildSharedPluginHostBundle({ outDir }) {
   const zodLocalesEntryPath = resolveZodLocalesEntryPath();
   const zodLocalesSource = await readFile(zodLocalesEntryPath, "utf8");
   const lazyZodLocalesSource = generateLazyZodLocalesModule(zodLocalesSource);
+  const strictProtocolCodecEntryPath = resolveStrictProtocolCodecEntryPath();
+  const lazyStrictProtocolCodecLoaderSource = generateLazyStrictProtocolCodecLoaderModule();
 
   await Promise.all([
     build({
@@ -104,10 +127,25 @@ export async function buildSharedPluginHostBundle({ outDir }) {
               loader: "js",
               resolveDir: path.dirname(zodLocalesEntryPath),
             }));
+            context.onLoad({ filter: /[\\/]daemon-protocol-codec-loader\.js$/ }, () => ({
+              contents: lazyStrictProtocolCodecLoaderSource,
+              loader: "js",
+              resolveDir: path.dirname(strictProtocolCodecEntryPath),
+            }));
           },
         },
       ],
       outfile: path.join(outDir, SHARED_PLUGIN_HOST_BUNDLE_NAME),
+      logLevel: "warning",
+    }),
+    build({
+      entryPoints: [strictProtocolCodecEntryPath],
+      bundle: true,
+      minify: true,
+      format: "cjs",
+      platform: "node",
+      target: "node22",
+      outfile: path.join(outDir, "daemon-protocol-codec-strict.cjs"),
       logLevel: "warning",
     }),
     build({
