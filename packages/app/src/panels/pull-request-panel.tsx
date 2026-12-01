@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { useRetainedPullRequestData } from "./pull-request/data";
 import {
   pullRequestPanelPresentation,
@@ -8,8 +9,11 @@ import { useTranslation } from "react-i18next";
 import invariant from "tiny-invariant";
 import { usePaneContext } from "@/panels/pane-context";
 import { definePanel } from "@/panels/panel-registry";
-import { PullRequestContent } from "@/panels/pull-request";
 import { useWorkspaceDirectory } from "@/stores/session-store-hooks";
+
+const LazyPullRequestContent = lazy(() =>
+  import("@/panels/pull-request").then((mod) => ({ default: mod.PullRequestContent })),
+);
 
 const CENTERED_PADDED_STYLE = {
   flex: 1,
@@ -32,7 +36,14 @@ function PullRequestPanel() {
     );
   }
   return (
-    <PullRequestContent serverId={serverId} workspaceId={workspaceId} cwd={cwd} prPane={prPane} />
+    <Suspense fallback={null}>
+      <LazyPullRequestContent
+        serverId={serverId}
+        workspaceId={workspaceId}
+        cwd={cwd}
+        prPane={prPane}
+      />
+    </Suspense>
   );
 }
 

@@ -1,12 +1,15 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useSyncExternalStore } from "react";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative } from "@/constants/platform";
 import { useDirectoryDemand } from "@/hooks/use-directory-demand";
 import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { useHasHydratedWorkspaces, useProjectRootPaths } from "@/stores/session-store-hooks";
 import { getOnboardingModel } from "./internal/onboarding-instance";
-import { OnboardingModal } from "./internal/onboarding-modal";
 import { useSetupHostServerId } from "./internal/use-setup-host";
+
+const LazyOnboardingModal = lazy(() =>
+  import("./internal/onboarding-modal").then((mod) => ({ default: mod.OnboardingModal })),
+);
 
 /** Mounted once by the app shell. Decides whether setup opens, then owns the modal. */
 export function OnboardingHost() {
@@ -36,5 +39,9 @@ function OnboardingGate() {
   }, [model, serverId, isConnected, hasHydratedWorkspaces, hasProjects, isCompact]);
 
   if (state.status !== "open") return null;
-  return <OnboardingModal model={model} state={state} />;
+  return (
+    <Suspense fallback={null}>
+      <LazyOnboardingModal model={model} state={state} />
+    </Suspense>
+  );
 }

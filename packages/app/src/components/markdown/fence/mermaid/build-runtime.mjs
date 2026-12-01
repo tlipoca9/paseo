@@ -8,6 +8,7 @@ const appRoot = path.resolve(__dirname, "../../../../..");
 const repoRoot = path.resolve(appRoot, "../..");
 const entry = path.join(__dirname, "runtime/entry.ts");
 const output = path.join(__dirname, "runtime/html.gen.ts");
+const staticHtmlOutput = path.join(appRoot, "public/mermaid-sandbox.html");
 
 const result = await esbuild.build({
   entryPoints: [entry],
@@ -93,4 +94,7 @@ export const mermaidRuntimeHtml = ${JSON.stringify(html)};
 `;
 
 await fs.writeFile(output, contents);
+await fs.mkdir(path.dirname(staticHtmlOutput), { recursive: true });
+await fs.writeFile(staticHtmlOutput, html);
 console.log(`Wrote ${path.relative(repoRoot, output)} (${html.length} bytes)`);
+console.log(`Wrote ${path.relative(repoRoot, staticHtmlOutput)} (${html.length} bytes)`);

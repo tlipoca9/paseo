@@ -22,6 +22,8 @@ import * as Linking from "expo-linking";
 import { Stack, useNavigationContainerRef, usePathname, useRouter } from "expo-router";
 import {
   createContext,
+  lazy,
+  Suspense,
   type ReactNode,
   useCallback,
   useContext,
@@ -36,7 +38,6 @@ import { GestureDetector, GestureHandlerRootView } from "react-native-gesture-ha
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { AppearanceProvider } from "@/appearance/provider";
-import { CommandCenter } from "@/command-center/command-center";
 import { CommandCenterRootActions } from "@/command-center/root-registration";
 import { CommandCenterProvider } from "@/command-center/provider";
 import { CommandCenterWorkspaceActions } from "@/command-center/workspace-registration";
@@ -45,12 +46,10 @@ import { AddProjectFlowHost } from "@/components/add-project-flow-host";
 import { WorktreeSetupCalloutSource } from "@/components/worktree-setup-callout-source";
 import { DownloadToast } from "@/components/download-toast";
 import { QuittingOverlay } from "@/components/quitting-overlay";
-import { KeyboardShortcutsDialog } from "@/components/keyboard-shortcuts-dialog";
 import { ChangelogHost } from "@/changelog";
 import { OnboardingHost, useIsSetupDecisionPending } from "@/onboarding";
 import { AppDiagnosticHost } from "@/components/app-diagnostic-host";
 import { AppearanceStyleBoundary } from "@/components/appearance-style-boundary";
-import { LeftSidebar } from "@/components/left-sidebar";
 import { WindowSidebarMenuToggle } from "@/components/headers/sidebar-menu-toggle";
 import { DesktopWindowControls } from "@/components/desktop/window-controls";
 import { SidebarModelProvider } from "@/components/sidebar/sidebar-model";
@@ -60,11 +59,11 @@ import { WorkspaceRenameHost } from "@/components/workspace-rename-host";
 import { WorkspaceArchiveUndoShortcutHost } from "@/workspace/archive-undo";
 import { WorkspaceExplorerOpenGesture } from "@/mobile-panels/explorer-open-gesture";
 import { ProviderSettingsHost } from "@/components/provider-settings-host";
-import { WorkspaceSetupDialog } from "@/components/workspace-setup-dialog";
 import { WorkspaceShortcutTargetsSubscriber } from "@/components/workspace-shortcut-targets-subscriber";
 import { FloatingPanelPortalHost } from "@/components/ui/floating-panel-portal";
 import { HostChooserModal, useHostChooser } from "@/hosts/host-chooser";
-import { HostConfirmationSheet } from "@/hosts/host-confirmation-sheet";
+import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
+import { useWorkspaceSetupStore } from "@/stores/workspace-setup-store";
 import { HEADER_INNER_HEIGHT, useIsCompactFormFactor } from "@/constants/layout";
 import {
   canDesktopAppSidebarShare,
@@ -124,6 +123,7 @@ import { polyfillCrypto } from "@/polyfills/crypto";
 import {
   getHostRuntimeStore,
   hasConfiguredLocalDaemonOverride,
+  useHostConfirmation,
   useHostRegistryLoaded,
   useHostRuntimeClient,
   useHostRuntimeIsConnected,
@@ -154,6 +154,82 @@ import { NotificationOpenRouter } from "@/notification-open/react";
 import { ensureOsNotificationPermission } from "@/utils/os-notifications";
 
 polyfillCrypto();
+
+const LazyCommandCenterImpl = lazy(() =>
+  import("@/command-center/command-center").then((mod) => ({ default: mod.CommandCenter })),
+);
+const LazyWorkspaceSetupDialogImpl = lazy(() =>
+  import("@/components/workspace-setup-dialog").then((mod) => ({
+    default: mod.WorkspaceSetupDialog,
+  })),
+);
+const LazyKeyboardShortcutsDialogImpl = lazy(() =>
+  import("@/components/keyboard-shortcuts-dialog").then((mod) => ({
+    default: mod.KeyboardShortcutsDialog,
+  })),
+);
+const LazyHostConfirmationSheetImpl = lazy(() =>
+  import("@/hosts/host-confirmation-sheet").then((mod) => ({
+    default: mod.HostConfirmationSheet,
+  })),
+);
+const LazyLeftSidebarImpl = lazy(() =>
+  import("@/components/left-sidebar").then((mod) => ({
+    default: mod.LeftSidebar,
+  })),
+);
+
+function LazyCommandCenterHost() {
+  const open = useKeyboardShortcutsStore((state) => state.commandCenterOpen);
+  const mounted = useLatchedBoolean(open);
+  if (!mounted) {
+    return null;
+  }
+  return (
+    <Suspense fallback={null}>
+      <LazyCommandCenterImpl />
+    </Suspense>
+  );
+}
+
+function LazyWorkspaceSetupDialogHost() {
+  const hasPending = useWorkspaceSetupStore((state) => state.pendingWorkspaceSetup !== null);
+  const mounted = useLatchedBoolean(hasPending);
+  if (!mounted) {
+    return null;
+  }
+  return (
+    <Suspense fallback={null}>
+      <LazyWorkspaceSetupDialogImpl />
+    </Suspense>
+  );
+}
+
+function LazyKeyboardShortcutsDialogHost() {
+  const open = useKeyboardShortcutsStore((state) => state.shortcutsDialogOpen);
+  const mounted = useLatchedBoolean(open);
+  if (!mounted) {
+    return null;
+  }
+  return (
+    <Suspense fallback={null}>
+      <LazyKeyboardShortcutsDialogImpl />
+    </Suspense>
+  );
+}
+
+function LazyHostConfirmationSheetHost() {
+  const { pending } = useHostConfirmation();
+  const mounted = useLatchedBoolean(pending !== null);
+  if (!mounted) {
+    return null;
+  }
+  return (
+    <Suspense fallback={null}>
+      <LazyHostConfirmationSheetImpl />
+    </Suspense>
+  );
+}
 
 export interface HostRuntimeBootstrapState {
   splashError: string | null;
@@ -565,13 +641,13 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
         <WorkspacePinShortcutHandler />
         <WorkspaceRenameHost />
         <WorkspaceArchiveUndoShortcutHost />
-        <CommandCenter />
+        <LazyCommandCenterHost />
         <AddProjectFlowHost />
         <HostChooserModal />
-        <HostConfirmationSheet />
+        <LazyHostConfirmationSheetHost />
         <ProviderSettingsHost />
-        <WorkspaceSetupDialog />
-        <KeyboardShortcutsDialog />
+        <LazyWorkspaceSetupDialogHost />
+        <LazyKeyboardShortcutsDialogHost />
         <AppDiagnosticHost />
         <ChangelogHost />
         <QuittingOverlay />
@@ -660,7 +736,9 @@ function SidebarChrome({
       keyboardNavigationActive={keyboardShortcutsEnabled && hardwareKeyboardPresent}
     >
       {mounted || presentation === "suspended" ? (
-        <LeftSidebar active={active} desktopOverlay={overlay && !isCompactLayout} />
+        <Suspense fallback={null}>
+          <LazyLeftSidebarImpl active={active} desktopOverlay={overlay && !isCompactLayout} />
+        </Suspense>
       ) : null}
       <WorkspaceShortcutTargetsSubscriber enabled={keyboardShortcutsEnabled} />
     </SidebarModelProvider>

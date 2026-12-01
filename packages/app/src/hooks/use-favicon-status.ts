@@ -12,7 +12,10 @@ import { useHosts } from "@/runtime/host-runtime";
 type ColorScheme = "dark" | "light";
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const FAVICON_IMAGES: Record<ColorScheme, Record<FaviconStatus, { uri: string } | number>> = {
+const FAVICON_IMAGES: Record<
+  ColorScheme,
+  Record<FaviconStatus, { uri: string } | string | number>
+> = {
   dark: {
     none: require("../../assets/images/favicon-dark.png"),
     running: require("../../assets/images/favicon-dark-running.png"),
@@ -28,6 +31,9 @@ const FAVICON_IMAGES: Record<ColorScheme, Record<FaviconStatus, { uri: string } 
 
 function getFaviconUri(status: FaviconStatus, colorScheme: ColorScheme): string {
   const image = FAVICON_IMAGES[colorScheme][status];
+  if (typeof image === "string") {
+    return image;
+  }
   if (typeof image === "object" && "uri" in image) {
     return image.uri;
   }
