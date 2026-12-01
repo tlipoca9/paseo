@@ -523,6 +523,18 @@ function resolveWorktreesRoot(
     : path.resolve(paseoHome, expandedRoot);
 }
 
+function resolveWorktreeGcConfig(
+  env: NodeJS.ProcessEnv,
+  persisted: ReturnType<typeof loadPersistedConfig>,
+): { enabled: boolean; idleDays: number } {
+  const envEnabled = parseBooleanEnv(env.PASEO_WORKTREE_GC_ENABLED);
+  const envIdleDays = parsePositiveIntegerEnv(env.PASEO_WORKTREE_GC_IDLE_DAYS);
+  return {
+    enabled: envEnabled ?? persisted.worktrees?.gc?.enabled ?? true,
+    idleDays: envIdleDays ?? persisted.worktrees?.gc?.idleDays ?? 14,
+  };
+}
+
 function resolveAppendSystemPrompt(persisted: ReturnType<typeof loadPersistedConfig>): string {
   return persisted.daemon?.appendSystemPrompt ?? "";
 }
@@ -668,6 +680,7 @@ export function resolveConfigFromPersisted(
     paseoHome,
     desktopManaged: env.PASEO_DESKTOP_MANAGED === "1",
     worktreesRoot: resolveWorktreesRoot(paseoHome, persisted),
+    worktreeGc: resolveWorktreeGcConfig(env, persisted),
     pluginRegistries: persisted.pluginRegistries,
     pluginRegistryUrl: env.PASEO_PLUGIN_REGISTRY,
     mcpDebug: env.MCP_DEBUG === "1",

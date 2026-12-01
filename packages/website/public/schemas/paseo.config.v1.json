@@ -383,6 +383,22 @@
             }
           },
           "additionalProperties": false
+        },
+        "gc": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Enable low-priority background cleanup of idle, clean Paseo-owned worktrees. Defaults to true.",
+              "type": "boolean"
+            },
+            "idleDays": {
+              "description": "Minimum idle age in days before a clean Paseo worktree becomes eligible for GC. Defaults to 14.",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

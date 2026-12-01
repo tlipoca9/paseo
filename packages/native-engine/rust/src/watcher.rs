@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 const EVENT_CHANNEL_CAPACITY: usize = 8_192;
 const FSEVENT_LATENCY_MS: u64 = 15;
 const DEFAULT_COALESCE_WINDOW_MS: u64 = 100;
-const MAX_MOVED_DIR_WALK_ENTRIES: usize = 4_096;
+const MAX_MOVED_DIR_WALK_ENTRIES: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTier {
@@ -734,6 +734,14 @@ fn process_notify_event(sub: &mut SubscriptionState, event: Event, metrics: &Arc
         return;
     }
 
+    // macOS FSEvents sets MustScanSubDirs / UserDropped / KernelDropped (`Flag::Rescan`) when
+    // a high-rate burst overflows the kernel delivery buffer. Recover by walking only the
+    // affected directory (or watched root) with IgnoreRules pruning — no persistent inventory.
+    if event.need_rescan() {
+        handle_rescan_event(sub, &event.paths, metrics);
+        return;
+    }
+
     for path in event.paths {
         let canonical_path = normalize_lexical(&path);
 
@@ -781,6 +789,48 @@ fn process_notify_event(sub: &mut SubscriptionState, event: Event, metrics: &Arc
 
         let kind = classify_change_kind_with_meta(&event.kind, meta.is_some());
         enqueue_change(sub, canonical_path, kind, metrics);
+    }
+}
+
+fn handle_rescan_event(
+    sub: &mut SubscriptionState,
+    paths: &[PathBuf],
+    metrics: &Arc<WatchMetrics>,
+) {
+    match sub.tier {
+        FocusTier::Cold => {}
+        FocusTier::Warm => {
+            if let Some(ref git_roots) = sub.git_roots {
+                let head_path = git_roots.worktree_git_dir.join("HEAD");
+                if head_path.exists() {
+                    enqueue_change(sub, head_path, FileChangeKind::Update, metrics);
+                }
+            }
+        }
+        FocusTier::Focused => {
+            let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
+            for raw in paths {
+                let canonical = normalize_lexical(raw);
+                let target = if canonical.starts_with(&sub.canonical_root) && canonical.is_dir() {
+                    canonical
+                } else {
+                    sub.canonical_root.clone()
+                };
+                if !dirs_to_scan.contains(&target) {
+                    dirs_to_scan.push(target);
+                }
+            }
+            if dirs_to_scan.is_empty() {
+                dirs_to_scan.push(sub.canonical_root.clone());
+            }
+            for dir in dirs_to_scan {
+                if dir != sub.canonical_root && sub.ignore_rules.is_ignored(&dir, true) {
+                    metrics.ignored_event_count.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                emit_moved_directory_files(sub, &dir, metrics);
+            }
+        }
     }
 }
 
@@ -1138,6 +1188,62 @@ mod tests {
         thread::sleep(Duration::from_millis(120));
         assert_eq!(sink.events().len(), count_after_unsub);
 
+        manager.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focused_tier_recovers_all_files_on_fsevents_rescan_burst() {
+        let dir = temp_dir("rescan-burst");
+        let ignored = dir.join("generated");
+        fs::create_dir_all(&ignored).unwrap();
+        let sink = RecordingSink::new();
+        let manager = WatchManager::new(sink.clone());
+
+        let (sub_id, _gen) = manager
+            .subscribe(SubscribeRequest {
+                directory: dir.to_string_lossy().into_owned(),
+                tier: FocusTier::Focused,
+                ignore_paths: vec![ignored.to_string_lossy().into_owned()],
+                respect_gitignore: true,
+                prune_default_artifacts: true,
+                coalesce_window_ms: Some(50),
+            })
+            .unwrap();
+
+        for i in 0..100 {
+            fs::write(ignored.join(format!("ignored-{i}.txt")), format!("{i}")).unwrap();
+        }
+        let expected: std::collections::HashSet<String> = (0..1_000)
+            .map(|i| {
+                let p = dir.join(format!("outside-{i}.txt"));
+                fs::write(&p, format!("{i}")).unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let delivered: std::collections::HashSet<String> =
+                sink.events().into_iter().map(|e| e.path).collect();
+            if expected.is_subset(&delivered) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let delivered: std::collections::HashSet<String> =
+            sink.events().into_iter().map(|e| e.path).collect();
+        let missing: Vec<&String> = expected.difference(&delivered).collect();
+        assert!(missing.is_empty(), "missing {} paths", missing.len());
+        let ignored_prefix = ignored.to_string_lossy().into_owned();
+        assert!(
+            !delivered.iter().any(|p| p.starts_with(&ignored_prefix)),
+            "ignored directory paths must not be delivered"
+        );
+        assert_eq!(manager.diagnostics().native_tracked_file_count, 0);
+
+        manager.unsubscribe(sub_id).unwrap();
         manager.close();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -339,6 +339,7 @@ function createFallbackWorkspaceGitService(): WorkspaceGitService {
         pendingReconciliationWorkCount: 0,
         pendingClassificationCount: 0,
         reconciliationInFlightCount: 0,
+        focusTierCounts: { focused: 0, warm: 0, cold: 0 },
         reconciliationCount: 0,
         scopedReconciliationCount: 0,
         fullReconciliationCount: 0,

@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises";
+import type { FocusTier } from "@getpaseo/native-engine";
 import type {
   FileChange,
   FileChangeType,
@@ -11,6 +12,7 @@ import type {
   CreateObservationBackend,
   ObservationBackend,
   ObservationHost,
+  ObservationNativeOptions,
   ObserverMetrics,
 } from "./contracts.js";
 import type { PathContainmentMatcher } from "../../../utils/path.js";
@@ -20,27 +22,38 @@ import { toError } from "./paths.js";
 const EVENT_BATCH_DELAY_MS = 10;
 
 export interface ManagedObservation {
+  readonly root: string;
+  readonly focusManaged: boolean;
   start(): Promise<void>;
   subscription(): FileObserverSubscription;
+  getFocusTier(): FocusTier;
+  setFocusTier(tier: FocusTier): Promise<void>;
   close(): Promise<void>;
-  getDiagnostics(): BackendDiagnostics & { pendingEventCount: number };
+  getDiagnostics(): BackendDiagnostics & { pendingEventCount: number; focusTier: FocusTier };
 }
 
-export function createManagedObservation(input: {
+export interface CreateManagedObservationInput {
   root: string;
   callback: FileObserverCallback;
   options: FileObserverOptions;
+  initialFocusTier?: FocusTier;
+  focusManaged?: boolean;
   paths: ObserverPaths;
   metrics: ObserverMetrics;
   createBackend: CreateObservationBackend;
+  onFocusTierRequested?: (tier: FocusTier) => Promise<void>;
   onClosed: () => void;
-}): ManagedObservation {
+}
+
+export function createManagedObservation(input: CreateManagedObservationInput): ManagedObservation {
   return new Observation(input);
 }
 
 class Observation implements ManagedObservation, ObservationHost {
   readonly root: string;
+  readonly focusManaged: boolean;
   readonly metrics: ObserverMetrics;
+  private focusTier: FocusTier;
   private ignoredRoots: string[];
   private ignoreMatcher: PathContainmentMatcher;
   private status: "open" | "failed" | "closed" = "open";
@@ -49,18 +62,10 @@ class Observation implements ManagedObservation, ObservationHost {
   private flushTimer: NodeJS.Timeout | null = null;
   private closePromise: Promise<void> | null = null;
 
-  constructor(
-    private readonly input: {
-      root: string;
-      callback: FileObserverCallback;
-      options: FileObserverOptions;
-      paths: ObserverPaths;
-      metrics: ObserverMetrics;
-      createBackend: CreateObservationBackend;
-      onClosed: () => void;
-    },
-  ) {
+  constructor(private readonly input: CreateManagedObservationInput) {
     this.root = input.root;
+    this.focusManaged = input.focusManaged ?? input.options.focusTier !== undefined;
+    this.focusTier = input.initialFocusTier ?? input.options.focusTier ?? "focused";
     this.metrics = input.metrics;
     this.ignoredRoots = input.paths.normalizeIgnoredRoots(input.root, input.options.ignore ?? []);
     this.ignoreMatcher = input.paths.createIgnoreMatcher(this.ignoredRoots);
@@ -85,7 +90,45 @@ class Observation implements ManagedObservation, ObservationHost {
   subscription(): FileObserverSubscription {
     return {
       updateIgnore: (paths) => this.updateIgnore(paths),
+      setFocusTier: (tier) => {
+        if (this.input.onFocusTierRequested) {
+          return this.input.onFocusTierRequested(tier);
+        }
+        return this.setFocusTier(tier);
+      },
       unsubscribe: () => this.close(),
+    };
+  }
+
+  getFocusTier(): FocusTier {
+    return this.focusTier;
+  }
+
+  async setFocusTier(tier: FocusTier): Promise<void> {
+    if (!this.isActive() || this.focusTier === tier) return;
+    this.focusTier = tier;
+    if (tier === "cold") {
+      this.cancelDelivery();
+    }
+    if (this.backend.setFocusTier) {
+      try {
+        await this.backend.setFocusTier(tier);
+      } catch (error) {
+        this.fail(toError(error));
+        throw error;
+      }
+    }
+  }
+
+  getIgnoredRoots(): string[] {
+    return this.ignoredRoots;
+  }
+
+  getNativeOptions(): ObservationNativeOptions {
+    return {
+      respectGitignore: this.input.options.respectGitignore ?? true,
+      pruneDefaultArtifacts: this.input.options.pruneDefaultArtifacts ?? true,
+      coalesceWindowMs: this.input.options.coalesceWindowMs,
     };
   }
 
@@ -114,10 +157,11 @@ class Observation implements ManagedObservation, ObservationHost {
     return this.closePromise;
   }
 
-  getDiagnostics(): BackendDiagnostics & { pendingEventCount: number } {
+  getDiagnostics(): BackendDiagnostics & { pendingEventCount: number; focusTier: FocusTier } {
     return {
       ...this.backend.getDiagnostics(),
       pendingEventCount: this.pendingEvents.size,
+      focusTier: this.focusTier,
     };
   }
 
@@ -138,13 +182,13 @@ class Observation implements ManagedObservation, ObservationHost {
   }
 
   queueEvent(type: FileChangeType, path: string): void {
-    if (!this.isActive() || this.isIgnored(path)) return;
+    if (!this.isActive() || this.focusTier === "cold" || this.isIgnored(path)) return;
     const previous = this.pendingEvents.get(path);
     this.pendingEvents.set(path, mergeChange(previous, { path, type }));
     if (this.flushTimer) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      if (!this.isActive() || this.pendingEvents.size === 0) return;
+      if (!this.isActive() || this.focusTier === "cold" || this.pendingEvents.size === 0) return;
       const events = [...this.pendingEvents.values()];
       this.pendingEvents.clear();
       this.input.callback(null, events);

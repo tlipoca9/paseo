@@ -78,10 +78,30 @@ const ProvidersSchema = z
   })
   .strict();
 
+const WorktreeGcConfigSchema = z
+  .object({
+    enabled: z
+      .boolean()
+      .optional()
+      .describe(
+        "Enable low-priority background cleanup of idle, clean Paseo-owned worktrees. Defaults to true.",
+      ),
+    idleDays: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "Minimum idle age in days before a clean Paseo worktree becomes eligible for GC. Defaults to 14.",
+      ),
+  })
+  .strict();
+
 const WorktreesConfigSchema = z
   .object({
     root: z.string().min(1).optional(),
     servicePorts: ConfigServicePortAllocationSchema.optional(),
+    gc: WorktreeGcConfigSchema.optional(),
   })
   .strict();
 
