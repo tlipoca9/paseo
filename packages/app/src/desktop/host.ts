@@ -313,12 +313,17 @@ export interface DesktopSystemBridge {
   getHealth?: () => Promise<DesktopSystemHealthSnapshot | null>;
 }
 
+export interface DesktopLocalTransportBridge {
+  requestPort?: (input: { requestId: string; portId?: string }) => void;
+}
+
 export interface DesktopHostBridge {
   platform?: string;
   windowChromeMode?: string;
   browserHostLabel?: string;
   browserHostInstanceId?: string;
   invoke?: DesktopInvokeBridge["invoke"];
+  localTransport?: DesktopLocalTransportBridge;
   getPendingOpenProject?: () => Promise<string | null>;
   agentNavigation?: DesktopAgentNavigationBridge;
   events?: DesktopEventsBridge;

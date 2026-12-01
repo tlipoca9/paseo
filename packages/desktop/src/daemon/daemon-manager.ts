@@ -32,11 +32,6 @@ import {
   installCli,
   uninstallCli,
 } from "../integrations/cli-install/index.js";
-import {
-  openLocalTransportSession,
-  sendLocalTransportMessage,
-  closeLocalTransportSession,
-} from "./local-transport.js";
 import { createNodeEntrypointInvocation, resolveDaemonRunnerEntrypoint } from "./runtime-paths.js";
 import {
   ExternalCliCommandError,
@@ -536,19 +531,6 @@ export function createDaemonCommandHandlers(): Record<string, DesktopCommandHand
     read_file_base64: (args) => readManagedFileBase64(args ?? {}),
     delete_attachment_file: (args) => deleteManagedAttachmentFile(args ?? {}),
     garbage_collect_attachment_files: (args) => garbageCollectManagedAttachmentFiles(args ?? {}),
-    open_local_daemon_transport: async (args) => await openLocalTransportSession(args),
-    send_local_daemon_transport_message: async (args) => {
-      await sendLocalTransportMessage(
-        args as { sessionId: string; text?: string; binaryBase64?: string },
-      );
-    },
-    close_local_daemon_transport: (args) => {
-      const sessionId =
-        typeof args === "object" && args !== null && "sessionId" in args
-          ? (args as { sessionId: string }).sessionId
-          : "";
-      if (sessionId) closeLocalTransportSession(sessionId);
-    },
     check_app_update: async (args) => {
       const currentVersion = resolveDesktopAppVersion();
       const releaseChannel = await resolveRequestedReleaseChannel(args);
