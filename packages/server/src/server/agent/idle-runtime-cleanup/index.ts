@@ -15,6 +15,7 @@ export interface RuntimeCleanupCandidate {
 }
 interface Options {
   enabled: boolean;
+  idleTimeoutMs?: number;
   runtimes(): readonly RuntimeCleanupCandidate[];
   isProtected?(agentId: string): boolean;
   logger: Pick<Logger, "debug" | "info" | "warn">;
@@ -30,7 +31,14 @@ interface CollectionResult {
   collected: CollectionEntry[];
   failures: Array<{ agentId: string; error: unknown }>;
 }
-const IDLE_PERIOD_MS = 60 * 60_000;
+export const DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS = 10 * 60_000;
+
+function normalizeIdleTimeoutMs(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS;
+  }
+  return Math.floor(value);
+}
 
 /** Owns idle clocks, baseline eligibility, optional provider vetoes and the sweep lifetime. */
 export function createIdleRuntimeCleanup(options: Options) {
@@ -38,6 +46,7 @@ export function createIdleRuntimeCleanup(options: Options) {
   let collection: Promise<CollectionResult> | null = null;
   let stopped = false;
   let enabled = options.enabled;
+  let idleTimeoutMs = normalizeIdleTimeoutMs(options.idleTimeoutMs);
   let generation = 0;
   const isProtected = options.isProtected ?? (() => false);
   const now = options.now ?? Date.now;
@@ -99,7 +108,7 @@ export function createIdleRuntimeCleanup(options: Options) {
           runtime.lastActivityAt,
           protectedAt.get(runtime.identity)?.at ?? 0,
         );
-        if (timestamp - idleSince < IDLE_PERIOD_MS) continue;
+        if (timestamp - idleSince < idleTimeoutMs) continue;
         const revalidate = () => {
           const currentFamily = familyOf(runtime, options.runtimes());
           return (
@@ -157,6 +166,15 @@ export function createIdleRuntimeCleanup(options: Options) {
       if (enabled === value) return;
       enabled = value;
       generation++;
+    },
+    setIdleTimeoutMs(value: number) {
+      const next = normalizeIdleTimeoutMs(value);
+      if (idleTimeoutMs === next) return;
+      idleTimeoutMs = next;
+      generation++;
+    },
+    getIdleTimeoutMs() {
+      return idleTimeoutMs;
     },
     async close() {
       stopped = true;

@@ -282,6 +282,23 @@ const MutableRelayConfigSchema = z
   })
   .passthrough();
 
+export const MutableWarmPoolConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    providers: z.array(z.string().min(1)).optional(),
+  })
+  .passthrough();
+
+export const MutableWarmPoolConfigPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    providers: z.array(z.string().min(1)).optional(),
+  })
+  .passthrough();
+
+export type MutableWarmPoolConfig = z.infer<typeof MutableWarmPoolConfigSchema>;
+export type MutableWarmPoolConfigPatch = z.infer<typeof MutableWarmPoolConfigPatchSchema>;
+
 export const MutableDaemonConfigSchema = z
   .object({
     // COMPAT(relayConfig): added in v0.2.6, remove after 2027-01-31 when old daemons are unsupported.
@@ -322,6 +339,10 @@ export const MutableDaemonConfigSchema = z
     // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, keep optional while old daemons are supported.
     // Persisted host-wide value, applied live by the daemon.
     idleRuntimeCleanup: z.boolean().optional(),
+    // COMPAT(idleRuntimeCleanupTimeout): added in v0.18.2, keep optional while old daemons are supported.
+    idleRuntimeCleanupTimeoutMs: z.number().int().positive().optional(),
+    // COMPAT(warmPoolConfig): added in v0.18.2, keep optional while old daemons are supported.
+    warmPool: MutableWarmPoolConfigSchema.optional(),
     // COMPAT(restartRecovery): added in v0.14.0, keep optional for older hosts.
     resumeOnStartup: z.boolean().optional(),
     resumePrompt: z.string().optional(),
@@ -355,6 +376,8 @@ export const MutableDaemonConfigPatchSchema = z
     autoArchiveAfterMerge: z.boolean().optional(),
     enableTerminalAgentHooks: z.boolean().optional(),
     idleRuntimeCleanup: z.boolean().optional(),
+    idleRuntimeCleanupTimeoutMs: z.number().int().positive().optional(),
+    warmPool: MutableWarmPoolConfigPatchSchema.optional(),
     resumeOnStartup: z.boolean().optional(),
     resumePrompt: z.string().optional(),
     appendSystemPrompt: z.string().optional(),

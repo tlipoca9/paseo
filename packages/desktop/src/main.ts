@@ -32,7 +32,8 @@ import {
 import { createAppProtocolHandler } from "./protocol/app-protocol.js";
 import { registerDaemonManager } from "./daemon/daemon-manager.js";
 import { parsePassthroughCliArgsFromArgv, runPassthroughCli } from "./daemon/cli/passthrough.js";
-import { closeAllTransportSessions } from "./daemon/local-transport.js";
+import { closeAllTransportSessions, detachLocalTransportWindow } from "./daemon/local-transport.js";
+import { registerLocalTransportPortIpc } from "./daemon/local-transport-ipc.js";
 import {
   applyDesktopWindowChromeMode,
   registerWindowManager,
@@ -797,11 +798,19 @@ async function createWindow(
   mainWindow.webContents.on("did-start-navigation", (_event, _url, isSameDocument, isMainFrame) => {
     if (isMainFrame && !isSameDocument) {
       agentNavigationInbox.windowLoading(webContentsId);
+      detachLocalTransportWindow(webContentsId, "window_reloaded");
     }
+  });
+  mainWindow.webContents.on("render-process-gone", () => {
+    detachLocalTransportWindow(webContentsId, "window_closed");
+  });
+  mainWindow.webContents.once("destroyed", () => {
+    detachLocalTransportWindow(webContentsId, "window_closed");
   });
   mainWindow.on("closed", () => {
     options.onClosed?.(webContentsId);
     agentNavigationInbox.removeWindow(webContentsId);
+    detachLocalTransportWindow(webContentsId, "window_closed");
     unregisterPaseoBrowserHost(webContentsId);
     browserKeyboard.detachHost(webContentsId);
   });
@@ -1040,6 +1049,7 @@ async function bootstrap(): Promise<void> {
   });
   ensureNotificationCenterRegistration();
   registerDaemonManager();
+  registerLocalTransportPortIpc();
   registerWindowManager({ mode: DESKTOP_WINDOW_CHROME_MODE });
   registerDialogHandlers();
   registerNotificationHandlers();

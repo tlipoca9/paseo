@@ -49,6 +49,14 @@ import {
 } from "../agent-sdk-types.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
 import { runProviderRefreshActivity } from "../provider-refresh-deadline.js";
+import {
+  computeWarmShellFingerprint,
+  hasCustomLaunchEnv,
+  resolveBinaryFingerprint,
+  type WarmProviderAdapter,
+  type WarmProviderPool,
+  type WarmShellHandle,
+} from "../warm-pool/warm-provider-pool.js";
 import type { Logger } from "pino";
 
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
@@ -345,10 +353,30 @@ interface CodexAppServerProcessPort {
   spawn(input: CodexAppServerProcessSpawnInput): ChildProcess;
 }
 
+export interface WarmCodexShell {
+  readonly kind: "codex";
+  client: CodexAppServerClient;
+  initialized: unknown;
+}
+
+function isWarmCodexShell(value: unknown): value is WarmCodexShell {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    value.kind === "codex" &&
+    "client" in value &&
+    value.client instanceof CodexAppServerClient
+  );
+}
+
 interface CodexAppServerAgentDeps {
   appServerProcess?: CodexAppServerProcessPort;
   environment?: Record<string, string>;
   runtimeSettings?: ProviderRuntimeSettings;
+  warmPool?: WarmProviderPool;
+  warmPoolProviderId?: string;
+  prewarmedConnection?: WarmCodexShell;
   /** Where update checks learn the newest release; defaults to Codex's own release sources. */
   lookupLatestRelease?: LatestReleaseLookup;
   workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
@@ -3948,6 +3976,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private readonly usageSessionKey = randomUUID();
   private readonly harnessEnvironment: Record<string, string>;
+  private prewarmedConnection: WarmCodexShell | null;
 
   usageSession() {
     if (this.closed) return null;
@@ -3990,6 +4019,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       resumeHandle?.metadata?.paseoInstructionReceipt,
     );
     this.harnessEnvironment = deps.environment ?? buildCodexAppServerEnv();
+    this.prewarmedConnection = deps.prewarmedConnection ?? null;
     this.asyncQuestions = new CodexAsyncQuestions(resumeHandle?.metadata?.asyncQuestions);
     this.codexHome = deps.codexHome ?? resolveCodexHomeDir(process.env);
     this.config.thinkingOptionId = normalizeCodexThinkingOptionId(this.config.thinkingOptionId);
@@ -4051,15 +4081,30 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.connectionState = "history-ready";
       return;
     }
-    const { client, initialized } = await codexAppServerStartup.start({
-      stateDirKey: codexStartupStateDirKey(this.harnessEnvironment),
-      spawn: this.spawnAppServer,
-      createClient: (child) =>
-        new CodexAppServerClient(child, this.logger, () => this.traceContext()),
-      initializeParams: buildCodexAppServerInitializeParams(),
-      logger: this.logger,
-      signal: this.startupAbort.signal,
-    });
+    const prewarmed = this.prewarmedConnection;
+    this.prewarmedConnection = null;
+    let client: CodexAppServerClient;
+    let initialized: unknown;
+    if (prewarmed && prewarmed.client.isAlive()) {
+      prewarmed.client.setTraceContextProvider(() => this.traceContext());
+      client = prewarmed.client;
+      initialized = prewarmed.initialized;
+    } else {
+      if (prewarmed) {
+        await prewarmed.client.dispose().catch(() => undefined);
+      }
+      const started = await codexAppServerStartup.start({
+        stateDirKey: codexStartupStateDirKey(this.harnessEnvironment),
+        spawn: this.spawnAppServer,
+        createClient: (child) =>
+          new CodexAppServerClient(child, this.logger, () => this.traceContext()),
+        initializeParams: buildCodexAppServerInitializeParams(),
+        logger: this.logger,
+        signal: this.startupAbort.signal,
+      });
+      client = started.client;
+      initialized = started.initialized;
+    }
     if (this.closed) {
       await client.dispose();
       throw this.createClosedError();
@@ -5867,6 +5912,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.activeClientMessageId = null;
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
+    if (this.prewarmedConnection) {
+      const prewarmed = this.prewarmedConnection;
+      this.prewarmedConnection = null;
+      await prewarmed.client.dispose().catch(() => undefined);
+    }
     await this.disposeClient();
     this.currentThreadId = null;
   }
@@ -8436,6 +8486,144 @@ export class CodexAppServerAgentClient implements AgentClient {
     return client;
   }
 
+  private resolveWarmPoolProviderId(): string {
+    return this.deps.warmPoolProviderId ?? this.deps.customProvider?.id ?? CODEX_PROVIDER;
+  }
+
+  private async computeWarmCodexFingerprint(options: {
+    providerId: string;
+    launchPrefix: CodexAppServerLaunchPrefix;
+    goalsEnabled: boolean;
+    environment: Record<string, string>;
+  }): Promise<string> {
+    const args = [...options.launchPrefix.args, "app-server"];
+    if (options.goalsEnabled) {
+      args.push("--enable", "goals");
+    }
+    const binaryFingerprint = await resolveBinaryFingerprint(options.launchPrefix.command);
+    const stateDirKey = codexStartupStateDirKey(options.environment);
+    return computeWarmShellFingerprint({
+      provider: options.providerId,
+      command: options.launchPrefix.command,
+      args,
+      binaryFingerprint,
+      env: options.environment,
+      extra: {
+        stateDirKey,
+        initializeParams: buildCodexAppServerInitializeParams(),
+      },
+    });
+  }
+
+  createWarmPoolAdapter(): WarmProviderAdapter | null {
+    const providerId = this.resolveWarmPoolProviderId();
+    return {
+      provider: providerId,
+      spawnWarmShell: (signal) => this.spawnWarmCodexShell(providerId, signal),
+    };
+  }
+
+  private async spawnWarmCodexShell(
+    providerId: string,
+    signal: AbortSignal,
+  ): Promise<WarmShellHandle<WarmCodexShell> | null> {
+    if (signal.aborted) {
+      return null;
+    }
+    if (!this.deps.appServerProcess) {
+      const available = await this.isAvailable();
+      if (!available || signal.aborted) {
+        return null;
+      }
+    }
+    const goalsEnabled = await this.resolveGoalsEnabled();
+    if (signal.aborted) {
+      return null;
+    }
+    const environment = buildCodexAppServerEnv(this.runtimeSettings);
+    const processPort = this.deps.appServerProcess ?? defaultCodexAppServerProcess;
+    const launchPrefix = await processPort.resolvePrefix({ runtimeSettings: this.runtimeSettings });
+    const fingerprint = await this.computeWarmCodexFingerprint({
+      providerId,
+      launchPrefix,
+      goalsEnabled,
+      environment,
+    });
+    if (signal.aborted) {
+      return null;
+    }
+    const spawn = await this.prepareAppServerSpawn({
+      environment,
+      goalsEnabled,
+    });
+    const { client, initialized } = await codexAppServerStartup.start({
+      stateDirKey: codexStartupStateDirKey(environment),
+      spawn,
+      createClient: (child) => new CodexAppServerClient(child, this.logger),
+      initializeParams: buildCodexAppServerInitializeParams(),
+      logger: this.logger,
+      signal,
+    });
+    if (signal.aborted) {
+      await client.dispose().catch(() => undefined);
+      return null;
+    }
+
+    const payload: WarmCodexShell = {
+      kind: "codex",
+      client,
+      initialized,
+    };
+    const logger = this.logger;
+    let disposePromise: Promise<void> | null = null;
+    return {
+      payload,
+      fingerprint,
+      isHealthy: () => client.isAlive(),
+      onUnexpectedExit(listener) {
+        client.setUnexpectedTerminationHandler((error) => {
+          listener(error.message);
+        });
+        return () => {
+          client.setUnexpectedTerminationHandler(null);
+        };
+      },
+      dispose() {
+        disposePromise ??= client.dispose().catch((error) => {
+          logger.debug({ err: error }, "Failed to dispose warm Codex app-server");
+        });
+        return disposePromise;
+      },
+    };
+  }
+
+  private async claimWarmCodexShell(options: {
+    goalsEnabled: boolean;
+    launchContext?: AgentLaunchContext;
+  }): Promise<WarmCodexShell | undefined> {
+    const warmPool = this.deps.warmPool;
+    if (!warmPool) {
+      return undefined;
+    }
+    const providerId = this.resolveWarmPoolProviderId();
+    const processPort = this.deps.appServerProcess ?? defaultCodexAppServerProcess;
+    const launchPrefix = await processPort.resolvePrefix({ runtimeSettings: this.runtimeSettings });
+    const baseEnvironment = buildCodexAppServerEnv(this.runtimeSettings);
+    const fingerprint = await this.computeWarmCodexFingerprint({
+      providerId,
+      launchPrefix,
+      goalsEnabled: options.goalsEnabled,
+      environment: baseEnvironment,
+    });
+    const claimed = warmPool.claim({
+      provider: providerId,
+      fingerprint,
+      wrap: options.launchContext?.wrap,
+      hasCustomLaunchEnv: hasCustomLaunchEnv(options.launchContext?.env),
+    });
+    return isWarmCodexShell(claimed) ? claimed : undefined;
+  }
+
   async createSession(
     config: AgentSessionConfig,
     launchContext?: AgentLaunchContext,
@@ -8452,6 +8640,10 @@ export class CodexAppServerAgentClient implements AgentClient {
     const goalsEnabled = await this.resolveGoalsEnabled();
     const autoReviewEnabled = await this.resolveAutoReviewEnabled();
     const environment = buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
+    const prewarmedConnection = await this.claimWarmCodexShell({
+      goalsEnabled,
+      launchContext,
+    });
     const spawn = await this.prepareAppServerSpawn({
       environment,
       goalsEnabled,
@@ -8466,6 +8658,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       {
         ...this.sessionDeps(launchContext?.env),
         environment,
+        ...(prewarmedConnection ? { prewarmedConnection } : {}),
         ...(launchContext?.voiceToolsEnabled ? { voiceToolsEnabled: true } : {}),
       },
       options?.persistSession === false,
@@ -8494,6 +8687,13 @@ export class CodexAppServerAgentClient implements AgentClient {
     const goalsEnabled = await this.resolveGoalsEnabled();
     const autoReviewEnabled = await this.resolveAutoReviewEnabled();
     const environment = buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
+    const prewarmedConnection =
+      options?.purpose === "history"
+        ? undefined
+        : await this.claimWarmCodexShell({
+            goalsEnabled,
+            launchContext,
+          });
     const spawn = await this.prepareAppServerSpawn({
       environment,
       goalsEnabled,
@@ -8508,6 +8708,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       {
         ...this.sessionDeps(launchContext?.env),
         environment,
+        ...(prewarmedConnection ? { prewarmedConnection } : {}),
         ...(launchContext?.voiceToolsEnabled ? { voiceToolsEnabled: true } : {}),
       },
       false,

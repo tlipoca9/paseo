@@ -82,6 +82,33 @@ describe("server config", () => {
     expect(loadConfig(paseoHome, { env: {} }).idleRuntimeCleanup).toBe(false);
   });
 
+  test("idle runtime cleanup timeout defaults to 10 minutes and warmPool defaults to cursor and codex", async () => {
+    const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-config-warm-pool-"));
+    roots.push(paseoHome);
+    const defaults = loadConfig(paseoHome, { env: {} });
+    expect(defaults.idleRuntimeCleanupTimeoutMs).toBe(600_000);
+    expect(defaults.warmPool).toEqual({
+      enabled: true,
+      providers: ["cursor", "codex"],
+    });
+
+    await writeFile(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({
+        agents: {
+          idleRuntimeCleanupTimeoutMs: 1_200_000,
+          warmPool: { enabled: false, providers: ["cursor"] },
+        },
+      }),
+    );
+    const overridden = loadConfig(paseoHome, { env: {} });
+    expect(overridden.idleRuntimeCleanupTimeoutMs).toBe(1_200_000);
+    expect(overridden.warmPool).toEqual({
+      enabled: false,
+      providers: ["cursor"],
+    });
+  });
+
   test("loads the provider catalog refresh timeout", async () => {
     const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-config-provider-timeout-"));
     roots.push(paseoHome);

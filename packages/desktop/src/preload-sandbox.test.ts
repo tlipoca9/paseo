@@ -5,6 +5,11 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { PASEO_BROWSER_PROFILE_PARTITION } from "./features/browser-profile.js";
 import {
+  LOCAL_TRANSPORT_PORT_IPC_CHANNEL,
+  LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE,
+  LOCAL_TRANSPORT_REQUEST_PORT_IPC_CHANNEL,
+} from "./daemon/local-transport.js";
+import {
   WINDOW_LIFECYCLE_GET_IPC_CHANNEL,
   WINDOW_LIFECYCLE_IPC_CHANNEL,
 } from "./window/lifecycle.js";
@@ -105,5 +110,12 @@ describe("preload sandbox safety", () => {
     const source = readFileSync(preloadPath, "utf8");
     expect(source).toContain(`"${WINDOW_LIFECYCLE_GET_IPC_CHANNEL}"`);
     expect(source).toContain(`"${WINDOW_LIFECYCLE_IPC_CHANNEL}"`);
+  });
+
+  it("inlines the local transport MessagePort channels without runtime local imports", () => {
+    const source = readFileSync(preloadPath, "utf8");
+    expect(source).toContain(`"${LOCAL_TRANSPORT_REQUEST_PORT_IPC_CHANNEL}"`);
+    expect(source).toContain(`"${LOCAL_TRANSPORT_PORT_IPC_CHANNEL}"`);
+    expect(source).toContain(`"${LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE}"`);
   });
 });

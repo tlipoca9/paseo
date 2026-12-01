@@ -63,6 +63,7 @@ import {
   systemProviderRefreshTimers,
   type ProviderRefreshTimers,
 } from "./provider-refresh-schedule.js";
+import type { WarmProviderPool } from "./warm-pool/warm-provider-pool.js";
 
 const DEFAULT_REFRESH_TIMEOUT_MS = 120_000;
 const MAX_REFRESH_TIMEOUT_MS = 2_147_483_647;
@@ -138,6 +139,7 @@ export interface ProviderSnapshotManagerOptions {
   refreshTimeoutMs?: number;
   diagnosticTimeoutMs?: number;
   openCodeBridge?: OpenCodeBridge;
+  warmPool?: WarmProviderPool;
   /** Optional path to persist non-background provider catalogs across daemon restarts. */
   catalogCachePath?: string;
   /** Refreshes enabled providers in the background; omitted, catalogues refresh only on request. */
@@ -292,6 +294,8 @@ export class ProviderSnapshotManager {
   private readonly workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
   private readonly managedProcesses?: ManagedProcessRegistry;
   private readonly openCodeBridge?: OpenCodeBridge;
+  private readonly warmPool?: WarmProviderPool;
+  private readonly warmPoolRegistrations = new Map<AgentProvider, () => void>();
   private readonly isDev: boolean;
   private readonly extraClients: Partial<Record<AgentProvider, AgentClient>>;
   private runtimeSettings: AgentProviderRuntimeSettingsMap | undefined;
@@ -309,6 +313,7 @@ export class ProviderSnapshotManager {
   readonly installations: ProviderInstallations;
   private pluginProvidersSettled = false;
   private readonly catalogCache: ProviderCatalogCache | null;
+  private readonly providerBinaryFingerprints = new Map<string, string>();
   private readonly refreshSchedule: ProviderRefreshSchedule | null;
 
   constructor(options: ProviderSnapshotManagerOptions) {
@@ -322,6 +327,7 @@ export class ProviderSnapshotManager {
     this.workspaceGitService = options.workspaceGitService;
     this.managedProcesses = options.managedProcesses;
     this.openCodeBridge = options.openCodeBridge;
+    this.warmPool = options.warmPool;
     this.isDev = options.isDev === true;
     this.extraClients = options.extraClients ?? {};
     this.runtimeSettings = options.runtimeSettings;
@@ -450,7 +456,57 @@ export class ProviderSnapshotManager {
   }
 
   getAgentManagerProviderState(): AgentManagerProviderState {
-    return this.createAgentManagerState(this.generation.definitions, this.providerClients);
+    const state = this.createAgentManagerState(this.generation.definitions, this.providerClients);
+    this.syncWarmPoolAdapters();
+    return state;
+  }
+
+  private syncWarmPoolAdapters(): void {
+    if (!this.warmPool) {
+      return;
+    }
+    const activeProviders = new Set<AgentProvider>();
+    for (const provider of this.generation.order) {
+      const definition = this.generation.definitions[provider];
+      if (!definition?.enabled) {
+        continue;
+      }
+      const client = this.ensureClient(provider, definition);
+      const adapter = client.createWarmPoolAdapter?.();
+      if (!adapter) {
+        continue;
+      }
+      activeProviders.add(provider);
+      if (!this.warmPoolRegistrations.has(provider)) {
+        this.warmPoolRegistrations.set(provider, this.warmPool.registerProvider(adapter));
+      }
+    }
+    for (const [provider, unregister] of Array.from(this.warmPoolRegistrations.entries())) {
+      if (!activeProviders.has(provider)) {
+        unregister();
+        this.warmPoolRegistrations.delete(provider);
+      }
+    }
+  }
+
+  private resetWarmPoolProviders(
+    changed: ReadonlySet<AgentProvider>,
+    definitions: Record<AgentProvider, ProviderDefinition>,
+  ): void {
+    for (const provider of changed) {
+      const unregisterWarm = this.warmPoolRegistrations.get(provider);
+      if (unregisterWarm) {
+        unregisterWarm();
+        this.warmPoolRegistrations.delete(provider);
+      }
+      void this.warmPool?.invalidate(provider);
+    }
+    this.syncWarmPoolAdapters();
+    for (const provider of changed) {
+      if (definitions[provider]?.enabled) {
+        this.warmPool?.warmProvider(provider);
+      }
+    }
   }
 
   /** Enabled providers that configure their own env, for host usage discovery. */
@@ -863,12 +919,16 @@ export class ProviderSnapshotManager {
       // Clear persisted disk cache when a provider is removed. Config changes that affect
       // discovery (command/args/env/providerOptions) already alter the persisted cache key,
       // while static model overlays (`models`/`additionalModels`) are applied live on hydration.
+      this.providerBinaryFingerprints.delete(provider);
       if (before && !after) {
         this.catalogCache?.deleteProvider(provider);
+      } else {
+        this.catalogCache?.invalidateProviderSwr(provider);
       }
     }
     this.generation = generation;
     this.providerClients = clients;
+    this.resetWarmPoolProviders(changed, generation.definitions);
     this.warnUnknownProviderOverrides();
     for (const [key, catalogs] of this.catalogs) {
       for (const provider of changed) catalogs.delete(provider);
@@ -893,6 +953,32 @@ export class ProviderSnapshotManager {
   setRefreshTimeoutMs(refreshTimeoutMs: number | undefined): void {
     this.refreshTimeoutMs = providerRefreshDeadline(refreshTimeoutMs);
     this.diagnosticTimeoutMs = resolveDiagnosticTimeoutMs(undefined, this.refreshTimeoutMs);
+  }
+
+  getCatalogCache(): ProviderCatalogCache | null {
+    return this.catalogCache;
+  }
+
+  getProviderCatalogIdentity(provider: AgentProvider): {
+    providerVersion?: string;
+    configFingerprint?: string;
+  } {
+    const providerVersion = this.providerBinaryFingerprints.get(provider);
+    const definition = this.generation.definitions[provider];
+    const configFingerprint = definition
+      ? createHash("sha256")
+          .update(
+            JSON.stringify({
+              enabled: definition.enabled,
+              configuration: definition.configuration,
+            }),
+          )
+          .digest("hex")
+      : undefined;
+    return {
+      ...(providerVersion ? { providerVersion } : {}),
+      ...(configFingerprint ? { configFingerprint } : {}),
+    };
   }
 
   on(event: "change", listener: ProviderSnapshotChangeListener): this {
@@ -935,6 +1021,10 @@ export class ProviderSnapshotManager {
 
   private stop(): void {
     this.destroyed = true;
+    for (const unregister of this.warmPoolRegistrations.values()) {
+      unregister();
+    }
+    this.warmPoolRegistrations.clear();
     this.refreshSchedule?.dispose();
     this.installations.close();
     for (const state of this.generation.providerStates.values()) state.discoveryLimit.clearQueue();
@@ -952,6 +1042,7 @@ export class ProviderSnapshotManager {
       workspaceGitService: this.workspaceGitService,
       managedProcesses: this.managedProcesses,
       openCodeBridge: this.openCodeBridge,
+      warmPool: this.warmPool,
       isDev: this.isDev,
     });
 
@@ -1385,6 +1476,10 @@ export class ProviderSnapshotManager {
                 !currentFingerprint ||
                 persisted.binaryFingerprint === currentFingerprint;
               if (fingerprintMatches) {
+                const resolvedFingerprint = currentFingerprint ?? persisted.binaryFingerprint;
+                if (resolvedFingerprint) {
+                  this.providerBinaryFingerprints.set(provider, resolvedFingerprint);
+                }
                 return { kind: "hydrated" as const, persisted };
               }
             }
@@ -1411,6 +1506,9 @@ export class ProviderSnapshotManager {
                   )
                   .catch(() => undefined)
               : undefined;
+          if (binaryFingerprint) {
+            this.providerBinaryFingerprints.set(provider, binaryFingerprint);
+          }
           return {
             kind: "fetched" as const,
             rawCatalog: rawResult.catalog,

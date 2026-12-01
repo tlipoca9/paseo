@@ -88,6 +88,7 @@
     "measure:agent-tools": "tsx scripts/measure-agent-tools-context.ts",
     "measure:git-observation": "tsx scripts/measure-git-observation.ts",
     "measure:file-observer": "tsx scripts/measure-file-observer.ts",
+    "bench:fs-churn": "tsx scripts/bench-fs-churn.ts",
     "analyze:observer-metrics": "tsx scripts/analyze-observer-metrics.ts",
     "repro:file-observer-teardown": "tsx scripts/reproduce-file-observer-teardown.ts",
     "speech:models": "tsx scripts/list-speech-models.ts",
@@ -108,7 +109,8 @@
     "test:e2e:local": "npm run test:integration:local",
     "test:e2e:relay:live": "cross-env RUN_LIVE_RELAY_E2E=1 vitest run src/server/daemon-e2e/live-relay.real.e2e.test.ts --maxWorkers=1",
     "test:e2e:ui": "vitest --ui e2e.test.ts",
-    "measure:diff-subscriptions": "tsx scripts/measure-diff-subscriptions.ts"
+    "measure:diff-subscriptions": "tsx scripts/measure-diff-subscriptions.ts",
+    "bench:switch": "node --import tsx scripts/bench-switch.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.17.1",
@@ -116,6 +118,7 @@
     "@anthropic-ai/sdk": "^0.104.2",
     "@getpaseo/client": "0.18.2",
     "@getpaseo/highlight": "0.18.2",
+    "@getpaseo/native-engine": "0.18.2",
     "@getpaseo/plugin": "0.18.2",
     "@getpaseo/protocol": "0.18.2",
     "@getpaseo/relay": "0.18.2",

@@ -1,3 +1,4 @@
+import type { FocusTier } from "@getpaseo/native-engine";
 import type { FileChangeType, FileObserverDiagnostics } from "../index.js";
 
 export interface ObserverMetrics extends Omit<
@@ -9,6 +10,7 @@ export interface ObserverMetrics extends Omit<
   | "pendingReconciliationWorkCount"
   | "pendingClassificationCount"
   | "reconciliationInFlightCount"
+  | "focusTierCounts"
 > {}
 
 export interface BackendDiagnostics {
@@ -19,9 +21,16 @@ export interface BackendDiagnostics {
   reconciliationInFlight: boolean;
 }
 
+export interface ObservationNativeOptions {
+  respectGitignore: boolean;
+  pruneDefaultArtifacts: boolean;
+  coalesceWindowMs?: number;
+}
+
 export interface ObservationBackend {
   start(): Promise<void>;
   updateIgnore(): Promise<void>;
+  setFocusTier?(tier: FocusTier): Promise<void>;
   close(): Promise<void>;
   getDiagnostics(): BackendDiagnostics;
 }
@@ -29,6 +38,9 @@ export interface ObservationBackend {
 export interface ObservationHost {
   root: string;
   metrics: ObserverMetrics;
+  getIgnoredRoots?(): string[];
+  getFocusTier?(): FocusTier;
+  getNativeOptions?(): ObservationNativeOptions;
   isActive(): boolean;
   isIgnored(path: string): boolean;
   /** O(1) exact ignored-root check for a child whose parent is already known non-ignored. */

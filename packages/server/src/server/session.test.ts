@@ -6961,3 +6961,207 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
     }
   });
 });
+
+describe("CQRS read path separation", () => {
+  test("reading stored history, commands, controls, and subagents triggers zero ensureAgentLoaded calls", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    let resumeCalls = 0;
+    let createFromRecordCalls = 0;
+    const listedCommandConfigs: Array<{ provider: string; cwd: string; model?: string }> = [];
+    const listedControlConfigs: Array<{ provider: string; cwd: string; model?: string }> = [];
+
+    const storedRecord = {
+      id: "agent-stored-1",
+      provider: "cursor",
+      cwd: "/tmp/repo",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:05:00.000Z",
+      lastStatus: "closed" as const,
+      labels: {},
+      metadata: {},
+      archivedAt: null,
+      config: { model: "composer-2.5", modeId: "agent" },
+      persistence: {
+        provider: "cursor",
+        sessionId: "cursor-session-1",
+        metadata: { cwd: "/tmp/repo" },
+      },
+    };
+
+    const session = createSessionForTest({
+      messages,
+      agentManager: {
+        getAgent: () => null,
+        hasStoredHistory: async () => true,
+        reconcilePendingProviderSwitch: async () => undefined,
+        getRegisteredProviderIds: () => ["cursor"],
+        effectiveOptionsFor: () => ({}),
+        resumeAgentFromPersistence: async () => {
+          resumeCalls += 1;
+          throw new Error("must not load provider session on CQRS reads");
+        },
+        createAgentFromRecord: async () => {
+          createFromRecordCalls += 1;
+          throw new Error("must not create provider session on CQRS reads");
+        },
+        fetchTimeline: async () => ({
+          epoch: "epoch-1",
+          direction: "tail",
+          startSeq: 1,
+          endSeq: 1,
+          hasOlder: false,
+          hasNewer: false,
+          rows: [],
+        }),
+        listDraftCommands: async (config) => {
+          listedCommandConfigs.push({
+            provider: config.provider,
+            cwd: config.cwd,
+            model: config.model,
+          });
+          return [
+            { name: "plan", description: "Plan work", argumentHint: "", kind: "command" },
+            { name: "plan", description: "Duplicate plan", argumentHint: "", kind: "skill" },
+          ];
+        },
+        listDraftControls: async (config) => {
+          listedControlConfigs.push({
+            provider: config.provider,
+            cwd: config.cwd,
+            model: config.model,
+          });
+          return {
+            controls: [
+              {
+                type: "select",
+                key: "fast",
+                label: "Fast",
+                choices: [
+                  { value: "false", label: "Off" },
+                  { value: "true", label: "Fast" },
+                ],
+              },
+            ],
+            options: { fast: "false" },
+          };
+        },
+        listProviderSubagents: async () => [],
+      },
+      agentStorage: {
+        get: async (id: string) => (id === storedRecord.id ? storedRecord : null),
+      },
+    });
+
+    await session.handleMessage({
+      type: "fetch_agent_timeline_request",
+      agentId: storedRecord.id,
+      requestId: "req-timeline",
+    });
+    await session.handleMessage({
+      type: "list_commands_request",
+      agentId: storedRecord.id,
+      requestId: "req-commands",
+    });
+    await session.handleMessage({
+      type: "provider.controls.list.request",
+      draftConfig: { provider: "cursor", cwd: "/tmp/repo", model: "composer-2.5" },
+      requestId: "req-controls",
+    });
+    await session.handleMessage({
+      type: "agent.provider_subagents.list.request",
+      parentAgentId: storedRecord.id,
+      requestId: "req-subagents",
+    });
+
+    expect(resumeCalls).toBe(0);
+    expect(createFromRecordCalls).toBe(0);
+    expect(listedCommandConfigs).toEqual([
+      { provider: "cursor", cwd: "/tmp/repo", model: "composer-2.5" },
+    ]);
+    expect(listedControlConfigs).toEqual([
+      { provider: "cursor", cwd: "/tmp/repo", model: "composer-2.5" },
+    ]);
+    expect(findByType(messages, "fetch_agent_timeline_response")).toMatchObject({
+      payload: { requestId: "req-timeline", error: null },
+    });
+    expect(findByType(messages, "list_commands_response")).toMatchObject({
+      payload: {
+        agentId: storedRecord.id,
+        requestId: "req-commands",
+        error: null,
+        commands: [{ name: "plan", description: "Plan work", argumentHint: "", kind: "command" }],
+      },
+    });
+    expect(findByType(messages, "provider.controls.list.response")).toMatchObject({
+      payload: {
+        requestId: "req-controls",
+        provider: "cursor",
+        error: null,
+        options: { fast: "false" },
+      },
+    });
+    expect(findByType(messages, "agent.provider_subagents.list.response")).toMatchObject({
+      payload: {
+        requestId: "req-subagents",
+        parentAgentId: storedRecord.id,
+        subagents: [],
+        error: null,
+      },
+    });
+  });
+
+  test("agent.provider_subagents.list.request triggers zero ensureAgentLoaded calls even without stored timeline history", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    let resumeCalls = 0;
+    const storedRecord = {
+      id: "agent-no-history",
+      provider: "cursor",
+      cwd: "/tmp/repo",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:05:00.000Z",
+      lastStatus: "closed" as const,
+      labels: {},
+      metadata: {},
+      archivedAt: null,
+      persistence: {
+        provider: "cursor",
+        sessionId: "cursor-session-2",
+        metadata: { cwd: "/tmp/repo" },
+      },
+    };
+
+    const session = createSessionForTest({
+      messages,
+      agentManager: {
+        getAgent: () => null,
+        hasStoredHistory: async () => false,
+        reconcilePendingProviderSwitch: async () => undefined,
+        getRegisteredProviderIds: () => ["cursor"],
+        resumeAgentFromPersistence: async () => {
+          resumeCalls += 1;
+          throw new Error("must not load provider session when listing subagents");
+        },
+        listProviderSubagents: async () => [],
+      },
+      agentStorage: {
+        get: async (id: string) => (id === storedRecord.id ? storedRecord : null),
+      },
+    });
+
+    await session.handleMessage({
+      type: "agent.provider_subagents.list.request",
+      parentAgentId: storedRecord.id,
+      requestId: "req-subagents-empty-history",
+    });
+
+    expect(resumeCalls).toBe(0);
+    expect(findByType(messages, "agent.provider_subagents.list.response")).toMatchObject({
+      payload: {
+        requestId: "req-subagents-empty-history",
+        parentAgentId: storedRecord.id,
+        subagents: [],
+        error: null,
+      },
+    });
+  });
+});

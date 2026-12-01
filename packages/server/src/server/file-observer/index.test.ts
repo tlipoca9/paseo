@@ -363,7 +363,12 @@ test("aborting a pending subscription stops its startup scan and rejects", async
   const callback = vi.fn();
 
   const subscription = observer.subscribe(root, callback, { signal: controller.signal });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  // On Linux the directory-watcher startup scan runs across all 5,600 directories;
+  // on macOS the native FSEvents backend performs no startup scan and finishes in <1ms,
+  // so abort immediately while the async root stat / native subscription is still pending.
+  if (process.platform === "linux") {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   controller.abort(reason);
 
   await expect(subscription).rejects.toBe(reason);
@@ -474,6 +479,7 @@ test("closing the observer service releases every subscription and rejects reuse
     pendingReconciliationWorkCount: 0,
     pendingClassificationCount: 0,
     reconciliationInFlightCount: 0,
+    focusTierCounts: { focused: 0, warm: 0, cold: 0 },
     reconciliationCount: 0,
     scopedReconciliationCount: 0,
     fullReconciliationCount: 0,

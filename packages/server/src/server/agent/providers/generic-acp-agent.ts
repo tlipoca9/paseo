@@ -1,6 +1,7 @@
 import type { Logger } from "pino";
 
 import { checkProviderLaunchAvailable, resolveProviderLaunch } from "../provider-launch-config.js";
+import type { WarmProviderPool } from "../warm-pool/warm-provider-pool.js";
 import {
   ACPAgentClient,
   type ACPCatalogModelResolver,
@@ -30,6 +31,8 @@ interface GenericACPAgentClientOptions {
   configFeatureOptions?: ACPConfigFeatureOption[];
   extensionCommandsParser?: ACPExtensionCommandsParser;
   catalogModelResolver?: ACPCatalogModelResolver;
+  warmPool?: WarmProviderPool;
+  warmPoolProviderId?: string;
   now?: () => number;
 }
 
@@ -57,6 +60,8 @@ export class GenericACPAgentClient extends ACPAgentClient {
       configFeatureOptions: options.configFeatureOptions,
       extensionCommandsParser: options.extensionCommandsParser,
       catalogModelResolver: options.catalogModelResolver,
+      warmPool: options.warmPool,
+      warmPoolProviderId: options.warmPoolProviderId ?? options.providerId,
       now: options.now,
     });
 

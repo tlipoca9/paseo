@@ -78,10 +78,30 @@ const ProvidersSchema = z
   })
   .strict();
 
+const WorktreeGcConfigSchema = z
+  .object({
+    enabled: z
+      .boolean()
+      .optional()
+      .describe(
+        "Enable low-priority background cleanup of idle, clean Paseo-owned worktrees. Defaults to true.",
+      ),
+    idleDays: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "Minimum idle age in days before a clean Paseo worktree becomes eligible for GC. Defaults to 14.",
+      ),
+  })
+  .strict();
+
 const WorktreesConfigSchema = z
   .object({
     root: z.string().min(1).optional(),
     servicePorts: ConfigServicePortAllocationSchema.optional(),
+    gc: WorktreeGcConfigSchema.optional(),
   })
   .strict();
 
@@ -399,6 +419,14 @@ export const PersistedConfigSchema = z
       .object({
         providers: z.preprocess(normalizeAgentProviders, ProviderOverridesSchema).optional(),
         idleRuntimeCleanup: z.boolean().optional(),
+        idleRuntimeCleanupTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+        warmPool: z
+          .object({
+            enabled: z.boolean().optional(),
+            providers: z.array(z.string().min(1)).optional(),
+          })
+          .strict()
+          .optional(),
         resumeOnStartup: z.boolean().optional(),
         resumePrompt: z.string().optional(),
         catalogRefreshTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),

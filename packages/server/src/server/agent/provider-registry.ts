@@ -42,6 +42,7 @@ import { KimiACPAgentClient } from "./providers/kimi-acp-agent.js";
 import { KiroACPAgentClient } from "./providers/kiro-acp-agent.js";
 import { OpenCodeRuntimeClient } from "./providers/opencode/runtime-client.js";
 import type { OpenCodeBridge } from "./providers/opencode/bridge.js";
+import type { WarmProviderPool } from "./warm-pool/warm-provider-pool.js";
 import { OmpAgentClient } from "./providers/omp/agent.js";
 import type { OmpRuntime } from "./providers/omp/runtime.js";
 import { PiRpcAgentClient } from "./providers/pi/agent.js";
@@ -127,11 +128,12 @@ export interface BuildProviderRegistryOptions {
   isDev?: boolean;
   ompRuntime?: OmpRuntime;
   openCodeBridge?: OpenCodeBridge;
+  warmPool?: WarmProviderPool;
 }
 
 interface ProviderClientFactoryOptions extends Pick<
   BuildProviderRegistryOptions,
-  "workspaceGitService" | "managedProcesses" | "ompRuntime"
+  "workspaceGitService" | "managedProcesses" | "ompRuntime" | "warmPool"
 > {
   openCodeBridge?: OpenCodeBridge;
   customProvider?: {
@@ -224,17 +226,21 @@ const PROVIDER_CLIENT_FACTORIES: Record<string, ProviderClientFactory> = {
     new CodexAppServerAgentClient(logger, runtimeSettings, {
       workspaceGitService: options?.workspaceGitService,
       customProvider: options?.customProvider,
+      warmPool: options?.warmPool,
+      warmPoolProviderId: options?.customProvider?.id ?? "codex",
     }),
   copilot: (logger, runtimeSettings) =>
     new CopilotACPAgentClient({
       logger,
       runtimeSettings,
     }),
-  cursor: (logger, runtimeSettings) =>
+  cursor: (logger, runtimeSettings, options) =>
     new CursorACPAgentClient({
       logger,
       command: getCursorACPCommand(runtimeSettings),
       env: runtimeSettings?.env,
+      providerId: options?.customProvider?.id ?? "cursor",
+      warmPool: options?.warmPool,
     }),
   opencode: (logger, runtimeSettings, options) =>
     new OpenCodeRuntimeClient(logger, runtimeSettings, {
@@ -531,6 +537,7 @@ function bindClientDirectMethods(inner: AgentClient) {
     getCatalogBinaryFingerprint: inner.getCatalogBinaryFingerprint?.bind(inner),
     checkAvailability: inner.checkAvailability?.bind(inner),
     getDiagnostic: inner.getDiagnostic?.bind(inner),
+    createWarmPoolAdapter: inner.createWarmPoolAdapter?.bind(inner),
   };
 }
 
@@ -848,7 +855,7 @@ function buildResolvedBuiltinProviders(
   runtimeSettings: AgentProviderRuntimeSettingsMap | undefined,
   options: Pick<
     BuildProviderRegistryOptions,
-    "workspaceGitService" | "managedProcesses" | "ompRuntime" | "openCodeBridge"
+    "workspaceGitService" | "managedProcesses" | "ompRuntime" | "openCodeBridge" | "warmPool"
   >,
   isDev: boolean,
 ): Map<string, ResolvedProvider> {
@@ -873,6 +880,7 @@ function buildResolvedBuiltinProviders(
             managedProcesses: options.managedProcesses,
             ompRuntime: options.ompRuntime,
             openCodeBridge: options.openCodeBridge,
+            warmPool: options.warmPool,
           }),
         contract: PROVIDER_CONTRACTS[definition.id] ?? UNSUPPORTED_PROVIDER_CONTRACT,
       }),
@@ -885,7 +893,7 @@ function buildResolvedBuiltinProviders(
 function addDerivedProviders(
   resolvedProviders: Map<string, ResolvedProvider>,
   providerOverrides: Record<string, ProviderOverride>,
-  options: Pick<BuildProviderRegistryOptions, "managedProcesses" | "openCodeBridge">,
+  options: Pick<BuildProviderRegistryOptions, "managedProcesses" | "openCodeBridge" | "warmPool">,
 ): void {
   for (const [providerId, override] of Object.entries(providerOverrides)) {
     if (resolvedProviders.has(providerId) || BUILTIN_PROVIDER_IDS.includes(providerId)) {
@@ -930,6 +938,7 @@ function addDerivedProviders(
             env: override.env,
             providerId,
             label: override.label ?? providerId,
+            warmPool: options.warmPool,
           };
           if (providerId === "cursor") {
             return new CursorACPAgentClient(acpOptions);
@@ -982,6 +991,7 @@ function addDerivedProviders(
         baseFactory(logger, mergedRuntimeSettings, {
           managedProcesses: options.managedProcesses,
           openCodeBridge: options.openCodeBridge,
+          warmPool: options.warmPool,
           customProvider: {
             id: providerId,
             label: override.label ?? providerId,
@@ -993,24 +1003,14 @@ function addDerivedProviders(
   }
 }
 
-export function buildProviderRegistry(
+function addPluginProviders(
+  resolvedProviders: Map<string, ResolvedProvider>,
+  pluginProviders: Record<string, RegisteredProviderDefinition> | undefined,
+  providerOverrides: Record<string, ProviderOverride>,
+  runtimeSettings: AgentProviderRuntimeSettingsMap | undefined,
   logger: Logger,
-  options?: BuildProviderRegistryOptions,
-): Record<AgentProvider, ProviderDefinition> {
-  const runtimeSettings = options?.runtimeSettings;
-  const providerOverrides = options?.providerOverrides ?? {};
-  const resolvedProviders = buildResolvedBuiltinProviders(
-    providerOverrides,
-    runtimeSettings,
-    {
-      workspaceGitService: options?.workspaceGitService,
-      managedProcesses: options?.managedProcesses,
-      ompRuntime: options?.ompRuntime,
-      openCodeBridge: options?.openCodeBridge,
-    },
-    options?.isDev === true,
-  );
-  for (const [provider, definition] of Object.entries(options?.pluginProviders ?? {})) {
+): void {
+  for (const [provider, definition] of Object.entries(pluginProviders ?? {})) {
     if (resolvedProviders.has(provider)) {
       throw new Error(`Plugin provider '${provider}' conflicts with a built-in provider`);
     }
@@ -1035,9 +1035,37 @@ export function buildProviderRegistry(
       }),
     );
   }
+}
+
+export function buildProviderRegistry(
+  logger: Logger,
+  options?: BuildProviderRegistryOptions,
+): Record<AgentProvider, ProviderDefinition> {
+  const runtimeSettings = options?.runtimeSettings;
+  const providerOverrides = options?.providerOverrides ?? {};
+  const resolvedProviders = buildResolvedBuiltinProviders(
+    providerOverrides,
+    runtimeSettings,
+    {
+      workspaceGitService: options?.workspaceGitService,
+      managedProcesses: options?.managedProcesses,
+      ompRuntime: options?.ompRuntime,
+      openCodeBridge: options?.openCodeBridge,
+      warmPool: options?.warmPool,
+    },
+    options?.isDev === true,
+  );
+  addPluginProviders(
+    resolvedProviders,
+    options?.pluginProviders,
+    providerOverrides,
+    runtimeSettings,
+    logger,
+  );
   addDerivedProviders(resolvedProviders, providerOverrides, {
     managedProcesses: options?.managedProcesses,
     openCodeBridge: options?.openCodeBridge,
+    warmPool: options?.warmPool,
   });
 
   return Object.fromEntries(
