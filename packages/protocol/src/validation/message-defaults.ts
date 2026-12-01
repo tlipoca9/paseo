@@ -1,6 +1,7 @@
 import {
   AGENT_SNAPSHOT_DEFAULTS,
   HELLO_REJECTED_REASONS,
+  PROTOCOL_BUILD_HASH,
   SESSION_INBOUND_DEFAULTS,
   SESSION_OUTBOUND_DEFAULTS,
 } from "../generated/validation/message-defaults.js";
@@ -23,7 +24,7 @@ export type DefaultsNode =
     }
   | { readonly k: "s"; readonly s: readonly DefaultsNode[] };
 
-export { HELLO_REJECTED_REASONS };
+export { HELLO_REJECTED_REASONS, PROTOCOL_BUILD_HASH };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

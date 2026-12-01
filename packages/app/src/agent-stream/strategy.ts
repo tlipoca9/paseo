@@ -8,6 +8,7 @@ import type {
   BottomAnchorLocalRequest,
   BottomAnchorRouteRequest,
 } from "./bottom-anchor-controller";
+import type { StreamScrollAnchorSnapshot } from "@/screens/workspace/workspace-ui-snapshot-store";
 
 type EdgeSlot = "header" | "footer";
 type NeighborRelation = "above" | "below";
@@ -109,6 +110,8 @@ export interface StreamRenderInput {
   // The chat column's max width. The web viewport estimates unmeasured row heights with it.
   contentMaxWidth: number | undefined;
   outlineInset?: number;
+  initialScrollAnchor?: StreamScrollAnchorSnapshot | null;
+  onScrollAnchorSnapshot?: (anchor: StreamScrollAnchorSnapshot) => void;
 }
 
 export interface ResolveStreamRenderStrategyInput {

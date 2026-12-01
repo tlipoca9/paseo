@@ -6,8 +6,13 @@ import {
   type DesktopSystemServiceNode,
   type DesktopSystemServiceStatus,
 } from "@/desktop/host";
+import type {
+  RenderBudgetPollRateMultiplier,
+  RenderBudgetTimerPort,
+} from "@/render-budget/coordinator";
+import { getRenderBudgetCoordinator } from "@/render-budget/runtime";
 
-const POLL_INTERVAL_MS = 6_000;
+export const SYSTEM_HEALTH_BASE_POLL_INTERVAL_MS = 6_000;
 const MAX_CPU_HISTORY = 16;
 
 export interface SystemHealthState {
@@ -16,9 +21,25 @@ export interface SystemHealthState {
   isSupported: boolean;
 }
 
-interface SharedSystemHealthStoreState {
+export interface SharedSystemHealthStoreState {
   snapshot: DesktopSystemHealthSnapshot | null;
   cpuHistory: readonly number[];
+}
+
+export interface SystemHealthPollerDeps {
+  baseIntervalMs?: number;
+  maxCpuHistory?: number;
+  timers?: RenderBudgetTimerPort;
+  getPollRateMultiplier: () => RenderBudgetPollRateMultiplier;
+  subscribePollRate: (listener: () => void) => () => void;
+  fetchHealth: () => Promise<DesktopSystemHealthSnapshot | null>;
+}
+
+export interface SystemHealthPoller {
+  retain(): () => void;
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): SharedSystemHealthStoreState;
+  reset(): void;
 }
 
 const INITIAL_SHARED_STATE: SharedSystemHealthStoreState = Object.freeze({
@@ -26,18 +47,166 @@ const INITIAL_SHARED_STATE: SharedSystemHealthStoreState = Object.freeze({
   cpuHistory: Object.freeze([]),
 });
 
-let sharedState: SharedSystemHealthStoreState = INITIAL_SHARED_STATE;
-let lastPollAt = 0;
-let activePollers = 0;
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
-let pollInFlight = false;
-let visibilityListenerAttached = false;
-const listeners = new Set<() => void>();
+const DEFAULT_TIMERS: RenderBudgetTimerPort = {
+  now: () => Date.now(),
+  scheduleTimeout(callback, delayMs) {
+    const handle = setTimeout(callback, delayMs);
+    return () => clearTimeout(handle);
+  },
+};
 
-function emitChange(): void {
-  for (const listener of listeners) {
-    listener();
+export function resolveSystemHealthPollIntervalMs(
+  baseIntervalMs: number,
+  pollRateMultiplier: RenderBudgetPollRateMultiplier,
+): number | null {
+  if (pollRateMultiplier <= 0) {
+    return null;
   }
+  return Math.round(baseIntervalMs / pollRateMultiplier);
+}
+
+export function createSystemHealthPoller(deps: SystemHealthPollerDeps): SystemHealthPoller {
+  const baseIntervalMs = deps.baseIntervalMs ?? SYSTEM_HEALTH_BASE_POLL_INTERVAL_MS;
+  const maxCpuHistory = deps.maxCpuHistory ?? MAX_CPU_HISTORY;
+  const timers = deps.timers ?? DEFAULT_TIMERS;
+
+  let state: SharedSystemHealthStoreState = INITIAL_SHARED_STATE;
+  let lastPollAt = 0;
+  let activePollers = 0;
+  let pollInFlight = false;
+  let cancelPollTimer: (() => void) | null = null;
+  let unsubscribePollRate: (() => void) | null = null;
+  const listeners = new Set<() => void>();
+
+  function emitChange(): void {
+    for (const listener of listeners) {
+      listener();
+    }
+  }
+
+  function clearPollTimer(): void {
+    if (cancelPollTimer !== null) {
+      cancelPollTimer();
+      cancelPollTimer = null;
+    }
+  }
+
+  function currentIntervalMs(): number | null {
+    return resolveSystemHealthPollIntervalMs(baseIntervalMs, deps.getPollRateMultiplier());
+  }
+
+  function scheduleNextPoll(): void {
+    clearPollTimer();
+    if (activePollers <= 0 || pollInFlight) {
+      return;
+    }
+    const intervalMs = currentIntervalMs();
+    if (intervalMs === null) {
+      return;
+    }
+    cancelPollTimer = timers.scheduleTimeout(() => {
+      cancelPollTimer = null;
+      void runPoll();
+    }, intervalMs);
+  }
+
+  function syncWithPollRate(): void {
+    clearPollTimer();
+    if (activePollers <= 0 || pollInFlight) {
+      return;
+    }
+    const intervalMs = currentIntervalMs();
+    if (intervalMs === null) {
+      return;
+    }
+    const elapsedMs = Math.max(0, timers.now() - lastPollAt);
+    if (state.snapshot === null || elapsedMs >= intervalMs) {
+      void runPoll();
+      return;
+    }
+    cancelPollTimer = timers.scheduleTimeout(() => {
+      cancelPollTimer = null;
+      void runPoll();
+    }, intervalMs - elapsedMs);
+  }
+
+  async function runPoll(): Promise<void> {
+    if (activePollers <= 0 || pollInFlight) {
+      return;
+    }
+    if (currentIntervalMs() === null) {
+      clearPollTimer();
+      return;
+    }
+
+    pollInFlight = true;
+    try {
+      const next = await deps.fetchHealth();
+      lastPollAt = timers.now();
+      if (next) {
+        const updatedHistory = [...state.cpuHistory, next.cpu.percent];
+        const trimmedHistory =
+          updatedHistory.length > maxCpuHistory
+            ? updatedHistory.slice(updatedHistory.length - maxCpuHistory)
+            : updatedHistory;
+        state = {
+          snapshot: next,
+          cpuHistory: trimmedHistory,
+        };
+        emitChange();
+      }
+    } catch {
+      // Keep last known snapshot on transient IPC failure.
+    } finally {
+      pollInFlight = false;
+      scheduleNextPoll();
+    }
+  }
+
+  return {
+    retain() {
+      activePollers += 1;
+      if (activePollers === 1) {
+        unsubscribePollRate = deps.subscribePollRate(() => {
+          syncWithPollRate();
+        });
+        syncWithPollRate();
+      }
+
+      let released = false;
+      return () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        activePollers = Math.max(0, activePollers - 1);
+        if (activePollers === 0) {
+          clearPollTimer();
+          unsubscribePollRate?.();
+          unsubscribePollRate = null;
+        }
+      };
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return state;
+    },
+    reset() {
+      clearPollTimer();
+      unsubscribePollRate?.();
+      unsubscribePollRate = null;
+      activePollers = 0;
+      pollInFlight = false;
+      lastPollAt = 0;
+      state = INITIAL_SHARED_STATE;
+      listeners.clear();
+    },
+  };
 }
 
 function getHealthFetcher(): (() => Promise<DesktopSystemHealthSnapshot | null>) | null {
@@ -45,116 +214,36 @@ function getHealthFetcher(): (() => Promise<DesktopSystemHealthSnapshot | null>)
   return typeof fn === "function" ? fn : null;
 }
 
-function scheduleNextPoll(): void {
-  if (activePollers <= 0 || pollTimer !== null) return;
-  pollTimer = setTimeout(() => {
-    pollTimer = null;
-    void runSharedPoll();
-  }, POLL_INTERVAL_MS);
-}
-
-async function runSharedPoll(): Promise<void> {
-  if (activePollers <= 0 || pollInFlight) return;
+function getDefaultPollRateMultiplier(): RenderBudgetPollRateMultiplier {
   if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-    scheduleNextPoll();
-    return;
+    return 0;
   }
-
-  const getHealth = getHealthFetcher();
-  if (!getHealth) return;
-
-  pollInFlight = true;
-  try {
-    const next = await getHealth();
-    lastPollAt = Date.now();
-    if (next) {
-      const updatedHistory = [...sharedState.cpuHistory, next.cpu.percent];
-      const trimmedHistory =
-        updatedHistory.length > MAX_CPU_HISTORY
-          ? updatedHistory.slice(updatedHistory.length - MAX_CPU_HISTORY)
-          : updatedHistory;
-      sharedState = {
-        snapshot: next,
-        cpuHistory: trimmedHistory,
-      };
-      emitChange();
-    }
-  } catch {
-    // Keep last known snapshot on transient IPC failure.
-  } finally {
-    pollInFlight = false;
-    scheduleNextPoll();
-  }
+  return getRenderBudgetCoordinator().getDecision().pollRateMultiplier;
 }
 
-function handleVisibilityChange(): void {
-  if (typeof document === "undefined" || document.visibilityState !== "visible") return;
-  if (activePollers <= 0) return;
-  if (pollTimer !== null) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  void runSharedPoll();
+const sharedSystemHealthPoller = createSystemHealthPoller({
+  baseIntervalMs: SYSTEM_HEALTH_BASE_POLL_INTERVAL_MS,
+  getPollRateMultiplier: getDefaultPollRateMultiplier,
+  subscribePollRate: (listener) => getRenderBudgetCoordinator().subscribe(listener),
+  fetchHealth: async () => {
+    const getHealth = getHealthFetcher();
+    if (!getHealth) {
+      return null;
+    }
+    return await getHealth();
+  },
+});
+
+function subscribeSharedStore(listener: () => void): () => void {
+  return sharedSystemHealthPoller.subscribe(listener);
 }
 
-function retainSharedPoller(): () => void {
-  activePollers += 1;
-  if (activePollers === 1) {
-    if (typeof document !== "undefined" && !visibilityListenerAttached) {
-      document.addEventListener("visibilitychange", handleVisibilityChange);
-      visibilityListenerAttached = true;
-    }
-    const elapsed = Date.now() - lastPollAt;
-    if (sharedState.snapshot === null || elapsed >= POLL_INTERVAL_MS) {
-      void runSharedPoll();
-    } else {
-      pollTimer = setTimeout(() => {
-        pollTimer = null;
-        void runSharedPoll();
-      }, POLL_INTERVAL_MS - elapsed);
-    }
-  }
-
-  return () => {
-    activePollers = Math.max(0, activePollers - 1);
-    if (activePollers === 0) {
-      if (pollTimer !== null) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-      if (typeof document !== "undefined" && visibilityListenerAttached) {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-        visibilityListenerAttached = false;
-      }
-    }
-  };
-}
-
-function subscribeStore(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-function getStoreSnapshot(): SharedSystemHealthStoreState {
-  return sharedState;
+function getSharedStoreSnapshot(): SharedSystemHealthStoreState {
+  return sharedSystemHealthPoller.getSnapshot();
 }
 
 export function resetSharedSystemHealthForTest(): void {
-  if (pollTimer !== null) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  if (typeof document !== "undefined" && visibilityListenerAttached) {
-    document.removeEventListener("visibilitychange", handleVisibilityChange);
-    visibilityListenerAttached = false;
-  }
-  activePollers = 0;
-  pollInFlight = false;
-  lastPollAt = 0;
-  sharedState = INITIAL_SHARED_STATE;
-  listeners.clear();
+  sharedSystemHealthPoller.reset();
 }
 
 export function getWorstServiceStatus(
@@ -168,7 +257,7 @@ export function getWorstServiceStatus(
     error: 3,
   };
 
-  const visit = (list: readonly DesktopSystemServiceNode[]) => {
+  function visit(list: readonly DesktopSystemServiceNode[]): void {
     for (const node of list) {
       if (rank[node.status] > rank[worst]) {
         worst = node.status;
@@ -177,7 +266,7 @@ export function getWorstServiceStatus(
         visit(node.children);
       }
     }
-  };
+  }
 
   visit(nodes);
   return worst;
@@ -196,11 +285,15 @@ export function useSystemHealth(enabled: boolean): SystemHealthState {
   const isSupported = getHealthFetcher() !== null;
   const active = enabled && retainedPanelActive && isSupported;
 
-  const state = useSyncExternalStore(subscribeStore, getStoreSnapshot, getStoreSnapshot);
+  const state = useSyncExternalStore(
+    subscribeSharedStore,
+    getSharedStoreSnapshot,
+    getSharedStoreSnapshot,
+  );
 
   useEffect(() => {
     if (!active) return;
-    return retainSharedPoller();
+    return sharedSystemHealthPoller.retain();
   }, [active]);
 
   return {

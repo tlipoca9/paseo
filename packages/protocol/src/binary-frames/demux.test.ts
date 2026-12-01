@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BinaryStreamMuxOpcode,
   decodeBinaryFrame,
+  encodeBinaryStreamMessage,
+  encodeDiffFrame,
   encodeHostRouteFrame,
+  encodeMuxFrame,
+  encodePluginEventFrame,
   decodeHostRouteFrame,
+  DiffOpcode,
   MAX_HOST_ROUTE_ID_BYTES,
   encodeFileTransferFrame,
   encodeTerminalStreamFrame,
@@ -103,4 +109,60 @@ it.each([
   expect(routed?.kind).toBe("host_route");
   if (routed?.kind !== "host_route") throw new Error("Missing host route");
   expect(decodeBinaryFrame(routed.frame.payload)).toEqual(expected);
+});
+
+describe("Spec 5 mux and stream binary frames demux cleanly alongside all existing opcode families", () => {
+  it("routes all 7 binary frame families without opcode conflicts and leaves 0x31 chunked transport untouched", () => {
+    const pluginBytes = encodePluginEventFrame("sub-1", new Uint8Array([1, 2, 3]));
+    const streamBytes = encodeBinaryStreamMessage({
+      type: "agent_stream",
+      payload: {
+        agentId: "agent-1",
+        timestamp: "2026-12-01T10:00:00.000Z",
+        seq: 1,
+        event: { type: "turn_started", provider: "claude" },
+      },
+    });
+    const muxBytes = encodeMuxFrame({
+      opcode: BinaryStreamMuxOpcode.MuxEnvelope,
+      channelId: 5,
+      seq: 2,
+      payloadKind: "binary",
+      payload: streamBytes,
+    });
+    const diffBytes = encodeDiffFrame({
+      opcode: DiffOpcode.End,
+      slot: 1,
+      revision: 1,
+      diffTooLarge: false,
+      omitted: [],
+      error: null,
+    });
+
+    expect(decodeBinaryFrame(pluginBytes)?.kind).toBe("plugin");
+    expect(decodeBinaryFrame(diffBytes)?.kind).toBe("diff");
+    expect(decodeBinaryFrame(encodeHostRouteFrame("route-1", pluginBytes))?.kind).toBe(
+      "host_route",
+    );
+    expect(decodeBinaryFrame(streamBytes)?.kind).toBe("stream");
+
+    const decodedMux = decodeBinaryFrame(muxBytes);
+    expect(decodedMux?.kind).toBe("mux");
+    if (
+      decodedMux?.kind !== "mux" ||
+      decodedMux.frame.opcode !== BinaryStreamMuxOpcode.MuxEnvelope
+    ) {
+      throw new Error("Expected decoded MuxEnvelope");
+    }
+    expect(decodeBinaryFrame(decodedMux.frame.payload)).toEqual(decodeBinaryFrame(streamBytes));
+
+    // 0x31 belongs to ChunkedTransport below decodeBinaryFrame, and unassigned 0x37/0x3a..0x3f return null.
+    expect(decodeBinaryFrame(new Uint8Array([0x31, 1, 0, 3, 65]))).toBeNull();
+    expect(
+      decodeBinaryFrame(new Uint8Array([0x37, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+    ).toBeNull();
+    expect(
+      decodeBinaryFrame(new Uint8Array([0x3f, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+    ).toBeNull();
+  });
 });

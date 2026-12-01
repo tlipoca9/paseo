@@ -1,8 +1,13 @@
-import { useSyncExternalStore } from "react";
+import { useId, useSyncExternalStore } from "react";
 import { AccessibilityInfo } from "react-native";
 import { useReducedMotion as useReducedMotionAtLaunch } from "react-native-reanimated";
+import { resolveIndicatorMotion } from "@/components/indicator-motion/resolve";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useAppVisible } from "@/hooks/use-app-visible";
+import {
+  useRegisterVisibleRunningSource,
+  useRenderBudgetAmbientMotion,
+} from "@/render-budget/runtime";
 
 // Reanimated knows the setting synchronously but only as it was at launch; React Native reports
 // every later change but answers the first question asynchronously. Together they are right from
@@ -42,8 +47,16 @@ function useReducedMotion(): boolean {
  * An indicator that is not moving draws its resting frame and runs nothing.
  */
 export function useIndicatorMotion(): boolean {
+  const indicatorId = useId();
   const panelActive = useRetainedPanelActive();
+  useRegisterVisibleRunningSource(`indicator:${indicatorId}`, panelActive);
   const appVisible = useAppVisible();
+  const allowAmbientMotion = useRenderBudgetAmbientMotion();
   const reducedMotion = useReducedMotion();
-  return panelActive && appVisible && !reducedMotion;
+  return resolveIndicatorMotion({
+    panelActive,
+    appVisible,
+    allowAmbientMotion,
+    reducedMotion,
+  });
 }

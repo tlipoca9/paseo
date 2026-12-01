@@ -282,6 +282,23 @@ const MutableRelayConfigSchema = z
   })
   .passthrough();
 
+export const MutableWarmPoolConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    providers: z.array(z.string().min(1)).optional(),
+  })
+  .passthrough();
+
+export const MutableWarmPoolConfigPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    providers: z.array(z.string().min(1)).optional(),
+  })
+  .passthrough();
+
+export type MutableWarmPoolConfig = z.infer<typeof MutableWarmPoolConfigSchema>;
+export type MutableWarmPoolConfigPatch = z.infer<typeof MutableWarmPoolConfigPatchSchema>;
+
 export const MutableDaemonConfigSchema = z
   .object({
     // COMPAT(relayConfig): added in v0.2.6, remove after 2027-01-31 when old daemons are unsupported.
@@ -322,6 +339,10 @@ export const MutableDaemonConfigSchema = z
     // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, keep optional while old daemons are supported.
     // Persisted host-wide value, applied live by the daemon.
     idleRuntimeCleanup: z.boolean().optional(),
+    // COMPAT(idleRuntimeCleanupTimeout): added in v0.18.2, keep optional while old daemons are supported.
+    idleRuntimeCleanupTimeoutMs: z.number().int().positive().optional(),
+    // COMPAT(warmPoolConfig): added in v0.18.2, keep optional while old daemons are supported.
+    warmPool: MutableWarmPoolConfigSchema.optional(),
     // COMPAT(restartRecovery): added in v0.14.0, keep optional for older hosts.
     resumeOnStartup: z.boolean().optional(),
     resumePrompt: z.string().optional(),
@@ -355,6 +376,8 @@ export const MutableDaemonConfigPatchSchema = z
     autoArchiveAfterMerge: z.boolean().optional(),
     enableTerminalAgentHooks: z.boolean().optional(),
     idleRuntimeCleanup: z.boolean().optional(),
+    idleRuntimeCleanupTimeoutMs: z.number().int().positive().optional(),
+    warmPool: MutableWarmPoolConfigPatchSchema.optional(),
     resumeOnStartup: z.boolean().optional(),
     resumePrompt: z.string().optional(),
     appendSystemPrompt: z.string().optional(),
@@ -4141,6 +4164,8 @@ export const ServerInfoStatusPayloadSchema = z
   .object({
     status: z.literal("server_info"),
     protocolVersion: z.number().int().optional(),
+    // COMPAT(protocolBuildHash): added in v0.18.2, remove optional parsing after 2027-06-01.
+    protocolHash: z.string().optional(),
     serverId: z.string().trim().min(1),
     hostname: ServerInfoHostnameSchema.optional(),
     version: ServerInfoVersionSchema.optional(),
@@ -4428,6 +4453,11 @@ export const ServerInfoStatusPayloadSchema = z
         // Older hosts strip `role: "image"` from `uploaded_file` attachments and render them
         // as plain file-path text instead of vision blocks.
         uploadedImageAttachments: z.boolean().optional(),
+        // COMPAT(localTransportMultiplex): added in v0.18.2, remove fallback after 2027-06-01.
+        multiplex: z.boolean().optional(),
+        // COMPAT(binaryStreamV1): added in v0.18.2, remove JSON fallback after 2027-06-01.
+        // Loose string so future encodings (e.g. "binary-v2") degrade cleanly instead of failing parse.
+        encoding: z.string().optional(),
       })
       .optional(),
   })
@@ -8860,6 +8890,8 @@ export const WSHelloMessageSchema = z.object({
   clientId: z.string().min(1),
   clientType: z.enum(["mobile", "browser", "cli", "mcp", "hub"]),
   protocolVersion: z.number().int(),
+  // COMPAT(protocolBuildHash): added in v0.18.2, remove optional parsing after 2027-06-01.
+  protocolHash: z.string().optional(),
   auth: z
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("password"), password: z.string() }),
@@ -8888,6 +8920,8 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.pluginTimelineItems]: z.boolean().optional(),
       [CLIENT_CAPS.timelineProviderSwitches]: z.boolean().optional(),
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
+      [CLIENT_CAPS.multiplex]: z.boolean().optional(),
+      [CLIENT_CAPS.encoding]: z.string().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
     })
     .passthrough()

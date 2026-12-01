@@ -5,6 +5,7 @@ import type {
   BrowserProxyTarget,
 } from "./features/browser-proxy/index.js";
 import type { DesktopWindowChromeMode } from "./window/chrome.js";
+import type { DesktopWindowLifecycleState } from "./window/lifecycle.js";
 
 // This preload runs in Electron's sandbox and is tsc-compiled (not bundled), so it MUST
 // NOT emit any runtime module load other than "electron" — a require() of a local or
@@ -13,6 +14,28 @@ import type { DesktopWindowChromeMode } from "./window/chrome.js";
 // with PASEO_BROWSER_PROFILE_PARTITION in features/browser-profile.ts; preload-sandbox.test.ts
 // guards both the no-local-import rule and this drift. Type-only imports are fine (erased at emit).
 const PASEO_BROWSER_PROFILE_PARTITION = "persist:paseo-browser";
+const LOCAL_TRANSPORT_REQUEST_PORT_IPC_CHANNEL = "paseo:local-transport:request-port";
+const LOCAL_TRANSPORT_PORT_IPC_CHANNEL = "paseo:local-transport:port";
+const LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE = "paseo:local-transport:port";
+
+ipcRenderer.on(
+  LOCAL_TRANSPORT_PORT_IPC_CHANNEL,
+  (event: Electron.IpcRendererEvent, meta: { requestId?: string; portId?: string }) => {
+    const port = event.ports[0];
+    if (!port) {
+      return;
+    }
+    window.postMessage(
+      {
+        type: LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE,
+        requestId: meta?.requestId ?? "",
+        portId: meta?.portId ?? "primary",
+      },
+      "*",
+      [port],
+    );
+  },
+);
 
 type EventHandler = (payload: unknown) => void;
 
@@ -44,6 +67,11 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
   browserHostInstanceId: readArgValue("--paseo-browser-host-instance-id="),
   invoke: (command: string, args?: Record<string, unknown>) =>
     ipcRenderer.invoke("paseo:invoke", command, args),
+  localTransport: {
+    requestPort: (input: { requestId: string; portId?: string }) => {
+      ipcRenderer.send(LOCAL_TRANSPORT_REQUEST_PORT_IPC_CHANNEL, input);
+    },
+  },
   getPendingOpenProject: () =>
     ipcRenderer.invoke("paseo:get-pending-open-project") as Promise<string | null>,
   agentNavigation: {
@@ -84,6 +112,22 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
         ipcRenderer.on("paseo:window:resized", listener);
         return () => {
           ipcRenderer.removeListener("paseo:window:resized", listener);
+        };
+      },
+      getLifecycleState: () =>
+        ipcRenderer.invoke(
+          "paseo:window:getLifecycleState",
+        ) as Promise<DesktopWindowLifecycleState>,
+      onLifecycleChange: (handler: (state: DesktopWindowLifecycleState) => void): (() => void) => {
+        const listener = (
+          _ipcEvent: Electron.IpcRendererEvent,
+          payload: DesktopWindowLifecycleState,
+        ) => {
+          handler(payload);
+        };
+        ipcRenderer.on("paseo:window:lifecycle", listener);
+        return () => {
+          ipcRenderer.removeListener("paseo:window:lifecycle", listener);
         };
       },
       setBadgeCount: (count?: number) => ipcRenderer.invoke("paseo:window:setBadgeCount", count),

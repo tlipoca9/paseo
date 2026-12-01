@@ -1,8 +1,13 @@
 import type { DaemonDatabase } from "../../database/index.js";
 import { AgentTimeline } from "./internal/agent-timeline.js";
-import { SqliteTimelineBackend } from "./internal/sqlite-backend.js";
+import {
+  SqliteTimelineBackend,
+  type SqliteTimelineBackendOptions,
+} from "./internal/sqlite-backend.js";
 
 export {
+  ACTIVE_TIMELINE_RING_CAPACITY,
+  ActiveTimelineRingBuffer,
   AgentTimeline,
   TimelineClosedError,
   TimelineProviderSwitchPendingError,
@@ -26,6 +31,8 @@ export {
   type TimelineRewindCompletion,
   type TimelineRewindIntent,
   type TimelineRewindVerdict,
+  type TimelineRingFrame,
+  type TimelineRingMetadata,
   type TimelineScope,
   type TimelineSeed,
 } from "./internal/agent-timeline.js";
@@ -58,9 +65,22 @@ export {
   type TimelineBlobReferenceColumn,
   type TimelineBlobStoreOptions,
 } from "./internal/blob-store.js";
-export { timelineSchema } from "./internal/sqlite-backend.js";
+export {
+  timelineSchema,
+  type LegacyMigrationPhase,
+  type LegacyMigrationRunOptions,
+  type LegacyMigrationRunResult,
+  type LegacyMigrationStepOptions,
+  type LegacyMigrationStepResult,
+  type SqliteTimelineBackendOptions,
+  type TimelineBlobGcRunOptions,
+  type TimelineMaintenanceOptions,
+} from "./internal/sqlite-backend.js";
 
 /** The daemon's timeline, stored in the daemon database. Open the database with `timelineSchema`. */
-export function createStoredAgentTimeline(database: DaemonDatabase): AgentTimeline {
-  return new AgentTimeline(new SqliteTimelineBackend(database));
+export function createStoredAgentTimeline(
+  database: DaemonDatabase,
+  options?: SqliteTimelineBackendOptions,
+): AgentTimeline {
+  return new AgentTimeline(new SqliteTimelineBackend(database, options));
 }
