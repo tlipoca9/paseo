@@ -14,6 +14,7 @@ import {
 } from "./daemon-client";
 import { createHostChannelTransport } from "./hosts/index.js";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
 import { ChunkedTransport } from "@getpaseo/protocol/chunked-transport";
 import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
 import {
@@ -1134,6 +1135,7 @@ test("advertises client capabilities in hello", async () => {
     clientId: "clsk_unit_test",
     clientType: "cli",
     protocolVersion: 1,
+    protocolHash: PROTOCOL_BUILD_HASH,
     capabilities: {
       agent_active_turn_behaviors: true,
       all_providers: true,
@@ -1146,6 +1148,7 @@ test("advertises client capabilities in hello", async () => {
       binary_chunking_v1: true,
       compact_provider_snapshots: true,
       custom_mode_icons: true,
+      encoding: "binary-v1",
       project_updates: true,
       provider_subagents: true,
       projected_subagent_timeline: true,

@@ -4141,6 +4141,8 @@ export const ServerInfoStatusPayloadSchema = z
   .object({
     status: z.literal("server_info"),
     protocolVersion: z.number().int().optional(),
+    // COMPAT(protocolBuildHash): added in v0.18.2, remove optional parsing after 2027-06-01.
+    protocolHash: z.string().optional(),
     serverId: z.string().trim().min(1),
     hostname: ServerInfoHostnameSchema.optional(),
     version: ServerInfoVersionSchema.optional(),
@@ -4428,6 +4430,11 @@ export const ServerInfoStatusPayloadSchema = z
         // Older hosts strip `role: "image"` from `uploaded_file` attachments and render them
         // as plain file-path text instead of vision blocks.
         uploadedImageAttachments: z.boolean().optional(),
+        // COMPAT(localTransportMultiplex): added in v0.18.2, remove fallback after 2027-06-01.
+        multiplex: z.boolean().optional(),
+        // COMPAT(binaryStreamV1): added in v0.18.2, remove JSON fallback after 2027-06-01.
+        // Loose string so future encodings (e.g. "binary-v2") degrade cleanly instead of failing parse.
+        encoding: z.string().optional(),
       })
       .optional(),
   })
@@ -8860,6 +8867,8 @@ export const WSHelloMessageSchema = z.object({
   clientId: z.string().min(1),
   clientType: z.enum(["mobile", "browser", "cli", "mcp", "hub"]),
   protocolVersion: z.number().int(),
+  // COMPAT(protocolBuildHash): added in v0.18.2, remove optional parsing after 2027-06-01.
+  protocolHash: z.string().optional(),
   auth: z
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("password"), password: z.string() }),
@@ -8888,6 +8897,8 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.pluginTimelineItems]: z.boolean().optional(),
       [CLIENT_CAPS.timelineProviderSwitches]: z.boolean().optional(),
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
+      [CLIENT_CAPS.multiplex]: z.boolean().optional(),
+      [CLIENT_CAPS.encoding]: z.string().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
     })
     .passthrough()
