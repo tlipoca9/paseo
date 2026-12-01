@@ -700,6 +700,7 @@ async function assemblePaseoDaemon({
   const tunnelManager = new TunnelManager({ logger });
   const pluginRuntime: PluginService = new PluginService(logger, daemonConfigStore, daemonVersion, {
     tunnelManager,
+    usageCachePath: path.join(config.paseoHome, "cache", "usage-reports.json"),
     usageAgents: {
       hasAgent: (id) => agentManager.getAgent(id) !== null,
       usageSession: (id) => agentManager.usageSession(id),
@@ -1076,6 +1077,9 @@ async function assemblePaseoDaemon({
     pluginSessions: pluginRuntime,
     clients: initialAgentManagerState.clients,
     providerDefinitions: initialAgentManagerState.providerDefinitions,
+    catalogCache: providerSnapshotManager.getCatalogCache() ?? undefined,
+    getProviderCatalogIdentity: (provider) =>
+      providerSnapshotManager.getProviderCatalogIdentity(provider),
     registry: agentStorage,
     timeline,
     appendSystemPrompt: config.appendSystemPrompt,
@@ -1095,6 +1099,9 @@ async function assemblePaseoDaemon({
   };
   const unsubscribePluginProviders =
     pluginRuntime.subscribeProviderRegistrations(syncPluginProviders);
+  const unsubscribePluginCatalogInvalidation = pluginRuntime.subscribe(() => {
+    providerSnapshotManager.getCatalogCache()?.invalidateAllSwr();
+  });
   const unsubscribeObservedUsage = agentManager.onUsageObserved((agentId, observation) =>
     pluginRuntime.observeUsage(agentId, observation),
   );
@@ -2126,6 +2133,7 @@ async function assemblePaseoDaemon({
       localCredential = null;
       await deleteLocalCredential(config.paseoHome);
       unsubscribePluginProviders();
+      unsubscribePluginCatalogInvalidation();
       await tunnelManager.closeAll().catch(() => undefined);
       unsubscribeObservedUsage();
       await pluginRuntime.stopAllPlugins().catch(() => undefined);
@@ -2154,6 +2162,7 @@ async function assemblePaseoDaemon({
       // that is still open. Plugins themselves are stopped once every session
       // they serve has been closed, further down.
       unsubscribePluginProviders();
+      unsubscribePluginCatalogInvalidation();
       unsubscribeObservedUsage();
       await hubRelationships.stop();
       workspaceReconciliation.dispose();

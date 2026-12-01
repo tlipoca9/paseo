@@ -32,6 +32,23 @@ export interface AgentTimelineCursor {
 
 export type AgentTimelineFetchDirection = "tail" | "before" | "after";
 
+/**
+ * Controls how externalized row payloads are loaded during `fetch`:
+ * - `full` (default): hydrate every returned row's full payload.
+ * - `expanded`: hydrate default-expanded item types and `expandedSeqStarts`, leaving large
+ *   collapsed rows (`tool_call`, `plugin`) as lightweight skeletons until hydrated on demand.
+ * - `skeleton`: return lightweight skeletons without decompressing externalized blobs, except for
+ *   any anchors listed in `expandedSeqStarts`.
+ */
+export type TimelinePayloadMode = "full" | "expanded" | "skeleton";
+
+export interface TimelineDeferredPayloadMeta {
+  seqStart: number;
+  rawBytes: number;
+  blobHash: string | null;
+  summary: string | null;
+}
+
 export interface AgentTimelineFetchOptions {
   wholeTurns?: boolean;
   direction?: AgentTimelineFetchDirection;
@@ -42,6 +59,9 @@ export interface AgentTimelineFetchOptions {
    * - 0: all rows in the selected window
    */
   limit?: number;
+  payloadMode?: TimelinePayloadMode;
+  /** Row `seqStart` anchors to force-hydrate when `payloadMode` is `"expanded"` or `"skeleton"`. */
+  expandedSeqStarts?: readonly number[];
 }
 
 export interface AgentTimelineWindow {
@@ -68,4 +88,9 @@ export interface AgentTimelineFetchResult {
   retirementCount: number;
   /** Seq of the latest active provider_switch marker, or 0 if never switched. */
   activeSegmentStartSeq: number;
+  /**
+   * Present only when `payloadMode` is `"expanded"` or `"skeleton"` and at least one returned row
+   * has an unhydrated payload that callers can fetch on demand via `hydrateRows`.
+   */
+  deferredPayloads?: TimelineDeferredPayloadMeta[];
 }

@@ -18,7 +18,7 @@ interface CursorACPAgentClientOptions {
   label?: string;
 }
 
-const CURSOR_INITIAL_COMMANDS_WAIT_TIMEOUT_MS = 10_000;
+export const CURSOR_INITIAL_COMMANDS_WAIT_TIMEOUT_MS = 2_000;
 const CURSOR_CLIENT_CAPABILITY_META = {
   parameterizedModelPicker: true,
 };
