@@ -71,15 +71,30 @@ function versions(database: DaemonDatabase) {
 }
 
 describe("opening the daemon database", () => {
-  it("creates the file in WAL mode with foreign keys on", () => {
+  it("creates the file with WAL, foreign keys, and high-throughput SQLite PRAGMAs", () => {
     const database = open([notes]);
     expect(
       database.read((sql) => ({
         journal: sql.get<{ journal_mode: string }>("PRAGMA journal_mode")!.journal_mode,
         foreignKeys: sql.get<{ foreign_keys: number }>("PRAGMA foreign_keys")!.foreign_keys,
         synchronous: sql.get<{ synchronous: number }>("PRAGMA synchronous")!.synchronous,
+        journalSizeLimit: sql.get<{ journal_size_limit: number }>("PRAGMA journal_size_limit")!
+          .journal_size_limit,
+        cacheSize: sql.get<{ cache_size: number }>("PRAGMA cache_size")!.cache_size,
+        mmapSize: sql.get<{ mmap_size: number }>("PRAGMA mmap_size")!.mmap_size,
+        tempStore: sql.get<{ temp_store: number }>("PRAGMA temp_store")!.temp_store,
+        autoVacuum: sql.get<{ auto_vacuum: number }>("PRAGMA auto_vacuum")!.auto_vacuum,
       })),
-    ).toEqual({ journal: "wal", foreignKeys: 1, synchronous: 1 });
+    ).toEqual({
+      journal: "wal",
+      foreignKeys: 1,
+      synchronous: 1,
+      journalSizeLimit: 16_777_216,
+      cacheSize: -32_768,
+      mmapSize: 268_435_456,
+      tempStore: 2,
+      autoVacuum: 2,
+    });
     expect(versions(database)).toEqual([{ module: "notes", version: 1, min_reader_version: 1 }]);
   });
 
@@ -331,11 +346,224 @@ it("checkpoints the WAL off the daemon thread, never during a write", async () =
   });
 });
 
-it("rejects every call after close", () => {
+it("rejects every call after close", async () => {
   const database = open([notes]);
   database.close();
   expect(() => database.read((sql) => sql.all("SELECT 1"))).toThrow(DatabaseClosedError);
+  expect(() => database.vacuum()).toThrow(DatabaseClosedError);
+  expect(() => database.incrementalVacuum()).toThrow(DatabaseClosedError);
+  await expect(database.readAsync({ sql: "SELECT 1" })).rejects.toThrow(DatabaseClosedError);
+  await expect(database.readBatchAsync([{ sql: "SELECT 1" }])).rejects.toThrow(DatabaseClosedError);
   expect(() => database.close()).not.toThrow();
+});
+
+describe("space reclamation and incremental auto_vacuum upgrade", () => {
+  it("upgrades a legacy auto_vacuum=NONE database to INCREMENTAL via controlled vacuum()", () => {
+    const sqlite = process.getBuiltinModule("node:sqlite");
+    const legacy = new sqlite.DatabaseSync(databasePath);
+    try {
+      legacy.exec(
+        "PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL;" +
+          "CREATE TABLE notes_items (id INTEGER PRIMARY KEY, text TEXT NOT NULL);" +
+          "CREATE TABLE schema_versions (module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL);" +
+          "INSERT INTO schema_versions (module, version, min_reader_version) VALUES ('notes', 1, 1);",
+      );
+      const insertRow = legacy.prepare("INSERT INTO notes_items (text) VALUES (?)");
+      for (let i = 0; i < 400; i++) insertRow.run(`row-${i}-` + "x".repeat(4000));
+      legacy.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    } finally {
+      legacy.close();
+    }
+
+    const sizeBeforeDelete = statSync(databasePath).size;
+    let database = open([notes]);
+    expect(
+      database.read((sql) => sql.get<{ auto_vacuum: number }>("PRAGMA auto_vacuum")!.auto_vacuum),
+    ).toBe(0);
+
+    database.write((sql) => sql.run("DELETE FROM notes_items WHERE id > 5"));
+    database.vacuum();
+
+    expect(
+      database.read((sql) => sql.get<{ auto_vacuum: number }>("PRAGMA auto_vacuum")!.auto_vacuum),
+    ).toBe(2);
+    expect(statSync(databasePath).size).toBeLessThan(sizeBeforeDelete / 4);
+    expect(count(database, "notes_items")).toBe(5);
+    if (process.platform !== "win32") {
+      expect(statSync(databasePath).mode & 0o777).toBe(0o600);
+    }
+
+    database = reopen(database, [notes]);
+    expect(
+      database.read((sql) => sql.get<{ auto_vacuum: number }>("PRAGMA auto_vacuum")!.auto_vacuum),
+    ).toBe(2);
+    expect(count(database, "notes_items")).toBe(5);
+  });
+
+  it("reclaims freed pages via incrementalVacuum() and validates arguments and transaction state", () => {
+    const database = open([notes]);
+    database.write((sql) => {
+      for (let i = 0; i < 200; i++) insert(sql, `item-${i}-` + "y".repeat(4000));
+    });
+    database.write((sql) => sql.run("DELETE FROM notes_items WHERE id > 10"));
+
+    const freelistBefore = database.read(
+      (sql) => sql.get<{ freelist_count: number }>("PRAGMA freelist_count")!.freelist_count,
+    );
+    expect(freelistBefore).toBeGreaterThan(0);
+
+    database.incrementalVacuum(10);
+    const freelistAfterPartial = database.read(
+      (sql) => sql.get<{ freelist_count: number }>("PRAGMA freelist_count")!.freelist_count,
+    );
+    expect(freelistAfterPartial).toBeLessThan(freelistBefore);
+
+    database.incrementalVacuum();
+    const freelistAfterFull = database.read(
+      (sql) => sql.get<{ freelist_count: number }>("PRAGMA freelist_count")!.freelist_count,
+    );
+    expect(freelistAfterFull).toBe(0);
+
+    expect(() => database.incrementalVacuum(0)).toThrow(/positive integer/);
+    expect(() => database.incrementalVacuum(-5)).toThrow(/positive integer/);
+    expect(() => database.incrementalVacuum(1.5)).toThrow(/positive integer/);
+    function vacuumInsideWrite(): void {
+      database.write(() => database.vacuum());
+    }
+    function incrementalVacuumInsideRead(): void {
+      database.read(() => database.incrementalVacuum());
+    }
+    expect(vacuumInsideWrite).toThrow(/inside a transaction/);
+    expect(incrementalVacuumInsideRead).toThrow(/inside a transaction/);
+  });
+});
+
+describe("off-thread async read pool", () => {
+  it("runs slow SQLite queries off the main thread without blocking the event loop", async () => {
+    const database = open([notes]);
+    const iterations = 1_500_000;
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 2);
+    try {
+      const rows = await database.readAsync<{ total: number }>({
+        sql:
+          "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ?) " +
+          "SELECT sum(x) AS total FROM cnt",
+        params: [iterations],
+      });
+      expect(rows).toEqual([{ total: (iterations * (iterations + 1)) / 2 }]);
+      expect(ticks).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it("executes readBatchAsync snapshots, BLOBs, and concurrent bursts across the bounded pool", async () => {
+    const blobs: SchemaModule = {
+      name: "blobs",
+      migrations: [
+        {
+          up: (sql) =>
+            sql.exec("CREATE TABLE blobs_items (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)"),
+        },
+      ],
+    };
+    const database = open([notes, blobs]);
+    const raw = new Uint8Array([0, 1, 2, 253, 254, 255]);
+    database.write((sql) => {
+      for (let i = 1; i <= 12; i++) insert(sql, `note-${i}`);
+      sql.run("INSERT INTO blobs_items (id, payload) VALUES (?, ?)", 1, raw);
+    });
+
+    const [noteRows, blobRows] = await database.readBatchAsync<
+      [{ id: number; text: string }, { id: number; payload: Uint8Array }]
+    >([
+      { sql: "SELECT id, text FROM notes_items WHERE id <= ? ORDER BY id", params: [3] },
+      { sql: "SELECT id, payload FROM blobs_items WHERE id = ?", params: [1] },
+    ]);
+    expect(noteRows).toEqual([
+      { id: 1, text: "note-1" },
+      { id: 2, text: "note-2" },
+      { id: 3, text: "note-3" },
+    ]);
+    expect(blobRows).toHaveLength(1);
+    expect(Buffer.from(blobRows[0].payload)).toEqual(Buffer.from(raw));
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        database.readAsync<{ text: string }>({
+          sql: "SELECT text FROM notes_items WHERE id = ?",
+          params: [index + 1],
+        }),
+      ),
+    );
+    expect(concurrent.map((rows) => rows[0]?.text)).toEqual(
+      Array.from({ length: 12 }, (_, index) => `note-${index + 1}`),
+    );
+  });
+
+  it("enforces read-only execution in the pool without breaking subsequent reads", async () => {
+    const database = open([notes]);
+    database.write((sql) => insert(sql, "safe"));
+    await expect(
+      database.readAsync({
+        sql: "INSERT INTO notes_items (text) VALUES (?)",
+        params: ["blocked"],
+      }),
+    ).rejects.toThrow(/readonly/i);
+    const rows = await database.readAsync<{ text: string }>({
+      sql: "SELECT text FROM notes_items",
+    });
+    expect(rows).toEqual([{ text: "safe" }]);
+  });
+
+  it("supports async reads on :memory: databases while enforcing read-only", async () => {
+    const database = openDaemonDatabase({
+      path: ":memory:",
+      modules: [notes],
+      logger: createTestLogger(),
+    });
+    opened.push(database);
+    database.write((sql) => insert(sql, "in-memory"));
+    const rows = await database.readAsync<{ text: string }>({
+      sql: "SELECT text FROM notes_items",
+    });
+    expect(rows).toEqual([{ text: "in-memory" }]);
+    await expect(
+      database.readAsync({
+        sql: "INSERT INTO notes_items (text) VALUES (?)",
+        params: ["nope"],
+      }),
+    ).rejects.toThrow(/readonly/i);
+    expect(texts(database)).toEqual(["in-memory"]);
+  });
+
+  it("keeps working after vacuum() and closes cleanly across reopen", async () => {
+    let database = open([notes]);
+    database.write((sql) => {
+      for (let i = 0; i < 40; i++) insert(sql, `item-${i}-` + "z".repeat(1000));
+    });
+    const before = await database.readAsync<{ n: number }>({
+      sql: "SELECT count(*) AS n FROM notes_items",
+    });
+    expect(before).toEqual([{ n: 40 }]);
+
+    database.write((sql) => sql.run("DELETE FROM notes_items WHERE id > 5"));
+    database.vacuum();
+
+    const after = await database.readAsync<{ n: number }>({
+      sql: "SELECT count(*) AS n FROM notes_items",
+    });
+    expect(after).toEqual([{ n: 5 }]);
+
+    database = reopen(database, [notes]);
+    const afterReopen = await database.readAsync<{ n: number }>({
+      sql: "SELECT count(*) AS n FROM notes_items",
+    });
+    expect(afterReopen).toEqual([{ n: 5 }]);
+  });
 });
 
 describe("the WAL checkpointer", () => {

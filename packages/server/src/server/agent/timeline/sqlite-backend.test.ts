@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentTimelineItem } from "../agent-sdk-types.js";
 import type { AgentTimelineFetchOptions } from "../agent-timeline-store-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
-import type { DaemonDatabase, ReadSql, WriteSql } from "../../database/index.js";
+import type { AsyncReadQuery, DaemonDatabase, ReadSql, WriteSql } from "../../database/index.js";
 import { MemoryTimelineBackend } from "./internal/memory-backend.js";
 import { SqliteTimelineBackend } from "./internal/sqlite-backend.js";
 import { nextTestDatabasePath } from "../../test-utils/test-database-path.js";
@@ -81,6 +81,28 @@ class CountingDatabase implements DaemonDatabase {
 
   read<T>(fn: (sql: ReadSql) => T): T {
     return this.inner.read((sql) => fn(this.counting(sql)));
+  }
+
+  async readAsync<T>(query: AsyncReadQuery): Promise<T[]> {
+    const rows = await this.inner.readAsync<T>(query);
+    this.rowsRead += rows.length;
+    return rows;
+  }
+
+  async readBatchAsync<T extends readonly unknown[]>(queries: {
+    readonly [K in keyof T]: AsyncReadQuery;
+  }): Promise<{ [K in keyof T]: T[K][] }> {
+    const batches = await this.inner.readBatchAsync<T>(queries);
+    for (const rows of batches) this.rowsRead += rows.length;
+    return batches;
+  }
+
+  vacuum(): void {
+    this.inner.vacuum();
+  }
+
+  incrementalVacuum(pages?: number): void {
+    this.inner.incrementalVacuum(pages);
   }
 
   close(): void {

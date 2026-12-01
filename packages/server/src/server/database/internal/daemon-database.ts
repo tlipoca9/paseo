@@ -1,8 +1,10 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import type { Logger } from "pino";
 import { ensurePrivateFile } from "../../private-files.js";
+import { SqliteReadPool, type AsyncReadQuery } from "./read-pool.js";
 import { WalCheckpointer } from "./wal-checkpointer.js";
 
+export type { AsyncReadQuery };
 export type SqlValue = SQLInputValue;
 
 /** Queries available inside `DaemonDatabase.read`. A handle is valid only inside its callback. */
@@ -46,6 +48,25 @@ export interface DaemonDatabase {
   write<T>(fn: (sql: WriteSql) => T): T;
   /** One consistent read. Nested in a read or write, it joins the outer transaction. */
   read<T>(fn: (sql: ReadSql) => T): T;
+  /**
+   * Executes one read-only SQL query off the main event loop via the bounded read connection pool
+   * (or asynchronously on `:memory:` databases).
+   */
+  readAsync<T>(query: AsyncReadQuery): Promise<T[]>;
+  /**
+   * Executes multiple read-only SQL queries inside one consistent snapshot transaction off the
+   * main event loop.
+   */
+  readBatchAsync<T extends readonly unknown[]>(queries: {
+    readonly [K in keyof T]: AsyncReadQuery;
+  }): Promise<{ [K in keyof T]: T[K][] }>;
+  /**
+   * Rebuilds the database file outside any transaction, activating `auto_vacuum = INCREMENTAL` on
+   * legacy databases and truncating the WAL to return freed space to the OS.
+   */
+  vacuum(): void;
+  /** Reclaims freed pages incrementally when `auto_vacuum = INCREMENTAL` is active. */
+  incrementalVacuum(pages?: number): void;
   /** Checkpoints the WAL and closes the file. Later calls throw `DatabaseClosedError`. */
   close(): void;
 }
@@ -86,7 +107,9 @@ export class DatabaseSchemaTooNewError extends Error {
 }
 
 const BUSY_TIMEOUT_MS = 1000;
-const JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
+const CACHE_SIZE_KIB = -32768;
+const MMAP_SIZE_BYTES = 256 * 1024 * 1024;
+const JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
 
 /**
  * Opens the database at `path`, creating the file when absent in a directory that must exist, and
@@ -109,15 +132,21 @@ export function openDaemonDatabase(input: {
         ensurePrivateFile(file);
       }
     }
+    // `auto_vacuum = INCREMENTAL` must precede `journal_mode = WAL` and table creation so newly
+    // created databases enable incremental vacuum immediately without a full VACUUM.
     connection.exec(
       [
+        "PRAGMA auto_vacuum = INCREMENTAL",
         "PRAGMA journal_mode = WAL",
         "PRAGMA synchronous = NORMAL",
         "PRAGMA foreign_keys = ON",
         `PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES}`,
+        `PRAGMA cache_size = ${CACHE_SIZE_KIB}`,
+        `PRAGMA mmap_size = ${MMAP_SIZE_BYTES}`,
+        "PRAGMA temp_store = MEMORY",
       ].join(";"),
     );
-    const database = new SqliteDaemonDatabase(connection, input.logger);
+    const database = new SqliteDaemonDatabase(connection, input.path, input.logger);
     migrate(database, input.path, input.modules);
     if (input.path !== ":memory:") database.checkpointOffThread(input.path);
     return database;
@@ -218,11 +247,24 @@ class SqliteDaemonDatabase implements DaemonDatabase {
   private readonly statements = new Map<string, StatementSync>();
   private readonly iterating = new Set<StatementSync>();
   private checkpointer: CheckpointerState = { kind: "on_thread" };
+  private readonly readPool: SqliteReadPool | null;
 
   constructor(
     private readonly connection: DatabaseSync,
+    path: string,
     private readonly logger: Logger,
-  ) {}
+  ) {
+    if (path === ":memory:") {
+      this.readPool = null;
+    } else {
+      this.readPool = new SqliteReadPool({
+        path,
+        busyTimeoutMs: BUSY_TIMEOUT_MS,
+        logger,
+        closedError: () => new DatabaseClosedError(),
+      });
+    }
+  }
 
   write<T>(fn: (sql: WriteSql) => T): T {
     this.assertOpen();
@@ -235,6 +277,42 @@ class SqliteDaemonDatabase implements DaemonDatabase {
     this.assertOpen();
     if (this.state !== "none") return this.scoped(fn);
     return this.transaction("read", "BEGIN", fn);
+  }
+
+  async readAsync<T>(query: AsyncReadQuery): Promise<T[]> {
+    const [rows] = await this.readBatchAsync<[T]>([query]);
+    return rows;
+  }
+
+  readBatchAsync<T extends readonly unknown[]>(queries: {
+    readonly [K in keyof T]: AsyncReadQuery;
+  }): Promise<{ [K in keyof T]: T[K][] }> {
+    if (this.closed) return Promise.reject(new DatabaseClosedError());
+    if (this.readPool) {
+      return this.readPool.executeBatch(queries) as Promise<{ [K in keyof T]: T[K][] }>;
+    }
+    return this.readBatchOnMemory(queries) as Promise<{ [K in keyof T]: T[K][] }>;
+  }
+
+  vacuum(): void {
+    this.assertOpen();
+    if (this.state !== "none") throw new Error("Cannot vacuum the database inside a transaction");
+    this.connection.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    this.connection.exec("VACUUM");
+    this.connection.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+  }
+
+  incrementalVacuum(pages?: number): void {
+    this.assertOpen();
+    if (this.state !== "none") throw new Error("Cannot vacuum the database inside a transaction");
+    if (pages !== undefined) {
+      if (!Number.isInteger(pages) || pages <= 0) {
+        throw new RangeError("incrementalVacuum pages must be a positive integer");
+      }
+      this.connection.exec(`PRAGMA incremental_vacuum(${pages})`);
+      return;
+    }
+    this.connection.exec("PRAGMA incremental_vacuum");
   }
 
   /**
@@ -250,6 +328,9 @@ class SqliteDaemonDatabase implements DaemonDatabase {
     if (this.closed) return;
     if (this.state !== "none") throw new Error("Cannot close the database inside a transaction");
     this.closed = true;
+    if (this.readPool && !this.readPool.close()) {
+      this.logger.warn("Database async read pool did not stop before close");
+    }
     if (this.checkpointer.kind === "worker" && !this.checkpointer.worker.stop()) {
       this.logger.warn("Database WAL checkpointer did not stop before close");
     }
@@ -263,6 +344,30 @@ class SqliteDaemonDatabase implements DaemonDatabase {
     }
     this.statements.clear();
     this.connection.close();
+  }
+
+  private readBatchOnMemory(queries: readonly AsyncReadQuery[]): Promise<unknown[][]> {
+    return new Promise<unknown[][]>((resolve, reject) => {
+      setImmediate(() => {
+        if (this.closed) {
+          reject(new DatabaseClosedError());
+          return;
+        }
+        try {
+          this.connection.exec("PRAGMA query_only = ON");
+          const batches = this.read((sql) =>
+            queries.map((query) => sql.all(query.sql, ...(query.params ?? []))),
+          );
+          resolve(batches);
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        } finally {
+          if (!this.closed) {
+            this.connection.exec("PRAGMA query_only = OFF");
+          }
+        }
+      });
+    });
   }
 
   private transaction<T>(state: TransactionState, begin: string, fn: (sql: WriteSql) => T): T {
