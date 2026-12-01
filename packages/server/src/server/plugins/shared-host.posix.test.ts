@@ -1,9 +1,19 @@
 import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
+import { createDefaultSharedHostRuntimePort } from "./node-runtime.js";
 import { SharedPluginHost, type SharedHostCrashEvent } from "./shared-host.js";
 import type { PluginChild } from "./runtime.js";
+
+const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const DIST_SHARED_HOST_DIR = path.join(PACKAGE_ROOT, "dist/server/plugin-shared-host");
+const tempDirs: string[] = [];
 
 function wrapPluginBundle(body: string): string {
   return `(function(require) {\nconst module = { exports: {} };\nconst exports = module.exports;\n${body}\nreturn module.exports;\n})`;
@@ -112,6 +122,7 @@ const activeHosts: SharedPluginHost[] = [];
 
 afterEach(async () => {
   await Promise.all(activeHosts.splice(0).map((host) => host.dispose()));
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
 describe("SharedPluginHost (real OS host process)", () => {
@@ -273,5 +284,50 @@ describe("SharedPluginHost (real OS host process)", () => {
       kind: "ambiguous",
       suspects: ["bystander", "killer"],
     });
+  });
+
+  it("boots the built shared-plugin-host bundle in an isolated directory with no node_modules ancestors", async () => {
+    expect(
+      existsSync(path.join(DIST_SHARED_HOST_DIR, "shared-plugin-host.mjs")),
+      "Run `npm run build --workspace=@getpaseo/server` before testing the bundled shared plugin host",
+    ).toBe(true);
+
+    // Mirror packaged app.asar.unpacked layout: pure system Node executes the unpacked host directory
+    // with no workspace node_modules reachable along its parent path.
+    const isolatedDir = await mkdtemp(path.join(tmpdir(), "paseo-unpacked-shared-host-"));
+    tempDirs.push(isolatedDir);
+    const copiedHostDir = path.join(isolatedDir, "plugin-shared-host");
+    await cp(DIST_SHARED_HOST_DIR, copiedHostDir, { recursive: true });
+
+    const defaultPort = createDefaultSharedHostRuntimePort();
+    const fakeModulePath = path.join(isolatedDir, "server/plugins/shared-host.js");
+    const host = new SharedPluginHost({
+      logger: pino({ level: "silent" }),
+      runtimePort: {
+        ...defaultPort,
+        modulePath: fakeModulePath,
+      },
+    });
+    activeHosts.push(host);
+
+    const bundle = wrapPluginBundle(`
+      const { defineRpc } = require("@getpaseo/plugin");
+      const { z } = require("zod");
+      const pingRpc = defineRpc({
+        name: "ping",
+        input: z.object({ value: z.string() }),
+        output: z.object({ echoed: z.string() }),
+      });
+      exports.default = (server) => {
+        server.handle(pingRpc, ({ value }) => ({ echoed: value }));
+        return () => undefined;
+      };
+    `);
+
+    const slot = await initializeSlot(host, "unpacked-smoke", bundle);
+    expect(host.getHostInfo()?.runtimeKind).toBe("node");
+    const response = await invokeSlotRpc(slot.child, "ping", { value: "unpacked-ok" });
+    expect(response).toEqual({ echoed: "unpacked-ok" });
+    await shutdownSlot(slot.child);
   });
 });

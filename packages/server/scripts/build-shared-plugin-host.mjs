@@ -8,7 +8,7 @@
 // Default output: dist/server/plugin-shared-host/
 
 import { mkdir, readFile, rm } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -28,7 +28,6 @@ const SHARED_HOST_LAZY_EXTERNALS = [
   "@getpaseo/plugin/server/acp",
   "@getpaseo/plugin/server/provider",
   "@getpaseo/plugin/server/usage",
-  "@getpaseo/relay",
   "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js",
 ];
 
@@ -40,6 +39,30 @@ function resolveZodLocalesEntryPath() {
 function resolveStrictProtocolCodecEntryPath() {
   const clientCorePath = localRequire.resolve("@getpaseo/client/internal/daemon-client-core");
   return path.join(path.dirname(clientCorePath), "daemon-protocol-codec-strict.js");
+}
+
+function resolveRelayE2eeTransportEntryPath() {
+  const clientCorePath = localRequire.resolve("@getpaseo/client/internal/daemon-client-core");
+  return path.join(path.dirname(clientCorePath), "daemon-client-relay-e2ee-transport.js");
+}
+
+function generateLazyRelayE2eeTransportLoaderModule() {
+  return [
+    'import path from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    "let cachedRelayTransport = null;",
+    "function loadRelayTransport() {",
+    "  if (!cachedRelayTransport) {",
+    '    const sidecar = path.join(path.dirname(fileURLToPath(import.meta.url)), "relay-e2ee-transport.cjs");',
+    "    cachedRelayTransport = require(sidecar);",
+    "  }",
+    "  return cachedRelayTransport;",
+    "}",
+    "export function createRelayE2eeTransportFactory(...args) { return loadRelayTransport().createRelayE2eeTransportFactory(...args); }",
+    "export function createEncryptedTransport(...args) { return loadRelayTransport().createEncryptedTransport(...args); }",
+    "export function createRelayUpgradeTransportFactory(...args) { return loadRelayTransport().createRelayUpgradeTransportFactory(...args); }",
+    "export function describeEndpointSecurityClose(...args) { return loadRelayTransport().describeEndpointSecurityClose(...args); }",
+  ].join("\n");
 }
 
 function generateLazyStrictProtocolCodecLoaderModule() {
@@ -91,12 +114,15 @@ export async function buildSharedPluginHostBundle({ outDir }) {
   const lazyZodLocalesSource = generateLazyZodLocalesModule(zodLocalesSource);
   const strictProtocolCodecEntryPath = resolveStrictProtocolCodecEntryPath();
   const lazyStrictProtocolCodecLoaderSource = generateLazyStrictProtocolCodecLoaderModule();
+  const relayE2eeTransportEntryPath = resolveRelayE2eeTransportEntryPath();
+  const lazyRelayE2eeTransportLoaderSource = generateLazyRelayE2eeTransportLoaderModule();
 
-  await Promise.all([
+  const results = await Promise.all([
     build({
       entryPoints: [path.join(packageRoot, "src/server/plugins/shared-host-process.ts")],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "esm",
       platform: "node",
       target: "node22",
@@ -132,6 +158,11 @@ export async function buildSharedPluginHostBundle({ outDir }) {
               loader: "js",
               resolveDir: path.dirname(strictProtocolCodecEntryPath),
             }));
+            context.onLoad({ filter: /[\\/]daemon-client-relay-e2ee-transport\.js$/ }, () => ({
+              contents: lazyRelayE2eeTransportLoaderSource,
+              loader: "js",
+              resolveDir: path.dirname(relayE2eeTransportEntryPath),
+            }));
           },
         },
       ],
@@ -139,9 +170,21 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       logLevel: "warning",
     }),
     build({
+      entryPoints: [relayE2eeTransportEntryPath],
+      bundle: true,
+      minify: true,
+      metafile: true,
+      format: "cjs",
+      platform: "node",
+      target: "node22",
+      outfile: path.join(outDir, "relay-e2ee-transport.cjs"),
+      logLevel: "warning",
+    }),
+    build({
       entryPoints: [strictProtocolCodecEntryPath],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -152,6 +195,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: [zodLocalesEntryPath],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -162,6 +206,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: ["@getpaseo/plugin/server/acp"],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -172,6 +217,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: ["@getpaseo/plugin/server/provider"],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -182,6 +228,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: ["@getpaseo/plugin/server/usage"],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -192,6 +239,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: ["@modelcontextprotocol/sdk/server/zod-json-schema-compat.js"],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -202,6 +250,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: [path.join(packageRoot, "src/server/plugins/plugin-process-protocol.ts")],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -212,6 +261,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: [path.join(packageRoot, "src/server/network/index.ts")],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "esm",
       platform: "node",
       target: "node22",
@@ -225,6 +275,7 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       entryPoints: [path.join(packageRoot, "src/server/plugins/lifecycle/index.ts")],
       bundle: true,
       minify: true,
+      metafile: true,
       format: "cjs",
       platform: "node",
       target: "node22",
@@ -238,6 +289,24 @@ export async function buildSharedPluginHostBundle({ outDir }) {
       logLevel: "warning",
     }),
   ]);
+
+  // Verify the shared plugin host and all sidecars have zero external non-builtin package imports so
+  // unpacked execution under pure system Node (outside app.asar) can never hit ERR_MODULE_NOT_FOUND.
+  const leakedExternals = [];
+  for (const result of results) {
+    for (const [outputPath, meta] of Object.entries(result?.metafile?.outputs ?? {})) {
+      for (const imp of meta.imports ?? []) {
+        if (imp.external && !isBuiltin(imp.path) && !imp.path.startsWith("./")) {
+          leakedExternals.push(`${path.basename(outputPath)} -> ${imp.path}`);
+        }
+      }
+    }
+  }
+  if (leakedExternals.length > 0) {
+    throw new Error(
+      `Shared plugin host bundle leaked external non-node imports (breaks unpacked app.asar execution): ${leakedExternals.join(", ")}`,
+    );
+  }
 }
 
 function readOutDir(argv) {
