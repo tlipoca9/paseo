@@ -545,6 +545,9 @@ export default defineConfig({
       { find: "react-dom", replacement: resolvePackageEntry("react-dom") },
     ],
   },
+  worker: {
+    format: "es",
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

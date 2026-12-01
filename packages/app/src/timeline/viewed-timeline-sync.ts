@@ -22,6 +22,7 @@ import {
   rejectInitDeferred,
   resolveInitDeferred,
 } from "@/utils/agent-initialization";
+import { getSharedStreamWorkerBridge } from "@/agent-stream/worker/stream-worker-bridge";
 import {
   createSessionAgentStreamReducerQueue,
   deriveAgentStreamTurnLiveness,
@@ -596,6 +597,7 @@ export function createViewedTimelineOwner(input: {
     for (const agentId of selectResidentTimelineAgentIds(session)) {
       if (isResident(agentId)) continue;
       streamQueue.flushAgent(agentId);
+      getSharedStreamWorkerBridge()?.resetAgent(agentId);
       input.replica.release(agentId);
       useSessionStore.getState().releaseAgentTimeline(input.serverId, agentId);
     }
@@ -634,7 +636,21 @@ export function createViewedTimelineOwner(input: {
         recoverGap: (agentId, cursor) => sync.recoverGap(agentId, cursor),
         drainQueuedAgentMessage: input.drainQueuedAgentMessage,
       });
-      if (accepted) input.replica.timelineUpdated(payload.agentId);
+      if (accepted) {
+        input.replica.timelineUpdated(payload.agentId);
+        const workerBridge = getSharedStreamWorkerBridge();
+        if (workerBridge) {
+          const session = useSessionStore.getState().sessions[input.serverId];
+          const timeline = selectAgentTimelineState(session, payload.agentId);
+          workerBridge.syncAgentBaseline(payload.agentId, {
+            currentTail: timeline.status === "cold" ? [] : timeline.items,
+            currentHead: session?.agentStreamHead.get(payload.agentId) ?? [],
+            currentCursor: timeline.status === "synced" ? (timeline.range ?? undefined) : undefined,
+            hasAuthoritativeBaseline: timeline.status === "synced",
+            isDetached: timeline.status === "synced" && timeline.newer === "available",
+          });
+        }
+      }
       return "applied";
     },
     applyStreamEvent(agentId, event) {
@@ -643,9 +659,12 @@ export function createViewedTimelineOwner(input: {
         retirements.note(agentId, { epoch: event.epoch, seq: event.seq });
       }
       streamQueue.enqueue(agentId, event);
+      const workerBridge = getSharedStreamWorkerBridge();
+      workerBridge?.enqueueEvent(agentId, event);
       const turnLiveness = deriveAgentStreamTurnLiveness([event]);
       if (turnLiveness.length === 0) return;
       streamQueue.flushAgent(agentId);
+      void workerBridge?.flushAgent(agentId);
       input.applyTurnLiveness(agentId, turnLiveness);
       input.replica.timelineUpdated(agentId);
     },

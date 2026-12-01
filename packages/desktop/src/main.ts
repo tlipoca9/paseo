@@ -152,6 +152,15 @@ const bootstrapComplete = new Promise<void>((resolve) => {
 let bootstrapIsComplete = false;
 
 app.setName(APP_NAME);
+{
+  const existingJsFlags = app.commandLine.getSwitchValue("js-flags").trim();
+  if (!existingJsFlags.includes("--optimize-for-size")) {
+    app.commandLine.appendSwitch(
+      "js-flags",
+      existingJsFlags ? `${existingJsFlags} --optimize-for-size` : "--optimize-for-size",
+    );
+  }
+}
 log.info("[desktop] app startup", {
   version: app.getVersion(),
   platform: process.platform,
@@ -629,6 +638,7 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       corsEnabled: true,
+      codeCache: true,
     },
   },
 ]);

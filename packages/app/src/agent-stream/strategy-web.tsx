@@ -99,6 +99,16 @@ const streamRowStyle: CSSProperties = {
   flexDirection: "column",
   width: "100%",
   minWidth: 0,
+  contain: "layout style",
+};
+
+// Offscreen history rows opt into CSS containment and `content-visibility: auto` so Chromium
+// skips style/layout/paint for scrolled-away timeline rows while retaining scroll geometry.
+const historyRowStyle: CSSProperties = {
+  ...streamRowStyle,
+  contain: "layout style paint",
+  contentVisibility: "auto",
+  containIntrinsicSize: "auto 120px",
 };
 
 function isScrollContainerNearBottom(
@@ -1744,6 +1754,9 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       flexDirection: "column",
       width: "100%",
       minWidth: 0,
+      contain: "layout style paint",
+      contentVisibility: "auto",
+      containIntrinsicSize: "auto 120px",
       transform: `translateY(${start - VIRTUALIZER_SCROLL_MARGIN_PX}px)`,
     }),
     [],
@@ -1755,7 +1768,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         data-history-row-id={item.id}
         data-message-id={getStreamItemMessageId(item)}
         data-plugin-row={item.kind === "plugin" ? "true" : undefined}
-        style={streamRowStyle}
+        style={historyRowStyle}
       >
         <StreamRowContent
           item={item}

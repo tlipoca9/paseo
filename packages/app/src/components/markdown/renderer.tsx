@@ -21,6 +21,7 @@ import { LinkMenu, useLinkMenuLongPress, type LinkMenuSubject } from "./link-men
 import { WEB_RENDERERS } from "./renderers";
 import { createMarkdownStyles } from "./styles";
 import { PENDING_MARKDOWN_IMAGE } from "./source";
+import { getSharedStreamWorkerBridge } from "@/agent-stream/worker/stream-worker-bridge";
 import { splitStreamingMarkdown } from "./streaming";
 import { useMarkdownSource, type MarkdownImageContext } from "./images";
 
@@ -68,15 +69,31 @@ export interface MarkdownRendererProps extends MarkdownImageContext {
 
 /** All Markdown surfaces share the same engine and source adaptation. */
 export const MarkdownRenderer = memo(function MarkdownRenderer(props: MarkdownRendererProps) {
-  const streaming = !isWeb && !!props.streaming;
+  const nativeStreaming = !isWeb && !!props.streaming;
   // Only completed lines affect block closure. Do not run mdast on every reveal frame.
-  const completeLines = streaming ? props.text.slice(0, props.text.lastIndexOf("\n") + 1) : "";
-  const boundary = useMemo(
-    () => splitStreamingMarkdown(completeLines, true).head.length,
-    [completeLines],
+  const completeLines = nativeStreaming
+    ? props.text.slice(0, props.text.lastIndexOf("\n") + 1)
+    : "";
+  const nativeBoundary = useMemo(
+    () => (nativeStreaming ? splitStreamingMarkdown(completeLines, true).head.length : 0),
+    [completeLines, nativeStreaming],
   );
+  // On web/desktop, consume closed-block boundaries precomputed off-thread by the
+  // Dedicated Web Worker without synchronously running mdast on the main thread.
+  const workerSplit =
+    isWeb && props.streaming
+      ? getSharedStreamWorkerBridge()?.getMarkdownSplitBySourceLength(props.text.length)
+      : undefined;
+  const webBoundary =
+    workerSplit &&
+    workerSplit.closedPrefixLength > 0 &&
+    workerSplit.closedPrefixLength < props.text.length &&
+    props.text.endsWith(workerSplit.tailSource)
+      ? workerSplit.closedPrefixLength
+      : 0;
+  const boundary = isWeb ? webBoundary : nativeBoundary;
   const Part = props.agentCommands ? CommandMarkdownPart : MarkdownPart;
-  if (!streaming || boundary === 0) return <Part {...props} />;
+  if (!props.streaming || boundary === 0) return <Part {...props} />;
   return (
     <MarkdownBlockStack>
       <Part {...props} text={props.text.slice(0, boundary)} />
