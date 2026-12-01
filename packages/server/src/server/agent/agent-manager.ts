@@ -152,6 +152,7 @@ import {
   type RewindMode,
 } from "./rewind/rewind.js";
 import { parseAgentMessage, projectAgentMessages } from "./agent-messages/index.js";
+import { isMissingProviderSessionError } from "./missing-provider-session-error.js";
 import { isStaleProviderSessionError } from "./stale-provider-session-error.js";
 import {
   PASEO_MCP_SERVER_NAME,
@@ -175,7 +176,7 @@ import {
   type DaemonBackgroundWorkKey,
 } from "./background-work/index.js";
 import { withTimeout } from "../../utils/promise-timeout.js";
-import { buildSessionConfig, extractAttention } from "../persistence-hooks.js";
+import { buildSessionConfig, extractAttention, extractTimestamps } from "../persistence-hooks.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const INTERRUPT_SESSION_TIMEOUT_MS = 15_000;
@@ -1034,6 +1035,35 @@ function resolveResumeWorkspaceId({
   record: Pick<StoredAgentRecord, "workspaceId"> | null;
 }): string | undefined {
   return options?.workspaceId ?? record?.workspaceId;
+}
+
+function resumeRecordOverrides(record: StoredAgentRecord | null) {
+  if (!record) {
+    return {};
+  }
+  // The caller read its metadata and attention before this turn in the lane; a setMetadata
+  // or attention clear queued ahead of it has saved a newer record, the one the open hooks saw.
+  return {
+    metadata: record.metadata,
+    attention: extractAttention(record),
+    // Shown until the reopened session reports its own.
+    sessionMetrics: record.sessionMetrics,
+  };
+}
+
+function resolveResumedPersistence(params: {
+  session: AgentSession;
+  handle: AgentPersistenceHandle;
+  purpose: AgentResumePurpose;
+  recovered: boolean;
+}): AgentPersistenceHandle | undefined {
+  if (params.recovered) {
+    return params.session.describePersistence() ?? undefined;
+  }
+  if (params.purpose === "interactive" && params.session.persistenceUpdatedOnResume) {
+    return params.session.describePersistence() ?? params.handle;
+  }
+  return params.handle;
 }
 
 function validateAgentId(agentId: string, source: string): string {
@@ -2387,23 +2417,62 @@ export class AgentManager {
           {
             labels: record.labels,
             metadata: record.metadata,
+            initialTitle: record.title,
             workspaceId: record.workspaceId,
             owner: record.owner,
             background: record.background,
             env: record.launchEnv,
           },
-          // The stored agent's history is still its own; registration keeps it.
-          { history: "keep" },
+          this.restoreHistoryOptionsForRecord(record),
         );
       }),
     );
+  }
+
+  private restoreHistoryOptionsForRecord(record: StoredAgentRecord): {
+    history: "keep";
+    restore?: {
+      createdAt: Date;
+      updatedAt: Date;
+      lastUserMessageAt: Date | null;
+      attention: AttentionState;
+      restoring: true;
+    };
+  } {
+    const hasPriorActivity =
+      record.lastUserMessageAt != null ||
+      Boolean(record.previousSessions?.length) ||
+      Boolean(record.requiresAttention);
+    if (!hasPriorActivity) {
+      return { history: "keep" };
+    }
+    const timestamps = extractTimestamps(record);
+    return {
+      history: "keep",
+      restore: {
+        createdAt: timestamps.createdAt,
+        updatedAt: timestamps.updatedAt,
+        lastUserMessageAt: timestamps.lastUserMessageAt,
+        attention: extractAttention(record),
+        restoring: true,
+      },
+    };
   }
 
   private createAgentInternal(
     config: AgentSessionConfig,
     resolvedAgentId: string,
     options: CreateAgentOptions,
-    historyOptions: { history: "discard" | "keep" } = { history: "discard" },
+    historyOptions: {
+      history: "discard" | "keep";
+      restore?: {
+        createdAt: Date;
+        updatedAt: Date;
+        lastUserMessageAt: Date | null;
+        attention: AttentionState;
+        restoring: true;
+      };
+    } = { history: "discard" },
   ): Promise<ManagedAgent> {
     return this.launchAgent(resolvedAgentId, () =>
       this.createAgentSession(config, resolvedAgentId, options, historyOptions),
@@ -2414,8 +2483,18 @@ export class AgentManager {
     config: AgentSessionConfig,
     resolvedAgentId: string,
     options: CreateAgentOptions,
-    { history }: { history: "discard" | "keep" } = { history: "discard" },
+    historyOptions: {
+      history: "discard" | "keep";
+      restore?: {
+        createdAt: Date;
+        updatedAt: Date;
+        lastUserMessageAt: Date | null;
+        attention: AttentionState;
+        restoring: true;
+      };
+    } = { history: "discard" },
   ): Promise<ManagedAgent> {
+    const { history, restore } = historyOptions;
     this.assertAcceptingAgentRegistrations();
     config = this.withConvertedOptions(config);
     if (this.pluginLifecycle && !config.internal) {
@@ -2480,6 +2559,7 @@ export class AgentManager {
       owner: options.owner,
       background: options.background,
       launchEnv: options.env ? { ...options.env } : undefined,
+      ...restore,
     });
     if (!agent.internal) {
       this.pluginLifecycle?.emit("agent.create.after", {
@@ -2614,38 +2694,112 @@ export class AgentManager {
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
-    const session = await client.resumeSession(
+    const { session, recovered } = await this.resumeOrRecoverUnmaterializedSession({
+      agentId: resolvedAgentId,
+      client,
       handle,
       providerLaunchConfig,
       launchContext,
-      currentResumeOptions,
-    );
+      resumeOptions: currentResumeOptions,
+      allowUnmaterializedRecovery:
+        purpose === "interactive" && resumeOptions?.purpose !== "history",
+      record,
+    });
     if (purpose === "history") this.historySessions.add(session);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
+    const storedTimestamps = record ? extractTimestamps(record) : undefined;
     const registered = await this.registerSession(session, storedConfig, resolvedAgentId, {
       launchedOptions,
-      ...options,
-      // The caller read its metadata and attention before this turn in the lane; a setMetadata
-      // or attention clear queued ahead of it has saved a newer record, the one the open hooks saw.
-      ...(record
+      ...(storedTimestamps
         ? {
-            metadata: record.metadata,
-            attention: extractAttention(record),
-            // Shown until the reopened session reports its own.
-            sessionMetrics: record.sessionMetrics,
+            createdAt: storedTimestamps.createdAt,
+            updatedAt: storedTimestamps.updatedAt,
+            lastUserMessageAt: storedTimestamps.lastUserMessageAt,
           }
         : {}),
+      ...options,
+      ...resumeRecordOverrides(record),
       attentionEpoch: attentionEpochAtStart,
       workspaceId,
       launchEnv,
-      persistence:
-        purpose === "interactive" && session.persistenceUpdatedOnResume
-          ? (session.describePersistence() ?? handle)
-          : handle,
+      persistence: resolveResumedPersistence({ session, handle, purpose, recovered }),
       restoring: true,
-      importMissingHistory: true,
+      importMissingHistory: !recovered,
     });
     return await this.settleStoredRewind(registered);
+  }
+
+  private async canRecoverUnmaterializedSession(
+    agentId: string,
+    record: StoredAgentRecord | null,
+  ): Promise<boolean> {
+    const scope: TimelineScope = { agentId };
+    const head = await this.timeline.describe(scope);
+    if (!head) {
+      // Without canonical timeline history, only a brand-new record that never ran a user turn
+      // can safely be replaced with a fresh provider session.
+      return record !== null && record.lastUserMessageAt == null;
+    }
+    const segmentStartSeq = head.activeSegmentStartSeq;
+    const { rows: promptRows } = await this.timeline.readPrompts(scope);
+    const hasAcceptedSegmentPrompt = promptRows.some(
+      (row) =>
+        row.seqStart > segmentStartSeq && (!row.rejected || row.providerMessageId !== undefined),
+    );
+    if (hasAcceptedSegmentPrompt) {
+      return false;
+    }
+    const activeTail = await this.timeline.fetch(scope, {
+      direction: "tail",
+      limit: 1,
+    });
+    const latestRow = activeTail.rows[activeTail.rows.length - 1];
+    return !latestRow || latestRow.seq <= segmentStartSeq;
+  }
+
+  private async resumeOrRecoverUnmaterializedSession(params: {
+    agentId: string;
+    client: AgentClient;
+    handle: AgentPersistenceHandle;
+    providerLaunchConfig: AgentSessionConfig;
+    launchContext: AgentLaunchContext;
+    resumeOptions?: AgentResumeSessionOptions;
+    allowUnmaterializedRecovery: boolean;
+    record: StoredAgentRecord | null;
+  }): Promise<{ session: AgentSession; recovered: boolean }> {
+    const {
+      agentId,
+      client,
+      handle,
+      providerLaunchConfig,
+      launchContext,
+      resumeOptions,
+      allowUnmaterializedRecovery,
+      record,
+    } = params;
+    try {
+      const session = await client.resumeSession(
+        handle,
+        providerLaunchConfig,
+        launchContext,
+        resumeOptions,
+      );
+      return { session, recovered: false };
+    } catch (error) {
+      if (
+        !allowUnmaterializedRecovery ||
+        !isMissingProviderSessionError(error, handle.sessionId) ||
+        !(await this.canRecoverUnmaterializedSession(agentId, record))
+      ) {
+        throw error;
+      }
+      this.logger.warn(
+        { agentId, provider: handle.provider, sessionId: handle.sessionId, err: error },
+        "Provider session was not persisted for an empty segment; opening a fresh session",
+      );
+      const session = await client.createSession(providerLaunchConfig, launchContext);
+      return { session, recovered: true };
+    }
   }
 
   importProviderSession(input: {
@@ -2862,6 +3016,16 @@ export class AgentManager {
     if (this.hasInFlightRun(agentId) || existingLive.activeForegroundTurnId) {
       throw new AgentTurnBusyError(`Cannot switch provider while agent ${agentId} is running`);
     }
+    if (this.runningProviderSubagents.has(agentId)) {
+      throw new AgentTurnBusyError(
+        `Cannot switch provider while agent ${agentId} has running subagents`,
+      );
+    }
+    if (this.backgroundWork.hasProviderWork(agentId) || existingLive.session.hasPendingWakeup?.()) {
+      throw new AgentTurnBusyError(
+        `Cannot switch provider while agent ${agentId} has active background work`,
+      );
+    }
     if (existingLive.pendingPermissions.size > 0) {
       throw new Error(
         `Cannot switch provider while agent ${agentId} has pending permission requests`,
@@ -2987,12 +3151,13 @@ export class AgentManager {
       {
         labels: storedRecord.labels,
         metadata: storedRecord.metadata,
+        initialTitle: storedRecord.title,
         workspaceId: storedRecord.workspaceId,
         owner: storedRecord.owner,
         background: storedRecord.background,
         env: storedRecord.launchEnv,
       },
-      { history: "keep" },
+      this.restoreHistoryOptionsForRecord(storedRecord),
     );
   }
 
@@ -3576,9 +3741,21 @@ export class AgentManager {
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
       const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
-      session = handle
-        ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
-        : await client.createSession(providerLaunchConfig, launchContext);
+      if (handle) {
+        const record = this.registry ? await this.registry.get(agentId) : null;
+        const result = await this.resumeOrRecoverUnmaterializedSession({
+          agentId,
+          client,
+          handle,
+          providerLaunchConfig,
+          launchContext,
+          allowUnmaterializedRecovery: true,
+          record,
+        });
+        session = result.session;
+      } else {
+        session = await client.createSession(providerLaunchConfig, launchContext);
+      }
       await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
       this.assertVoiceSpeakSupportIfRequired(session, providerLaunchConfig, launchContext, options);
       this.assertAcceptingAgentRegistrations();
@@ -3857,7 +4034,9 @@ export class AgentManager {
       !this.foregroundMutationTails.has(agent.id) &&
       !this.replacementMutationTails.has(agent.id) &&
       !this.sessionEventTails.has(agent.id) &&
-      !this.runningProviderSubagents.has(agent.id)
+      !this.runningProviderSubagents.has(agent.id) &&
+      !this.backgroundWork.hasProviderWork(agent.id) &&
+      !agent.session.hasPendingWakeup?.()
     );
   }
 

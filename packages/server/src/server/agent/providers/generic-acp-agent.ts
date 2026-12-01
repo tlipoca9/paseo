@@ -33,6 +33,7 @@ interface GenericACPAgentClientOptions {
   catalogModelResolver?: ACPCatalogModelResolver;
   warmPool?: WarmProviderPool;
   warmPoolProviderId?: string;
+  deferPersistenceUntilFirstTurn?: boolean;
   now?: () => number;
 }
 
@@ -62,6 +63,7 @@ export class GenericACPAgentClient extends ACPAgentClient {
       catalogModelResolver: options.catalogModelResolver,
       warmPool: options.warmPool,
       warmPoolProviderId: options.warmPoolProviderId ?? options.providerId,
+      deferPersistenceUntilFirstTurn: options.deferPersistenceUntilFirstTurn,
       now: options.now,
     });
 

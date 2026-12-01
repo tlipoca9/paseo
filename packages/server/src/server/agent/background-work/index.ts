@@ -158,6 +158,11 @@ export class AgentBackgroundWorkStore {
     return runningCount === count ? { count } : { count, runningCount };
   }
 
+  /** Whether the live provider runtime currently owns active background work. */
+  hasProviderWork(agentId: string): boolean {
+    return (this.providerItems.get(agentId)?.length ?? 0) > 0;
+  }
+
   clear(agentId: string): AgentBackgroundWorkItem[] | null {
     if (!this.providerItems.delete(agentId)) return null;
     return this.list(agentId);

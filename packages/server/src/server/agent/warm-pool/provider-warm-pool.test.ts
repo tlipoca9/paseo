@@ -176,6 +176,9 @@ child.on("exit", (code, signal) => {
   expect(
     eventsAfterCreate.some((e) => e.event === "newSession" && e.pid === warmPid1 && e.cwd === dir),
   ).toBe(true);
+  // Cursor defers persistence until the first turn materializes store.db.
+  expect(created.describePersistence()).toBeNull();
+  await created.run("first turn");
   const handle = created.describePersistence();
   await created.close();
 

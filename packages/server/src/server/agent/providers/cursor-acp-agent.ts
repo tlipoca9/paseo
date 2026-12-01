@@ -23,6 +23,9 @@ interface CursorACPAgentClientOptions {
 export const CURSOR_INITIAL_COMMANDS_WAIT_TIMEOUT_MS = 2_000;
 const CURSOR_CLIENT_CAPABILITY_META = {
   parameterizedModelPicker: true,
+  // Enables Cursor ACP subagent lifecycle events and keeps session/prompt open
+  // until background subagents drain instead of ending the turn early.
+  subagents: true,
 };
 
 export const CURSOR_FAST_FEATURE_OPTION: ACPConfigFeatureOption = {
@@ -103,6 +106,9 @@ export class CursorACPAgentClient extends GenericACPAgentClient {
       catalogModelResolver: resolveCursorCatalogModels,
       warmPool: options.warmPool,
       warmPoolProviderId: options.providerId ?? "cursor",
+      // Cursor CLI creates ~/.cursor/acp-sessions/<id>/store.db lazily on the first turn
+      // and rejects session/load with Invalid params when store.db does not exist yet.
+      deferPersistenceUntilFirstTurn: true,
     });
   }
 }
