@@ -1,0 +1,29 @@
+[package]
+name = "paseo-native-engine"
+version = "0.18.2"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crossbeam-channel = "0.5"
+gix = { version = "0.90.0", default-features = false, features = ["max-performance", "sha1", "basic", "status", "excludes", "attributes", "dirwalk"] }
+ignore = "0.4.35"
+imara-diff = "0.2.0"
+libc = "0.2"
+napi = { version = "3.16.3", default-features = false, features = ["napi9", "async", "tokio_rt", "serde-json"] }
+napi-derive = "3.7.2"
+notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+
+[build-dependencies]
+napi-build = "2.7.0"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+strip = "symbols"
