@@ -6048,6 +6048,19 @@ export class Session {
     if (msg.appVisible && focusedTerminalId) {
       void this.clearFocusedTerminalAttention(focusedTerminalId);
     }
+    if (msg.appVisible) {
+      let focusedCwd: string | null = null;
+      if (msg.focusedAgentId) {
+        const focusedAgent = this.agentManager.getAgent(msg.focusedAgentId);
+        focusedCwd = focusedAgent?.cwd ?? null;
+      } else if (focusedTerminalId) {
+        const focusedTerminal = this.terminalManager?.getTerminal(focusedTerminalId);
+        focusedCwd = focusedTerminal?.cwd ?? null;
+      }
+      if (focusedCwd) {
+        void this.workspaceGitService.setFocusedWorkspace?.(focusedCwd);
+      }
+    }
     if (metadata.pushToken) {
       this.pushNotifications.renew(metadata.pushToken);
     }

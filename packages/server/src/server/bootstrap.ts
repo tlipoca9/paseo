@@ -12,6 +12,12 @@ import {
   type WarmProviderPool,
 } from "./agent/warm-pool/warm-provider-pool.js";
 import {
+  createFsWorktreeGcAdapter,
+  createWorktreeGcService,
+  type WorktreeGcConfig,
+  type WorktreeGcService,
+} from "./worktree-gc/service.js";
+import {
   createFinishSubscriptions,
   createFinishObservation,
   createJsonFinishSubscriptionStore,
@@ -366,6 +372,7 @@ export interface PaseoDaemonConfig {
   daemonVersion?: string;
   desktopManaged?: boolean;
   worktreesRoot?: string;
+  worktreeGc?: WorktreeGcConfig;
   corsAllowedOrigins: string[];
   allowedHosts?: HostnamesConfig;
   hostnames?: HostnamesConfig;
@@ -457,6 +464,7 @@ export interface PaseoDaemon {
   tunnelManager: TunnelManager;
   scriptRuntimeStore: WorkspaceScriptRuntimeStore;
   browserToolsBroker: BrowserToolsBroker;
+  worktreeGcService?: WorktreeGcService;
   start(): Promise<void>;
   /** Stops the daemon. Terminals keep running for the next daemon only with keepTerminals. */
   stop(options?: { keepTerminals?: boolean }): Promise<void>;
@@ -1660,6 +1668,16 @@ async function assemblePaseoDaemon({
     idleRuntimeCleanup,
   );
 
+  const worktreeGcService = createWorktreeGcService({
+    adapter: createFsWorktreeGcAdapter({
+      paseoHome: config.paseoHome,
+      worktreesRoot: config.worktreesRoot,
+      listWorkspaces: () => workspaceRegistry.listAll(),
+    }),
+    config: config.worktreeGc ?? { enabled: true, idleDays: 14 },
+    logger: logger.child({ module: "worktree-gc" }),
+  });
+
   const createAgentToolHostDependencies = (
     runtime: PaseoToolRuntimeContext,
   ): PaseoToolHostDependencies => ({
@@ -2256,6 +2274,7 @@ async function assemblePaseoDaemon({
       }
       await speechService.stop();
       await scheduleService.stop().catch(() => undefined);
+      await worktreeGcService.close().catch(() => undefined);
       await relayRuntime?.stop().catch(() => undefined);
       await listeners.stop();
       if (wsServer) {
@@ -2298,6 +2317,7 @@ async function assemblePaseoDaemon({
     tunnelManager,
     scriptRuntimeStore,
     browserToolsBroker,
+    worktreeGcService,
     start,
     stop,
     getListenTarget: () => boundListenTarget,
