@@ -27,10 +27,13 @@ export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErr
   }
 
   componentDidCatch(error: unknown, errorInfo: ErrorInfo) {
-    console.error("[RootErrorBoundary] Unhandled render error", {
-      error: formatCaughtValue(error),
-      componentStack: errorInfo.componentStack,
-    });
+    const details = formatCaughtValue(error);
+    const componentStack = errorInfo.componentStack?.trim();
+    console.error(
+      componentStack
+        ? `[RootErrorBoundary] Unhandled render error\n${details}\n\nComponent stack:\n${componentStack}`
+        : `[RootErrorBoundary] Unhandled render error\n${details}`,
+    );
   }
 
   render() {

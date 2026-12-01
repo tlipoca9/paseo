@@ -1,14 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { constants as zlibConstants, brotliCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import desktopViteConfig, {
+  EXPO_ROUTER_SYMBOL_MODULES,
+  UNISTYLES_AUTO_PROCESS_PATHS,
+} from "../../vite.desktop.config";
 import {
   DESKTOP_ENTRY_MAX_BROTLI_BYTES,
   DESKTOP_ENTRY_MAX_UNCOMPRESSED_BYTES,
   analyzeDesktopBundle,
   verifyDesktopBundleBudget,
 } from "../../scripts/verify-desktop-bundle-budget.mjs";
+
+const requireFromHere = createRequire(import.meta.url);
 
 const tempDirs: string[] = [];
 
@@ -125,5 +132,78 @@ describe("desktop ESM bundle budget verification", () => {
     expect(result.violations.some((msg) => msg.includes("require()"))).toBe(true);
     expect(result.violations.some((msg) => msg.includes("process.env"))).toBe(true);
     expect(result.violations.some((msg) => msg.includes("lazy"))).toBe(true);
+  });
+
+  it("fails when a desktop Web Worker bundle references document.createElement", () => {
+    const distDir = createTempDist({
+      lazyChunks: {
+        "stream.worker-12345678.js":
+          'const el = document.createElement("i"); export const decode = () => el.textContent;\n',
+      },
+    });
+
+    const result = verifyDesktopBundleBudget(distDir);
+    expect(result.ok).toBe(false);
+    expect(
+      result.violations.some(
+        (msg) => msg.includes("stream.worker-12345678.js") && msg.includes("document"),
+      ),
+    ).toBe(true);
+  });
+
+  it("maps every EXPO_ROUTER_SYMBOL_MODULES entry to a real export", () => {
+    for (const [symbol, modulePath] of Object.entries(EXPO_ROUTER_SYMBOL_MODULES)) {
+      const resolvedFile = requireFromHere.resolve(modulePath);
+      const source = readFileSync(resolvedFile, "utf8");
+      const exportsSymbol =
+        new RegExp(`exports\\.${symbol}\\b`).test(source) ||
+        new RegExp(`Object\\.defineProperty\\(exports,\\s*["']${symbol}["']`).test(source) ||
+        new RegExp(`export\\s+(?:async\\s+)?(?:function|const|let|var|class)\\s+${symbol}\\b`).test(
+          source,
+        );
+      expect(exportsSymbol, `${symbol} must be exported by ${modulePath} (${resolvedFile})`).toBe(
+        true,
+      );
+    }
+  });
+
+  it("rewrites react-native-reanimated component primitives through react-native-unistyles/plugin", () => {
+    expect(UNISTYLES_AUTO_PROCESS_PATHS).toContain(
+      "/node_modules/react-native-reanimated/lib/module/component/",
+    );
+    const plugins = Array.isArray(desktopViteConfig.plugins) ? desktopViteConfig.plugins : [];
+    const matchedPlugin = plugins.find(
+      (plugin) =>
+        typeof plugin === "object" &&
+        plugin !== null &&
+        "name" in plugin &&
+        plugin.name === "paseo-unistyles-and-react-compiler",
+    ) as
+      | { name: string; transform?: (code: string, id: string) => { code?: string } | null }
+      | undefined;
+    expect(matchedPlugin?.transform).toBeTypeOf("function");
+
+    const env = process.env as Record<string, string | undefined>;
+    const previousNodeEnv = env.NODE_ENV;
+    env.NODE_ENV = "production";
+    try {
+      for (const componentName of ["View", "ScrollView", "Text", "Image", "FlatList"]) {
+        const componentFile = requireFromHere.resolve(
+          `react-native-reanimated/lib/module/component/${componentName}.js`,
+        );
+        const source = readFileSync(componentFile, "utf8");
+        const transformed = matchedPlugin?.transform?.(source, componentFile);
+        expect(
+          transformed?.code,
+          `react-native-reanimated ${componentName}.js must be transformed for Unistyles`,
+        ).toContain(`react-native-unistyles/components/native/${componentName}`);
+      }
+    } finally {
+      if (previousNodeEnv === undefined) {
+        delete env.NODE_ENV;
+      } else {
+        env.NODE_ENV = previousNodeEnv;
+      }
+    }
   });
 });

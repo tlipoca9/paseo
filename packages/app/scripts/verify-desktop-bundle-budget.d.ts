@@ -18,6 +18,7 @@ export interface DesktopBundleReport {
   topLazyChunks: DesktopChunkMetric[];
   hasMermaidSandboxHtml: boolean;
   forbiddenMatches: string[];
+  workerForbiddenMatches: string[];
 }
 
 export interface DesktopBundleBudgetResult {

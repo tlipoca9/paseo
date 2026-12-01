@@ -30,6 +30,13 @@ const FORBIDDEN_ENTRY_MARKERS = [
   },
 ];
 
+const FORBIDDEN_WORKER_MARKERS = [
+  {
+    label: "DOM document access in Web Worker bundle",
+    pattern: /\bdocument\.createElement\b/,
+  },
+];
+
 function collectJsFiles(dir, rootDir, out) {
   if (!existsSync(dir)) {
     return;
@@ -134,6 +141,19 @@ export function analyzeDesktopBundle(distDir) {
     marker.pattern.test(combinedEntrySource),
   ).map((marker) => marker.label);
 
+  const workerForbiddenMatches = [];
+  for (const chunk of lazyChunks) {
+    if (!/(?:^|\/)[^/]*\.worker-[^/]+\.m?js$/.test(chunk.file)) {
+      continue;
+    }
+    const workerSource = readFileSync(path.join(resolvedDistDir, chunk.file), "utf8");
+    for (const marker of FORBIDDEN_WORKER_MARKERS) {
+      if (marker.pattern.test(workerSource)) {
+        workerForbiddenMatches.push(`${chunk.file}: ${marker.label}`);
+      }
+    }
+  }
+
   return {
     distDir: resolvedDistDir,
     entryFile: entryFiles[0],
@@ -145,6 +165,7 @@ export function analyzeDesktopBundle(distDir) {
     topLazyChunks: lazyChunks.slice(0, 15),
     hasMermaidSandboxHtml: existsSync(path.join(resolvedDistDir, "mermaid-sandbox.html")),
     forbiddenMatches,
+    workerForbiddenMatches,
   };
 }
 
@@ -166,6 +187,10 @@ export function verifyDesktopBundleBudget(distDir) {
 
   for (const label of report.forbiddenMatches) {
     violations.push(`Desktop ESM entry chunk leaked forbidden code: ${label}`);
+  }
+
+  for (const label of report.workerForbiddenMatches) {
+    violations.push(`Desktop Web Worker chunk leaked forbidden code: ${label}`);
   }
 
   if (!report.hasMermaidSandboxHtml) {

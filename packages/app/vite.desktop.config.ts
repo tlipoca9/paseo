@@ -153,6 +153,19 @@ function appLiteralRequireToEsmPlugin(): Plugin {
   };
 }
 
+// Keep in sync with react-native-unistyles/plugin REPLACE_WITH_UNISTYLES_PATHS so
+// Animated.View / Animated.ScrollView / Animated.Text / Animated.Image / Animated.FlatList
+// wrap Unistyles-aware primitives instead of raw react-native-web components.
+export const UNISTYLES_AUTO_PROCESS_PATHS = [
+  "/node_modules/react-native-reanimated/lib/module/component/",
+  "/node_modules/react-native-reanimated/src/component/",
+] as const;
+
+function isUnistylesAutoProcessPath(cleanId: string): boolean {
+  const normalized = cleanId.split(path.sep).join("/");
+  return UNISTYLES_AUTO_PROCESS_PATHS.some((segment) => normalized.includes(segment));
+}
+
 function unistylesAndReactCompilerPlugin(): Plugin {
   return {
     name: "paseo-unistyles-and-react-compiler",
@@ -162,11 +175,23 @@ function unistylesAndReactCompilerPlugin(): Plugin {
         return null;
       }
       const cleanId = id.split("?")[0];
-      if (!cleanId.startsWith(appSrcRoot) || !/\.[tj]sx?$/.test(cleanId)) {
+      if (!/\.[tj]sx?$/.test(cleanId)) {
         return null;
       }
-      if (cleanId.includes(".test.") || cleanId.includes(".spec.")) {
+      const isAppSource =
+        cleanId.startsWith(appSrcRoot) &&
+        !cleanId.includes(".test.") &&
+        !cleanId.includes(".spec.");
+      const isUnistylesNodeModule = !isAppSource && isUnistylesAutoProcessPath(cleanId);
+      if (!isAppSource && !isUnistylesNodeModule) {
         return null;
+      }
+
+      const plugins: Array<[string, Record<string, unknown>]> = [
+        ["react-native-unistyles/plugin", { root: "src" }],
+      ];
+      if (isAppSource) {
+        plugins.push(["babel-plugin-react-compiler", { target: "19" }]);
       }
 
       const result = transformSync(source, {
@@ -175,10 +200,7 @@ function unistylesAndReactCompilerPlugin(): Plugin {
         babelrc: false,
         configFile: false,
         parserOpts: { plugins: ["typescript", "jsx"] },
-        plugins: [
-          ["react-native-unistyles/plugin", { root: "src" }],
-          ["babel-plugin-react-compiler", { target: "19" }],
-        ],
+        plugins,
         sourceMaps: false,
       });
 
@@ -229,10 +251,10 @@ function reanimatedWebStyleHelpersPlugin(): Plugin {
   };
 }
 
-const EXPO_ROUTER_SYMBOL_MODULES: Readonly<Record<string, string>> = {
+export const EXPO_ROUTER_SYMBOL_MODULES: Readonly<Record<string, string>> = {
   ExpoRoot: "expo-router/build/ExpoRoot",
   Navigator: "expo-router/build/views/Navigator",
-  Redirect: "expo-router/build/link/ExpoLink",
+  Redirect: "expo-router/build/link/Redirect",
   Slot: "expo-router/build/views/Navigator",
   Stack: "expo-router/build/layouts/Stack",
   router: "expo-router/build/imperative-api",
@@ -547,6 +569,23 @@ export default defineConfig({
   },
   worker: {
     format: "es",
+    plugins: () => [
+      {
+        name: "paseo-worker-no-dom-decode",
+        enforce: "pre",
+        resolveId(source) {
+          // decode-named-character-reference's browser export calls document.createElement("i")
+          // at module evaluation time, which throws ReferenceError in Dedicated Web Workers.
+          if (source === "decode-named-character-reference") {
+            return path.resolve(
+              resolvePackageEntry("decode-named-character-reference"),
+              "index.js",
+            );
+          }
+          return null;
+        },
+      },
+    ],
   },
   build: {
     outDir: "dist",
