@@ -2128,10 +2128,21 @@ export class AgentManager {
       return { controls: [], options };
     }
     const swrKey = this.buildCatalogSwrKey(normalizedConfig, { effectiveOptions: options });
+    let fallbackControls: AgentDraftControls["controls"] | undefined;
+    if (Object.keys(options).length > 0) {
+      const baseOptions = this.effectiveOptionsFor(normalizedConfig.provider, undefined);
+      const baseKey = this.buildCatalogSwrKey(normalizedConfig, { effectiveOptions: baseOptions });
+      if (baseKey.configFingerprint !== swrKey.configFingerprint) {
+        const baseCached = await this.catalogCache.getControls(baseKey);
+        if (baseCached && baseCached.controls.length > 0) {
+          fallbackControls = baseCached.controls;
+        }
+      }
+    }
     const cached = await this.catalogCache.readControls(
       swrKey,
       () => this.probeDraftControls(client, normalizedConfig, options),
-      { fallbackOptions: options },
+      { fallbackOptions: options, ...(fallbackControls ? { fallbackControls } : {}) },
     );
     return cached.value;
   }

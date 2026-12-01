@@ -91,6 +91,7 @@ export interface SwrCommandsReadOptions {
 export interface SwrControlsReadOptions {
   forceRefresh?: boolean;
   coldProbeTimeoutMs?: number;
+  fallbackControls?: AgentOptionControl[];
   fallbackOptions?: ProviderOptions;
 }
 
@@ -534,7 +535,7 @@ export class ProviderCatalogCache {
 
     const inFlight = this.startControlsRevalidation(key.provider, cacheKey, probe);
     const fallbackValue: AgentDraftControls = {
-      controls: [],
+      controls: structuredClone(options.fallbackControls ?? []),
       options: structuredClone(options.fallbackOptions ?? {}),
     };
     if (inFlight.coldTimedOut && !options.forceRefresh) {

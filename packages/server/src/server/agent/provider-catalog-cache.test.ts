@@ -338,13 +338,14 @@ describe("ProviderCatalogCache persistent SWR commands and controls", () => {
     expect(after.value).toEqual(SAMPLE_COMMANDS);
     expect(commandProbes).toBe(1);
 
-    // Controls cold timeout also preserves fallbackOptions and settles cleanly on late error.
+    // Controls cold timeout preserves both fallbackControls and fallbackOptions, and settles cleanly on late error.
     const slowControls = createDeferred<AgentDraftControls>();
     const controlsTimeout = await cache.readControls(key, () => slowControls.promise, {
+      fallbackControls: SAMPLE_CONTROLS.controls,
       fallbackOptions: { fast: "true" },
     });
     expect(controlsTimeout).toEqual({
-      value: { controls: [], options: { fast: "true" } },
+      value: { controls: SAMPLE_CONTROLS.controls, options: { fast: "true" } },
       fetchedAt: new Date(nowMs).toISOString(),
       status: "refreshing",
       revalidating: true,

@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import type { AgentProvider, ProviderOptions } from "@getpaseo/protocol/agent-types";
+import type {
+  AgentOptionControl,
+  AgentProvider,
+  ProviderOptions,
+} from "@getpaseo/protocol/agent-types";
 import {
   draftControlsRequest,
   openDraftOptions,
@@ -95,9 +99,67 @@ export function useDraftProviderOptions(input: {
     },
   });
 
+  const baseFormKey = useMemo(
+    () =>
+      JSON.stringify([
+        serverId ?? null,
+        provider ?? null,
+        normalizedCwd,
+        modeId ?? null,
+        modelId ?? null,
+        thinkingOptionId ?? null,
+      ]),
+    [modeId, modelId, normalizedCwd, provider, serverId, thinkingOptionId],
+  );
+  const settledResolutionsRef = useRef<{
+    baseFormKey: string;
+    seed: ProviderOptions;
+    remembered: ProviderOptions;
+    edits: ProviderOptions;
+    appliedByRequestKey: Map<
+      string,
+      {
+        data: { controls: AgentOptionControl[]; options: ProviderOptions };
+        signature: string;
+      }
+    >;
+  } | null>(null);
+
   useEffect(() => {
-    if (provider && data) model.applyResolved({ provider, requestKey, ...data });
-  }, [data, model, provider, requestKey]);
+    if (!provider || !data) return;
+    const signature = JSON.stringify(data);
+    const previous = settledResolutionsRef.current;
+    if (
+      !previous ||
+      previous.baseFormKey !== baseFormKey ||
+      previous.seed !== state.seed ||
+      previous.remembered !== state.remembered ||
+      previous.edits !== state.edits
+    ) {
+      settledResolutionsRef.current = {
+        baseFormKey,
+        seed: state.seed,
+        remembered: state.remembered,
+        edits: state.edits,
+        appliedByRequestKey: new Map([[requestKey, { data, signature }]]),
+      };
+      model.applyResolved({ provider, requestKey, ...data });
+      return;
+    }
+
+    // Break A -> B -> A oscillation when a follow-up request with remembered/edited options
+    // omits a control (e.g. cold timeout fallback or conditional control) and reverts requestKey.
+    const priorForRequest = previous.appliedByRequestKey.get(requestKey);
+    if (
+      priorForRequest &&
+      (priorForRequest.data === data || priorForRequest.signature === signature)
+    ) {
+      return;
+    }
+
+    previous.appliedByRequestKey.set(requestKey, { data, signature });
+    model.applyResolved({ provider, requestKey, ...data });
+  }, [baseFormKey, data, model, provider, requestKey, state.edits, state.remembered, state.seed]);
 
   // An edit belongs to the provider the form has now, even before the render that shows it.
   const setOption = useCallback(
