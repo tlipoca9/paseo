@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { readPluginManifest } from "./manifest.js";
-import { assertPluginCompatibility } from "@getpaseo/protocol/plugin-requirements";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import path from "node:path";
+import vm from "node:vm";
+import { readPluginManifest, type PluginManifest } from "./manifest.js";
+import { assertPluginCompatibility } from "@getpaseo/protocol/plugin-requirements";
 import { createPluginImportReader, type PluginImportKind } from "./compiler-imports.js";
 import type { Metafile, OnResolveResult, Plugin } from "esbuild";
 import {
@@ -11,12 +13,87 @@ import {
   isPluginServerOnlySdkSpecifier,
   PLUGIN_SDK_SPECIFIERS,
 } from "./plugin-sdk-specifiers.js";
+import { CLIENT_HOST_MODULES, loadEsbuild, SERVER_HOST_MODULES } from "./compiler-esbuild.js";
 
-import { loadEsbuild, SERVER_HOST_MODULES } from "./compiler-esbuild.js";
+export const SERVER_BUNDLE_SCRIPT_FILENAME = "paseo-plugin-server.cjs";
+
+const NATIVE_ADDON_LOADER_PACKAGES: ReadonlySet<string> = new Set([
+  "node-gyp-build",
+  "bindings",
+  "node-pre-gyp",
+  "@mapbox/node-pre-gyp",
+]);
 
 type PluginBuildTarget = "client" | "server";
 
 type PluginModuleLocation = PluginBuildTarget | "shared" | "invalid";
+
+interface TargetCompilationTracker {
+  hasNativeAddon: boolean;
+  dependencyFiles: Set<string>;
+}
+
+interface CompiledTarget {
+  code: string;
+  hasNativeAddon: boolean;
+  dependencyFiles: string[];
+}
+
+export interface CompiledPluginEntries {
+  clientBundle: string | null;
+  serverBundle: string | null;
+  hasNativeAddon: boolean;
+  dependencyFiles: string[];
+}
+
+export interface CompiledDirectoryPluginBuild {
+  manifest: PluginManifest;
+  clientBundle: string | null;
+  clientBundleHash: string | null;
+  serverBundle: string | null;
+  serverBytecode: Uint8Array | null;
+  hasNativeAddon: boolean;
+  dependencyFiles: string[];
+}
+
+export function hashClientBundle(clientBundle: string): string {
+  return createHash("sha256").update(clientBundle).digest("hex");
+}
+
+export function createServerBytecodeCache(serverBundle: string): Uint8Array | null {
+  const script = new vm.Script(serverBundle, { filename: SERVER_BUNDLE_SCRIPT_FILENAME });
+  const cachedData = script.createCachedData();
+  if (cachedData.byteLength === 0) return null;
+  return new Uint8Array(cachedData);
+}
+
+function isNativeAddonPath(filePath: string): boolean {
+  const stripped = filePath.split(/[?#]/, 1)[0];
+  return /\.node$/i.test(stripped);
+}
+
+function isNativeAddonLoaderPackage(specifier: string): boolean {
+  return NATIVE_ADDON_LOADER_PACKAGES.has(dependencyName(specifier));
+}
+
+function isHostProvidedSpecifier(specifier: string, packageSpecifier: string): boolean {
+  return (
+    (PLUGIN_SDK_SPECIFIERS as readonly string[]).includes(specifier) ||
+    /^(zod|react|react-native|@tanstack\/react-query)(\/|$)/.test(specifier) ||
+    isNodeSpecifier(specifier) ||
+    packageSpecifier === "@types/node"
+  );
+}
+
+function nativeAddonDisallowedError(
+  owner: PluginBuildTarget | "shared",
+  subject: string,
+  file: string,
+): OnResolveResult {
+  return {
+    errors: [{ text: `${subject} cannot be used in the plugin ${owner} bundle: ${file}` }],
+  };
+}
 
 function directoryTarget(filePath: string, pluginDirectory: string): PluginModuleLocation | null {
   const relative = path.relative(pluginDirectory, filePath);
@@ -127,7 +204,11 @@ function lexicalBoundaryError(
   }
 }
 
-function createRuntimeBoundaryPlugin(target: PluginBuildTarget, pluginDirectory: string): Plugin {
+function createRuntimeBoundaryPlugin(
+  target: PluginBuildTarget,
+  pluginDirectory: string,
+  tracker: TargetCompilationTracker,
+): Plugin {
   const boundaryResolution = {};
   const linkedDependencyRoots = new Set<string>();
   return {
@@ -135,6 +216,7 @@ function createRuntimeBoundaryPlugin(target: PluginBuildTarget, pluginDirectory:
     setup(buildContext) {
       const checked = new Set<string>();
       const imports = createPluginImportReader(pluginDirectory);
+      if (imports.configFile) tracker.dependencyFiles.add(imports.configFile);
       function resolvedBoundaryError(
         resolvedFile: string,
         specifier: string,
@@ -191,32 +273,40 @@ function createRuntimeBoundaryPlugin(target: PluginBuildTarget, pluginDirectory:
         inheritedOwner: PluginBuildTarget | "shared",
       ): Promise<OnResolveResult | null> {
         const file = realpathSync.native(sourcePath);
+        tracker.dependencyFiles.add(file);
         const owner =
           directoryTarget(file, pluginDirectory) === "shared" ? "shared" : inheritedOwner;
         const key = `${owner}:${file}`;
         if (checked.has(key) || !/\.[cm]?[jt]sx?$/.test(file)) return null;
         checked.add(key);
-        for (const { specifier, kind, typeOnly } of imports.read(file)) {
+        const analysis = imports.read(file);
+        if (analysis.hasNativeAddonCall) {
+          if (owner !== "server") {
+            return nativeAddonDisallowedError(owner, "native addon loader", file);
+          }
+          tracker.hasNativeAddon = true;
+        }
+        for (const { specifier, kind, typeOnly } of analysis.imports) {
           const packageSpecifier = declaredPackage({ specifier, kind, typeOnly });
           const error =
             runtimeSpecifierError(specifier, owner, file) ??
             runtimeSpecifierError(packageSpecifier, owner, file) ??
             lexicalBoundaryError(specifier, path.dirname(file), pluginDirectory, owner);
           if (error) return error;
+          const isRuntimeNativeReference =
+            !typeOnly &&
+            owner === "server" &&
+            (isNativeAddonPath(specifier) || isNativeAddonLoaderPackage(specifier));
+          if (isRuntimeNativeReference) tracker.hasNativeAddon = true;
           // Protocol types are shared host contracts, also exposed by the SDK's peer
           // dependency during development. Erased imports need no plugin-local install;
           // runtime imports still go through normal dependency resolution below.
           if (typeOnly && specifier.startsWith("@getpaseo/protocol/")) continue;
           // Host modules have separately enforced SDK boundaries and need no local installation.
-          if (
-            (PLUGIN_SDK_SPECIFIERS as readonly string[]).includes(specifier) ||
-            /^(zod|react|react-native|@tanstack\/react-query)(\/|$)/.test(specifier) ||
-            isNodeSpecifier(specifier) ||
-            packageSpecifier === "@types/node"
-          )
-            continue;
+          if (isHostProvidedSpecifier(specifier, packageSpecifier)) continue;
           const dependencyFiles = await resolveImportFiles(file, specifier, kind, typeOnly);
           for (const dependencyFile of dependencyFiles) {
+            tracker.dependencyFiles.add(dependencyFile);
             const boundaryError = resolvedBoundaryError(dependencyFile, specifier, file, owner);
             if (boundaryError) return boundaryError;
             const dependencyError = await checkSourceImports(dependencyFile, owner);
@@ -252,9 +342,29 @@ function createRuntimeBoundaryPlugin(target: PluginBuildTarget, pluginDirectory:
           resolution.external ||
           resolution.namespace !== "file"
         ) {
+          if (owner === "server" && isNativeAddonPath(args.path)) {
+            tracker.hasNativeAddon = true;
+          }
           return null;
         }
-        return resolvedBoundaryError(resolution.path, args.path, importer, owner);
+        const boundaryError = resolvedBoundaryError(resolution.path, args.path, importer, owner);
+        if (boundaryError) return boundaryError;
+        const canonicalPath = realpathSync.native(resolution.path);
+        if (isNativeAddonPath(resolution.path) || isNativeAddonPath(canonicalPath)) {
+          if (owner !== "server") {
+            return {
+              errors: [
+                {
+                  text: `native addon module cannot be imported into the plugin ${owner} bundle: ${resolution.path}`,
+                },
+              ],
+            };
+          }
+          tracker.hasNativeAddon = true;
+          tracker.dependencyFiles.add(canonicalPath);
+          return { path: canonicalPath, external: true };
+        }
+        return null;
       });
     },
   };
@@ -303,6 +413,7 @@ function runtimeSpecifierError(
     !(PLUGIN_SDK_SPECIFIERS as readonly string[]).includes(specifier)
   )
     kind = "Unknown SDK";
+  else if (target !== "server" && isNativeAddonPath(specifier)) kind = "native addon";
   else if (target !== "server" && isNodeSpecifier(specifier)) kind = "Node";
   else if (target !== "server" && isPluginServerOnlySdkSpecifier(specifier)) kind = "server-only";
   else if (
@@ -357,13 +468,36 @@ function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: st
   }
 }
 
-async function compileTarget(entryPath: string, target: PluginBuildTarget): Promise<string> {
+function collectMetafileDependencies(
+  inputs: Metafile["inputs"],
+  pluginDirectory: string,
+  dependencyFiles: Set<string>,
+): void {
+  for (const inputFile of Object.keys(inputs)) {
+    const absolutePath = path.resolve(inputFile);
+    if (!existsSync(absolutePath)) continue;
+    if (containsPath(pluginDirectory, absolutePath)) {
+      dependencyFiles.add(absolutePath);
+    }
+    dependencyFiles.add(realpathSync.native(absolutePath));
+  }
+}
+
+async function compileTarget(
+  entryPath: string,
+  target: PluginBuildTarget,
+): Promise<CompiledTarget> {
   const { build } = loadEsbuild();
   // Use native canonical paths throughout: TypeScript expands Windows short names
   // when resolving type references, while the JS realpath implementation retains them.
   const pluginDirectory = realpathSync.native(path.dirname(entryPath));
+  const canonicalEntry = realpathSync.native(entryPath);
+  const tracker: TargetCompilationTracker = {
+    hasNativeAddon: false,
+    dependencyFiles: new Set([canonicalEntry]),
+  };
   const result = await build({
-    entryPoints: [realpathSync.native(entryPath)],
+    entryPoints: [canonicalEntry],
     bundle: true,
     format: "cjs",
     jsx: "automatic",
@@ -378,39 +512,31 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
     // Metro lowers async syntax before Hermes sees app code. Plugin client bundles bypass Metro,
     // so apply the same compatibility transform before the app evaluates them from source.
     supported: target === "client" ? { "async-await": false } : undefined,
-    external:
-      target === "client"
-        ? [
-            ...PLUGIN_SDK_SPECIFIERS,
-            "@tanstack/react-query",
-            "react",
-            "react/jsx-runtime",
-            "react-native",
-            "zod",
-          ]
-        : SERVER_HOST_MODULES,
-    plugins: [createRuntimeBoundaryPlugin(target, pluginDirectory)],
+    external: target === "client" ? CLIENT_HOST_MODULES : SERVER_HOST_MODULES,
+    plugins: [createRuntimeBoundaryPlugin(target, pluginDirectory, tracker)],
     metafile: true,
     logLevel: "silent",
     treeShaking: true,
     write: false,
   });
   checkSharedDependencies(result.metafile.inputs, pluginDirectory);
+  collectMetafileDependencies(result.metafile.inputs, pluginDirectory, tracker.dependencyFiles);
   const output = result.outputFiles[0]?.text;
   if (!output) throw new Error(`Plugin ${target} compilation produced no output`);
   const hermesSafe = fixHermesInteropLoopBinding(output);
   let prepared = hermesSafe;
   if (target === "client") prepared = await minifyClientBundle(hermesSafe);
-  return wrapCommonJsBundle(prepared);
+  return {
+    code: wrapCommonJsBundle(prepared),
+    hasNativeAddon: target === "server" && tracker.hasNativeAddon,
+    dependencyFiles: [...tracker.dependencyFiles].sort(),
+  };
 }
 
 export async function compilePlugin(entryPaths: {
   client: string | null;
   server: string | null;
-}): Promise<{
-  clientBundle: string | null;
-  serverBundle: string | null;
-}> {
+}): Promise<CompiledPluginEntries> {
   // Settle both targets before rethrowing so the compiler worker has no build
   // left in flight when it replies with an error and can stay warm for reuse.
   const [clientResult, serverResult] = await Promise.allSettled([
@@ -419,7 +545,15 @@ export async function compilePlugin(entryPaths: {
   ]);
   if (clientResult.status === "rejected") throw clientResult.reason;
   if (serverResult.status === "rejected") throw serverResult.reason;
-  return { clientBundle: clientResult.value, serverBundle: serverResult.value };
+  const dependencyFiles = new Set<string>();
+  for (const file of clientResult.value?.dependencyFiles ?? []) dependencyFiles.add(file);
+  for (const file of serverResult.value?.dependencyFiles ?? []) dependencyFiles.add(file);
+  return {
+    clientBundle: clientResult.value?.code ?? null,
+    serverBundle: serverResult.value?.code ?? null,
+    hasNativeAddon: serverResult.value?.hasNativeAddon ?? false,
+    dependencyFiles: [...dependencyFiles].sort(),
+  };
 }
 
 const CLIENT_ENTRY_FILENAMES = ["index.client.ts", "index.client.tsx"] as const;
@@ -457,12 +591,27 @@ export async function compileDirectoryPlugin(
   directory: string,
   version: string,
   builtinId?: string,
-) {
+): Promise<CompiledDirectoryPluginBuild> {
   const manifest = await readPluginManifest(directory);
   if (builtinId !== undefined && manifest.id !== builtinId) {
     throw new Error(`Built-in plugin ${builtinId} has manifest ID ${manifest.id}`);
   }
   assertPluginCompatibility({ ...manifest, version, runtime: "daemon" });
   const bundles = await compilePlugin(await resolveEntryPaths(directory));
-  return { ...bundles, manifest };
+  const canonicalDirectory = realpathSync.native(directory);
+  const dependencyFiles = new Set(bundles.dependencyFiles);
+  dependencyFiles.add(path.join(canonicalDirectory, "paseo-plugin.json"));
+  const clientBundleHash =
+    bundles.clientBundle !== null ? hashClientBundle(bundles.clientBundle) : null;
+  const serverBytecode =
+    bundles.serverBundle !== null ? createServerBytecodeCache(bundles.serverBundle) : null;
+  return {
+    manifest,
+    clientBundle: bundles.clientBundle,
+    clientBundleHash,
+    serverBundle: bundles.serverBundle,
+    serverBytecode,
+    hasNativeAddon: bundles.hasNativeAddon,
+    dependencyFiles: [...dependencyFiles].sort(),
+  };
 }
