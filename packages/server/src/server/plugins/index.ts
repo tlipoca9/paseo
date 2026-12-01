@@ -42,6 +42,11 @@ import {
   type UsageObservation,
   UsageSourceRegistry,
 } from "./usage-sources/index.js";
+import {
+  UsageCacheDaemon,
+  createFileUsageCacheStore,
+  createInMemoryUsageCacheStore,
+} from "./usage-sources/cache-daemon.js";
 import type { UsageReportEntry } from "@getpaseo/protocol/messages";
 
 const BUILTIN_PROVIDER_ID_SET: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
@@ -89,6 +94,7 @@ interface PluginRuntimePort {
 
 interface PluginServiceDependencies {
   usageAgents?: AgentUsageLookup;
+  usageCachePath?: string;
   tunnelManager?: TunnelManager;
   settingsDirectory?: string;
   compileCacheDirectory?: string;
@@ -122,6 +128,9 @@ export class PluginService {
   private readonly listeners = new Set<(pluginId: string) => void>();
   private readonly providers = new Map<string, ProviderRegistration>();
   private readonly usageSources: UsageSourceRegistry;
+  private readonly usageCacheDaemon: UsageCacheDaemon;
+  private unsubscribeUsageConfig: (() => void) | null = null;
+  private unsubscribeUsageProviders: (() => void) | null = null;
   private readonly usageSourceIdsByPlugin = new Map<string, string[]>();
   private readonly tunnelManager: TunnelManager | null;
   private readonly tunnelProviderIdsByPlugin = new Map<string, string[]>();
@@ -149,6 +158,15 @@ export class PluginService {
       this.logger,
       dependencies.usageAgents,
     );
+    this.usageCacheDaemon = new UsageCacheDaemon({
+      registry: this.usageSources,
+      agents: dependencies.usageAgents,
+      store: dependencies.usageCachePath
+        ? createFileUsageCacheStore(dependencies.usageCachePath, this.logger)
+        : createInMemoryUsageCacheStore(),
+      isEnabled: () => this.configStore.get().usage?.enabled !== false,
+      logger: this.logger,
+    });
     this.tunnelManager = dependencies.tunnelManager ?? null;
     this.runtime =
       dependencies.runtime ??
@@ -297,15 +315,19 @@ export class PluginService {
   }
 
   listUsageReports(options?: ListUsageReportsOptions) {
-    return this.usageSources.listReports(options);
+    return this.usageCacheDaemon.listReports(options);
   }
 
   listLegacyUsage() {
-    return this.usageSources.listLegacyUsage();
+    return this.usageCacheDaemon.listLegacyUsage();
   }
 
   subscribeUsageReports(listener: (entry: UsageReportEntry) => void): () => void {
-    return this.usageSources.subscribe(listener);
+    return this.usageCacheDaemon.subscribe(listener);
+  }
+
+  invalidateUsageCache(): void {
+    this.usageCacheDaemon.invalidate();
   }
 
   /** Merges usage an agent observed into its account's report; see UsageSourceRegistry. */
@@ -351,6 +373,13 @@ export class PluginService {
     }
     this.configStore.onFieldChange("pluginsEnabled", (value) => {
       this.handleGlobalSwitch(value === true);
+    });
+    this.usageCacheDaemon.start();
+    this.unsubscribeUsageConfig = this.configStore.onFieldChange("usage.enabled", () => {
+      this.usageCacheDaemon.setEnabled(this.configStore.get().usage?.enabled !== false);
+    });
+    this.unsubscribeUsageProviders = this.configStore.onFieldChange("providers", () => {
+      this.usageCacheDaemon.invalidate();
     });
   }
 
@@ -764,6 +793,11 @@ export class PluginService {
   }
 
   private async stopAll(): Promise<void> {
+    this.unsubscribeUsageConfig?.();
+    this.unsubscribeUsageConfig = null;
+    this.unsubscribeUsageProviders?.();
+    this.unsubscribeUsageProviders = null;
+    await this.usageCacheDaemon.close();
     for (const pluginId of this.providerIdsByPlugin.keys()) {
       this.removeProviderRegistrations(pluginId);
     }
@@ -899,11 +933,16 @@ export class PluginService {
       throw error;
     }
     this.usageSourceIdsByPlugin.set(pluginId, registered);
+    if (registered.length > 0) {
+      this.usageCacheDaemon.onSourceRegistered();
+    }
   }
 
   private removeUsageSources(pluginId: string): void {
-    for (const id of this.usageSourceIdsByPlugin.get(pluginId) ?? [])
+    for (const id of this.usageSourceIdsByPlugin.get(pluginId) ?? []) {
       this.usageSources.unregister(id);
+      this.usageCacheDaemon.onSourceUnregistered(id);
+    }
     this.usageSourceIdsByPlugin.delete(pluginId);
   }
 

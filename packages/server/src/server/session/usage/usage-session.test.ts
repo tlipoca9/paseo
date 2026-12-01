@@ -1,6 +1,11 @@
 import pino from "pino";
 import { expect, test } from "vitest";
 import type { SessionOutboundMessage } from "../../messages.js";
+import { UsageSourceRegistry } from "../../plugins/usage-sources/index.js";
+import {
+  UsageCacheDaemon,
+  createInMemoryUsageCacheStore,
+} from "../../plugins/usage-sources/cache-daemon.js";
 import { UsageSession } from "./usage-session.js";
 
 test("lists reports from usage sources", async () => {
@@ -107,4 +112,114 @@ test("off rejects both protocols before runtime discovery and turning on restore
   await usage.handleListReports({ type: "usage.list_reports.request", requestId: "on" });
   expect(calls).toBe(1);
   expect(emitted[2]).toMatchObject({ payload: { error: null } });
+});
+
+test("UsageSession backed by UsageCacheDaemon serves non-forced reads under 1ms with 0 fetches and streams forced refreshes", async () => {
+  let enabled = true;
+  let nowMs = 1_700_000_000_000;
+  let discoverCalls = 0;
+  let fetchCalls = 0;
+  const logger = pino({ level: "silent" });
+  const registry = new UsageSourceRegistry(() => nowMs, 300_000, logger);
+  registry.register({
+    id: "codex",
+    label: "Codex",
+    discover: async () => {
+      discoverCalls += 1;
+      return [{ key: "work", label: "work", input: { token: "tok" } }];
+    },
+    fetch: async () => {
+      fetchCalls += 1;
+      return {
+        status: "available",
+        windows: [{ id: "five_hour", label: "5h", usedPct: fetchCalls * 15 }],
+      };
+    },
+  });
+
+  const daemon = new UsageCacheDaemon({
+    registry,
+    store: createInMemoryUsageCacheStore(),
+    isEnabled: () => enabled,
+    now: () => nowMs,
+    schedule: () => () => {},
+    logger,
+  });
+  daemon.start();
+
+  const emitted: SessionOutboundMessage[] = [];
+  const usage = new UsageSession({
+    isEnabled: () => enabled,
+    emit: (message) => emitted.push(message),
+    runtime: {
+      listUsageReports: (options) => daemon.listReports(options),
+      listLegacyUsage: () => daemon.listLegacyUsage(),
+    },
+    logger,
+  });
+
+  try {
+    // Initial cold fill populates persistent cache.
+    await usage.handleListReports({ type: "usage.list_reports.request", requestId: "cold" });
+    expect(discoverCalls).toBe(1);
+    expect(fetchCalls).toBe(1);
+
+    // Non-forced read serves from cache in < 1ms without calling discover or fetch.
+    emitted.length = 0;
+    const start = performance.now();
+    await usage.handleListReports({ type: "usage.list_reports.request", requestId: "warm" });
+    const warmElapsedMs = performance.now() - start;
+    expect(warmElapsedMs).toBeLessThan(1);
+    expect(discoverCalls).toBe(1);
+    expect(fetchCalls).toBe(1);
+    expect(emitted).toMatchObject([
+      {
+        type: "usage.list_reports.update",
+        payload: {
+          requestId: "warm",
+          report: { id: "codex:work", report: { status: "available", windows: [{ usedPct: 15 }] } },
+        },
+      },
+      { type: "usage.list_reports.response", payload: { requestId: "warm", error: null } },
+    ]);
+
+    // Forced refresh streams live updated report.
+    emitted.length = 0;
+    nowMs += 1_000;
+    await usage.handleListReports({
+      type: "usage.list_reports.request",
+      requestId: "forced",
+      forceRefresh: true,
+    });
+    expect(fetchCalls).toBe(2);
+    expect(emitted).toMatchObject([
+      {
+        type: "usage.list_reports.update",
+        payload: {
+          requestId: "forced",
+          report: { id: "codex:work", report: { status: "available", windows: [{ usedPct: 30 }] } },
+        },
+      },
+      { type: "usage.list_reports.response", payload: { requestId: "forced", error: null } },
+    ]);
+
+    // Disabling host Check usage switch rejects immediately with zero probes.
+    emitted.length = 0;
+    enabled = false;
+    daemon.setEnabled(false);
+    await usage.handleListReports({
+      type: "usage.list_reports.request",
+      requestId: "disabled",
+      forceRefresh: true,
+    });
+    expect(fetchCalls).toBe(2);
+    expect(emitted).toEqual([
+      {
+        type: "usage.list_reports.response",
+        payload: { requestId: "disabled", error: "Usage is off on this host." },
+      },
+    ]);
+  } finally {
+    await daemon.close();
+  }
 });
