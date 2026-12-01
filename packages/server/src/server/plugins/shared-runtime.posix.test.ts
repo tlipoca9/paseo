@@ -4,6 +4,7 @@ import path from "node:path";
 import pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
 import { settingsRpc } from "@getpaseo/plugin";
+import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
 import { DaemonConfigStore } from "../daemon-config-store.js";
 import { BuiltinPluginLoader } from "./builtin/index.js";
 import { PluginService } from "./index.js";
@@ -72,6 +73,7 @@ function createFakeSessionHost(): {
                 serverId: "shared-runtime-test",
                 hostname: "shared-runtime-test",
                 version: "0.18.2",
+                protocolHash: PROTOCOL_BUILD_HASH,
                 features: {},
               },
             },

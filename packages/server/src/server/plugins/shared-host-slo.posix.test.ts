@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
+import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
 import {
   buildSharedHostEnv,
   createDefaultSharedHostRuntimePort,
@@ -103,6 +104,7 @@ function createFakeSessionHost(): PluginPaseoSessionHost {
                 serverId: "slo-test",
                 hostname: "slo-test",
                 version: "0.18.2",
+                protocolHash: PROTOCOL_BUILD_HASH,
                 features: {},
               },
             },

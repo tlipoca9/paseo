@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
+import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
 import { SharedPluginHost, type SharedHostCrashEvent } from "./shared-host.js";
 import type { PluginChild } from "./runtime.js";
 
@@ -29,6 +30,7 @@ function attachFakeSessionHandshake(child: PluginChild, pluginId: string): void 
             serverId: "shared-host-test",
             hostname: "shared-host-test",
             version: "0.18.2",
+            protocolHash: PROTOCOL_BUILD_HASH,
             features: {},
           },
         },
