@@ -1,9 +1,9 @@
 import { MAX_HOST_CHANNEL_FRAME_BYTES } from "@getpaseo/protocol/binary-frames/host-route";
 import { safeRandomId } from "../daemon-client-transport-utils.js";
-import { DaemonClient } from "../daemon-client.js";
+import { DaemonClientCore } from "../daemon-client-core.js";
 import type { DaemonTransportFactory } from "../daemon-client-transport-types.js";
 import type { OwnedSubscription } from "../connection/index.js";
-import type { PaseoApi, createPaseoApi } from "../index.js";
+import type { PaseoApi, createPaseoApi } from "../paseo-api.js";
 import type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/protocol/hosts";
 
 export interface PaseoHostActions {
@@ -16,7 +16,7 @@ export interface PaseoHostActions {
 }
 
 export function createHostChannelTransport(
-  origin: DaemonClient,
+  origin: DaemonClientCore,
   serverId: string,
   scopeId: string,
   initialRouteId: string | null,
@@ -151,7 +151,7 @@ export function createHostChannelTransport(
 }
 
 export function createHostActions(
-  origin: DaemonClient,
+  origin: DaemonClientCore,
   owner: {
     own<T extends { release(): Promise<void> }>(create: () => T): T;
     signal: AbortSignal;
@@ -204,7 +204,7 @@ export function createHostActions(
         origin.closeHostRoute(routeId);
         assertActive();
       }
-      const client = new DaemonClient({
+      const client = new DaemonClientCore({
         url: "ws://routed-host/ws",
         clientId: scopeId,
         transportFactory: createHostChannelTransport(origin, serverId, scopeId, routeId),

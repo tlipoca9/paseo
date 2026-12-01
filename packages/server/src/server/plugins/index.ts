@@ -23,6 +23,7 @@ import type { DaemonConfigStore } from "../daemon-config-store.js";
 import { type ManagedPluginCandidate, ManagedPluginSources } from "./managed-source.js";
 import { readPluginManifest } from "./manifest.js";
 import type { ContentAddressedCompileCache } from "./compile-cache.js";
+import type { CircuitBreakerStore } from "./execution-tier.js";
 import { expandTilde } from "../../utils/path.js";
 import { runPluginBuild } from "./preparation.js";
 import { PluginRuntime, type PluginWorktreeManagerRuntime } from "./runtime.js";
@@ -83,6 +84,7 @@ interface PluginRuntimePort {
   startBuiltinPlugin?(plugin: BuiltinPlugin): Promise<void>;
   stopPluginById(pluginId: string): Promise<boolean>;
   stopAll(): Promise<void>;
+  resetPluginCircuitBreaker?(pluginId: string): boolean;
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void;
 }
@@ -93,6 +95,8 @@ interface PluginServiceDependencies {
   settingsDirectory?: string;
   compileCacheDirectory?: string;
   compileCache?: ContentAddressedCompileCache;
+  circuitBreakerPath?: string;
+  circuitBreakerStore?: CircuitBreakerStore;
   runtime?: PluginRuntimePort;
   managedSources?: ManagedPluginSources;
   builtinPlugins?: BuiltinPluginLoader;
@@ -156,6 +160,8 @@ export class PluginService {
         settingsDirectory: dependencies.settingsDirectory,
         compileCacheDirectory: dependencies.compileCacheDirectory,
         compileCache: dependencies.compileCache,
+        circuitBreakerPath: dependencies.circuitBreakerPath,
+        circuitBreakerStore: dependencies.circuitBreakerStore,
         onSettingsChanged: (pluginId, settingsId) => {
           for (const listener of this.settingsListeners) listener(pluginId, settingsId);
         },
@@ -164,6 +170,14 @@ export class PluginService {
             this.logger.warn(
               { err: error, pluginId },
               "Failed to synchronize plugin tunnel providers",
+            );
+          });
+        },
+        onRegistrationsChanged: (pluginId) => {
+          void this.syncActivatedRegistrations(pluginId).catch((error) => {
+            this.logger.warn(
+              { err: error, pluginId },
+              "Failed to synchronize activated plugin registrations",
             );
           });
         },
@@ -586,6 +600,7 @@ export class PluginService {
         throw new Error("Plugins are globally disabled");
       }
       this.errors.delete(pluginId);
+      this.runtime.resetPluginCircuitBreaker?.(pluginId);
       await this.restart(async () => {
         await this.stopPlugin(pluginId);
         await this.startExplicit(pluginId, source.path);
@@ -645,6 +660,7 @@ export class PluginService {
     await this.enqueue(async () => {
       await stopping;
       this.runtime.clearLogs(pluginId);
+      this.runtime.resetPluginCircuitBreaker?.(pluginId);
       this.errors.delete(pluginId);
       this.notify(pluginId);
       await this.managedSources?.remove(pluginId);
@@ -820,6 +836,16 @@ export class PluginService {
     if (registered.length > 0) {
       this.tunnelProviderIdsByPlugin.set(pluginId, registered);
     }
+  }
+
+  private async syncActivatedRegistrations(pluginId: string): Promise<void> {
+    const source = this.configStore.get().plugins?.[pluginId];
+    if (!source) return;
+    this.removeProviderRegistrations(pluginId);
+    this.removeUsageSources(pluginId);
+    await this.publishProviderRegistrations(pluginId, source.path);
+    this.publishUsageSources(pluginId);
+    await this.syncTunnelProviders(pluginId);
   }
 
   private async syncTunnelProviders(pluginId: string): Promise<void> {
@@ -1061,6 +1087,7 @@ export class PluginService {
     const isRunning = this.runtime.catalog().some((plugin) => plugin.id === pluginId);
     const shouldActivate =
       current.enabled !== false && this.configStore.get().pluginsEnabled === true;
+    this.runtime.resetPluginCircuitBreaker?.(pluginId);
     if (shouldActivate) {
       await this.restart(async () => {
         if (isRunning) await this.stopPlugin(pluginId);

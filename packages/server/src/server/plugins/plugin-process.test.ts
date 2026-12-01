@@ -38,6 +38,53 @@ it("keeps React out of the plugin host's runtime dependency graph", async () => 
   ).resolves.toMatchObject({ errors: [] });
 });
 
+it("keeps React, esbuild, TypeScript, undici, and heavy protocol/Zod v3 graphs out of the shared plugin host", async () => {
+  await expect(
+    build({
+      entryPoints: [fileURLToPath(new URL("./shared-host-process.ts", import.meta.url))],
+      outdir: "unused",
+      conditions: ["source"],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      external: [
+        "@getpaseo/plugin/server/acp",
+        "@getpaseo/plugin/server/provider",
+        "@getpaseo/plugin/server/usage",
+        "@getpaseo/relay",
+        "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js",
+      ],
+      treeShaking: false,
+      write: false,
+      logLevel: "silent",
+      plugins: [
+        {
+          name: "no-heavy-deps",
+          setup(context) {
+            context.onResolve(
+              {
+                filter:
+                  /^(react|react-dom|react-native|use-sync-external-store|esbuild|typescript|undici)(\/|$)/,
+              },
+              ({ path, importer }) => ({
+                errors: [{ text: `Heavy dependency ${path} imported by ${importer}` }],
+              }),
+            );
+            context.onLoad(
+              {
+                filter: /(ws-outbound\.aot\.js|protocol\/dist\/messages\.js|zod\/v3\/)/,
+              },
+              ({ path }) => ({
+                errors: [{ text: `Heavy module bundled into shared plugin host: ${path}` }],
+              }),
+            );
+          },
+        },
+      ],
+    }),
+  ).resolves.toMatchObject({ errors: [] });
+});
+
 it("exposes CLI probes through the plugin host's server SDK", async () => {
   const { evaluateBundle } = await import("./bundle-evaluator.js");
   const setup = evaluateBundle(`(require) => ({ default: async () => {

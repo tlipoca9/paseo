@@ -1,16 +1,7 @@
 import { validateBranchSlug } from "@getpaseo/protocol/branch-slug";
-import {
-  createLifecycleRegistration,
-  pluginHookRegistry,
-} from "@getpaseo/plugin/internal/lifecycle";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import {
-  serializeAgentTool,
-  agentToolMetadataSchema,
-  type SessionOpenWireRequest,
-  type PluginAgentTools,
-} from "../agent-tools.js";
+import { agentToolMetadataSchema, type SessionOpenWireRequest } from "../agent-tools.js";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import type { AgentStreamEvent } from "../../agent/agent-sdk-types.js";
 import { z } from "zod";
@@ -19,8 +10,6 @@ import { CreateAgentRequestMessageSchema } from "@getpaseo/protocol/messages";
 import type {
   PluginHookAgent,
   PluginHookPayload,
-  PluginHookContext,
-  PluginLifecycleRegistration,
   PluginTurnFinishDecision,
   PluginTurnFinishEvent,
 } from "@getpaseo/plugin/server";
@@ -32,6 +21,17 @@ import type {
 } from "@getpaseo/plugin/server";
 import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
+import {
+  PluginHookHandlers,
+  registerBeforeHookValidators,
+  type BeforeHookValidators,
+} from "./worker-handlers.js";
+export {
+  MAX_TURN_FINISH_DELAY_MS,
+  validateTurnFinishDecision,
+  validateTurnFinishEvent,
+} from "./turn-finish.js";
+export { PluginHookHandlers };
 
 export type PluginWireBeforeRequests = Omit<PluginHookRequests, "agent.open.before"> & {
   "agent.open.before": SessionOpenWireRequest;
@@ -260,82 +260,8 @@ const sessionOpenLocalResultSchema = beforeSchemas["agent.open.before"].extend({
   ),
 });
 
-const turnFinishOutcomeSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("completed") }).strict(),
-  z
-    .object({
-      kind: z.literal("failed"),
-      error: z
-        .object({
-          message: z.string(),
-          code: z.string().optional(),
-        })
-        .strict(),
-    })
-    .strict(),
-]);
-
-const hookAgentSchema = z
-  .object({
-    id: z.string(),
-    workspaceId: z.string().nullable(),
-    parentAgentId: z.string().nullable(),
-    provider: z.string(),
-    cwd: z.string(),
-    title: z.string().nullable(),
-    background: z.boolean(),
-    metadata: z.record(z.string(), z.custom<JsonValue>()),
-  })
-  .strict();
-
-const turnFinishEventSchema = z
-  .object({
-    agent: hookAgentSchema,
-    turnId: z.string().min(1),
-    outcome: turnFinishOutcomeSchema,
-    attempt: z.number().int().nonnegative(),
-    lastAssistantText: z.string().nullable(),
-  })
-  .strict();
-
-export const MAX_TURN_FINISH_DELAY_MS = 24 * 60 * 60 * 1000;
-
-const turnFinishDecisionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("finish") }).strict(),
-  z
-    .object({
-      action: z.literal("continue"),
-      prompt: z.string().refine((value) => value.trim().length > 0, "prompt must be non-empty"),
-      delayMs: z.number().int().min(0).max(MAX_TURN_FINISH_DELAY_MS).optional(),
-      statusLabel: z
-        .string()
-        .max(200)
-        .refine((value) => value.trim().length > 0, "statusLabel must be non-empty")
-        .optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal("fail"),
-      error: z.string().refine((value) => value.trim().length > 0, "error must be non-empty"),
-      code: z
-        .string()
-        .max(120)
-        .refine((value) => value.trim().length > 0, "code must be non-empty")
-        .optional(),
-    })
-    .strict(),
-]);
-
-export function validateTurnFinishEvent(value: unknown): PluginTurnFinishEvent {
-  return turnFinishEventSchema.parse(value);
-}
-
-export function validateTurnFinishDecision(value: unknown): PluginTurnFinishDecision {
-  if (value === undefined || value === null) {
-    return { action: "finish" };
-  }
-  return turnFinishDecisionSchema.parse(value);
+export function parseSessionOpenLocalResult(value: unknown) {
+  return sessionOpenLocalResultSchema.parse(value);
 }
 
 export interface PluginLifecycle {
@@ -535,151 +461,8 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
   return result;
 }
 
-type Handler = (input: unknown, context: PluginHookContext) => unknown;
-
-export class PluginHookHandlers implements PluginLifecycleRegistration {
-  private readonly handlers = new Map<string, Set<Handler>>();
-  private readonly active = new Map<string, AbortController>();
-
-  private readonly changed: () => void;
-
-  private readonly agentTools: PluginAgentTools | undefined;
-
-  constructor(changed: () => void, agentTools?: PluginAgentTools) {
-    this.agentTools = agentTools;
-    this.changed = changed;
-    const registration = createLifecycleRegistration((name, handler) =>
-      this.register(name, handler as Handler),
-    );
-    this.addHook = registration.addHook;
-    this.on = registration.on;
-    this.before = registration.before;
-  }
-
-  readonly addHook: PluginLifecycleRegistration["addHook"];
-  readonly on: PluginLifecycleRegistration["on"];
-  readonly before: PluginLifecycleRegistration["before"];
-
-  catalog(): string[] {
-    return [...this.handlers.keys()];
-  }
-
-  async invoke(
-    id: string,
-    name: string,
-    input: unknown,
-    paseo: PluginHookContext["paseo"],
-  ): Promise<unknown> {
-    const controller = new AbortController();
-    this.active.set(id, controller);
-    try {
-      if (Object.hasOwn(beforeSchemas, name)) {
-        const hookName = name as keyof PluginHookRequests;
-        if (hookName === "agent.open.before") {
-          return await this.openSession(input, { paseo, signal: controller.signal });
-        }
-        let request = validateBeforeRequest(hookName, input);
-        for (const handler of this.handlers.get(name) ?? []) {
-          controller.signal.throwIfAborted();
-          const result = await handler(
-            { request: structuredClone(request) },
-            { paseo, signal: controller.signal },
-          );
-          if (result !== undefined) request = await validateBeforeResult(hookName, request, result);
-        }
-        return request;
-      }
-      if (name === "agent.turn.finish.before") {
-        const event = validateTurnFinishEvent(input);
-        for (const handler of this.handlers.get(name) ?? []) {
-          controller.signal.throwIfAborted();
-          const result = await handler(structuredClone(event), {
-            paseo,
-            signal: controller.signal,
-          });
-          const decision = validateTurnFinishDecision(result);
-          if (decision.action !== "finish") return decision;
-        }
-        return { action: "finish" } satisfies PluginTurnFinishDecision;
-      }
-      for (const handler of this.handlers.get(name) ?? []) {
-        controller.signal.throwIfAborted();
-        try {
-          await handler(structuredClone(input), { paseo, signal: controller.signal });
-        } catch (error) {
-          if (
-            Object.hasOwn(pluginHookRegistry, name) &&
-            pluginHookRegistry[name as keyof typeof pluginHookRegistry].waits
-          )
-            throw error;
-          console.error(`Lifecycle hook ${name} failed`, error);
-        }
-      }
-      return null;
-    } finally {
-      this.active.delete(id);
-    }
-  }
-
-  private async openSession(
-    input: unknown,
-    context: PluginHookContext,
-  ): Promise<SessionOpenWireRequest> {
-    let request = validateBeforeRequest("agent.open.before", input);
-    // Attaching replaces the session's definitions for later calls; calls already running finish. The daemon detaches
-    // the session before an open that replaces the provider session.
-    let tools: AgentToolDefinition[] = [];
-    for (const handler of this.handlers.get("agent.open.before") ?? []) {
-      context.signal.throwIfAborted();
-      const result = await handler(
-        { request: { ...structuredClone(request), tools: [...tools] } },
-        context,
-      );
-      if (result === undefined) continue;
-      const local = sessionOpenLocalResultSchema.parse(result);
-      const metadata = local.tools.map(serializeAgentTool);
-      request = await validateBeforeResult("agent.open.before", request, {
-        ...local,
-        tools: metadata,
-      });
-      tools = local.tools;
-    }
-    context.signal.throwIfAborted();
-    if (request.purpose === "history") {
-      request.tools = [];
-      request.mcpServers = {};
-      delete request.appendSystemPrompt;
-    } else this.agentTools?.attach(request.agentId, tools);
-    return request;
-  }
-
-  cancel(id: string): void {
-    this.active.get(id)?.abort();
-  }
-
-  close(): void {
-    for (const controller of this.active.values()) {
-      controller.abort();
-    }
-    this.handlers.clear();
-  }
-
-  private register(name: string, handler: Handler): () => void {
-    let handlers = this.handlers.get(name);
-    if (!handlers) {
-      handlers = new Set();
-      this.handlers.set(name, handlers);
-    }
-    handlers.add(handler);
-    this.changed();
-    return () => {
-      if (!handlers.delete(handler)) {
-        return;
-      }
-      if (handlers.size === 0) {
-        this.handlers.delete(name);
-      }
-      this.changed();
-    };
-  }
-}
+registerBeforeHookValidators({
+  validateBeforeRequest: validateBeforeRequest as BeforeHookValidators["validateBeforeRequest"],
+  validateBeforeResult: validateBeforeResult as BeforeHookValidators["validateBeforeResult"],
+  parseSessionOpenLocalResult,
+});
