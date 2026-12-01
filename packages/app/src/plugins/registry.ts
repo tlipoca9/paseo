@@ -9,7 +9,7 @@ import { assertPluginCompatibility } from "@getpaseo/protocol/plugin-requirement
 import { resolveAppVersion } from "@/utils/app-version";
 import { createPluginClientRuntime } from "./client-runtime";
 import { createPluginSubscribe } from "./subscriptions";
-import { runPluginClientBundle } from "./evaluate";
+import { getPluginBundleEvaluator, preparePluginEvaluator } from "./evaluator";
 import type { InstalledPlugin } from "./types";
 
 type CatalogPlugin = Awaited<ReturnType<DaemonClient["getPluginCatalog"]>>[number];
@@ -52,6 +52,10 @@ export class PluginRegistry {
     if (this.catalogStatuses.get(serverId) === status) return;
     this.catalogStatuses.set(serverId, status);
     for (const listener of this.listeners) listener();
+  }
+
+  prepareEvaluator(): Promise<void> {
+    return preparePluginEvaluator();
   }
 
   installCatalog(
@@ -143,7 +147,8 @@ export class PluginRegistry {
           once: true,
         });
         const runtime = this.dependencies.createRuntime(installation, options.audio);
-        const evaluated = runPluginClientBundle(
+        const evaluateBundle = getPluginBundleEvaluator();
+        const evaluated = evaluateBundle(
           { serverId, pluginId: entry.id },
           entry.clientBundle,
           runtime,

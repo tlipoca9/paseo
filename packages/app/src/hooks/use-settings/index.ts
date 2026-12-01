@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { queryClient as appQueryClient } from "@/data/query-client";
+import { publishAppLanguagePreference } from "@/i18n/language-preference";
 import type { AppLanguage } from "@/i18n/locales";
 import {
   DEFAULT_DESKTOP_SETTINGS,
@@ -171,6 +172,7 @@ export function useAppSettings(): UseAppSettingsReturn {
     try {
       const next = { ...DEFAULT_CLIENT_SETTINGS };
       queryClient.setQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY, next);
+      publishAppLanguagePreference(next.language);
       await AsyncStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(next));
     } catch (err) {
       console.error("[AppSettings] Failed to reset settings:", err);
@@ -266,10 +268,16 @@ export async function saveAppSettings(input: {
     updates: input.updates,
     deps: input.deps ?? productionDeps,
   });
+  const updated = input.queryClient.getQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY);
+  if (updated) {
+    publishAppLanguagePreference(updated.language);
+  }
 }
 
 export async function loadAppSettingsFromStorage(deps?: SettingsDeps): Promise<AppSettings> {
-  return loadAppSettingsFromStoragePure(deps ?? productionDeps);
+  const settings = await loadAppSettingsFromStoragePure(deps ?? productionDeps);
+  publishAppLanguagePreference(settings.language);
+  return settings;
 }
 
 export async function loadSettingsFromStorage(deps?: SettingsDeps): Promise<Settings> {

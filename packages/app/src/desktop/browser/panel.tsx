@@ -1,13 +1,16 @@
-import { useMemo } from "react";
+import { lazy, Suspense, useMemo } from "react";
 import { Image } from "react-native";
 import { Globe } from "lucide-react-native";
 import invariant from "tiny-invariant";
-import { BrowserPane } from "@/desktop/browser/pane";
 import { usePaneContext, usePaneFocus } from "@/panels/pane-context";
 import { definePanel, type PanelDescriptor, type PanelIconProps } from "@/panels/panel-registry";
 import { browserTabLabel } from "@/panels/tab-labels";
 import { useBrowserStore } from "@/desktop/browser/store";
 import { useWorkspaceDirectory } from "@/stores/session-store-hooks";
+
+const LazyBrowserPane = lazy(() =>
+  import("@/desktop/browser/pane").then((mod) => ({ default: mod.BrowserPane })),
+);
 
 function createBrowserTabIcon(faviconUrl: string | null) {
   return function BrowserTabIcon({ size, color }: PanelIconProps) {
@@ -47,14 +50,16 @@ function BrowserPanel() {
   const cwd = useWorkspaceDirectory(serverId, workspaceId);
   invariant(target.kind === "browser", "BrowserPanel requires browser target");
   return (
-    <BrowserPane
-      browserId={target.browserId}
-      serverId={serverId}
-      workspaceId={workspaceId}
-      cwd={cwd}
-      isInteractive={isInteractive}
-      onFocusPane={focusPane}
-    />
+    <Suspense fallback={null}>
+      <LazyBrowserPane
+        browserId={target.browserId}
+        serverId={serverId}
+        workspaceId={workspaceId}
+        cwd={cwd}
+        isInteractive={isInteractive}
+        onFocusPane={focusPane}
+      />
+    </Suspense>
   );
 }
 

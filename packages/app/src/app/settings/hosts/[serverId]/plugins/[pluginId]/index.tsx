@@ -2,7 +2,7 @@ import { useMemo } from "react";
 
 import { useLocalSearchParams } from "expo-router";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
-import SettingsScreen from "@/screens/settings-screen";
+import SettingsScreen from "@/screens/lazy-settings-screen";
 
 /** An installed plugin's page. A settings tab chosen on it arrives as `screenId`. */
 export default function PluginPageRoute() {

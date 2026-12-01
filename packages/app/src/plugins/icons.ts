@@ -1,6 +1,6 @@
 import { createElement, type ComponentType, type ReactElement } from "react";
-import * as LucideIcons from "lucide-react-native";
 import type { LucideIcon } from "lucide-react-native";
+import { getLucideCatalog } from "./lucide-catalog";
 import {
   findSvgIconProblem,
   type PluginIconProps,
@@ -20,8 +20,10 @@ const lucideIconComponents = new Map<string, HostIcon>();
 const svgIconComponents = new Map<string, HostIcon>();
 
 function findLucideIcon(name: string): LucideIcon | null {
-  const candidate = Reflect.get(LucideIcons, name);
-  if (candidate === LucideIcons.Icon || candidate === LucideIcons.createLucideIcon) return null;
+  const catalog = getLucideCatalog();
+  if (!catalog) return null;
+  const candidate = Reflect.get(catalog, name);
+  if (candidate === catalog.Icon || candidate === catalog.createLucideIcon) return null;
   return isComponent(candidate) ? (candidate as LucideIcon) : null;
 }
 

@@ -1,7 +1,10 @@
-import { useCallback } from "react";
-import { ProviderDetailSheet } from "@/provider-settings";
+import { lazy, Suspense, useCallback } from "react";
 import { OverlayLayerProvider } from "@/lib/overlay-root";
 import { useProviderSettingsStore } from "@/stores/provider-settings-store";
+
+const LazyProviderDetailSheet = lazy(() =>
+  import("@/provider-settings").then((mod) => ({ default: mod.ProviderDetailSheet })),
+);
 
 export function ProviderSettingsHost() {
   const serverId = useProviderSettingsStore((state) => state.serverId);
@@ -20,13 +23,15 @@ export function ProviderSettingsHost() {
 
   return (
     <OverlayLayerProvider layer={overlayParentLayer}>
-      <ProviderDetailSheet
-        key={`${serverId}:${provider}`}
-        provider={provider}
-        serverId={serverId}
-        visible={visible}
-        onClose={handleClose}
-      />
+      <Suspense fallback={null}>
+        <LazyProviderDetailSheet
+          key={`${serverId}:${provider}`}
+          provider={provider}
+          serverId={serverId}
+          visible={visible}
+          onClose={handleClose}
+        />
+      </Suspense>
     </OverlayLayerProvider>
   );
 }

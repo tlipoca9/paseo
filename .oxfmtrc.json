@@ -16,6 +16,7 @@
     "**/*.gen.ts",
     "**/*.gen.tsx",
     "**/*.icon/**",
+    "packages/app/public/mermaid-sandbox.html",
     "packages/react-native-enriched-markdown/**"
   ]
 }
