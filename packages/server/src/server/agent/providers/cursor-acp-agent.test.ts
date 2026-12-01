@@ -6,9 +6,10 @@ import { describe, expect, test, vi } from "vitest";
 
 import { ACPAgentSession } from "./acp-agent.js";
 import type { SpawnedACPProcess, SessionStateResponse } from "./acp-agent.js";
-import type { AgentSessionConfig } from "../agent-sdk-types.js";
+import type { AgentSessionConfig, AgentStreamEvent } from "../agent-sdk-types.js";
 import { CURSOR_FAST_FEATURE_OPTION, CursorACPAgentClient } from "./cursor-acp-agent.js";
 import { GenericACPAgentClient } from "./generic-acp-agent.js";
+import { isMissingProviderSessionError } from "../missing-provider-session-error.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 
 function captureWarnings(): {
@@ -703,18 +704,653 @@ describe("CursorACPAgentClient usage session", () => {
   });
 });
 
+function isThreadStartedEvent(event: AgentStreamEvent): boolean {
+  return event.type === "thread_started";
+}
+
+function recordEvents(session: {
+  subscribe: (listener: (event: AgentStreamEvent) => void) => () => void;
+}): AgentStreamEvent[] {
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => {
+    events.push(event);
+  });
+  return events;
+}
+
+describe("CursorACPAgentClient deferred persistence and missing-session classification", () => {
+  test("defers Cursor persistence until the first turn completes and persists immediately on resume", async () => {
+    await withFakeACPAgent(async (command, cwd) => {
+      const client = new CursorACPAgentClient({ logger: createTestLogger(), command });
+      const session = await client.createSession({
+        provider: "acp",
+        cwd,
+        systemPrompt: "Cursor rules",
+      });
+      const events = recordEvents(session);
+
+      try {
+        // Brand-new Cursor session has not written store.db yet.
+        expect(session.id).toBe("session-1");
+        expect(session.describePersistence()).toBeNull();
+        expect((await session.getRuntimeInfo()).sessionId).toBeNull();
+        expect(events.filter(isThreadStartedEvent)).toHaveLength(0);
+
+        // A failed first turn must not mark the session as persisted.
+        await expect(session.run("fail-first-turn")).rejects.toThrow("backend unavailable");
+        expect(session.describePersistence()).toBeNull();
+        expect((await session.getRuntimeInfo()).sessionId).toBeNull();
+
+        // Once a turn resolves cleanly, persistence and thread_started are reported.
+        await session.run("first real turn");
+        expect(events.filter(isThreadStartedEvent)).toEqual([
+          expect.objectContaining({ type: "thread_started", sessionId: "session-1" }),
+        ]);
+        expect(session.describePersistence()).toMatchObject({
+          provider: "acp",
+          sessionId: "session-1",
+          nativeHandle: "session-1",
+          metadata: expect.objectContaining({
+            paseoInstructionReceipt: expect.objectContaining({ sessionId: "session-1" }),
+          }),
+        });
+        expect((await session.getRuntimeInfo()).sessionId).toBe("session-1");
+      } finally {
+        await session.close();
+      }
+
+      // Resuming an already-persisted Cursor session reports persistence immediately.
+      const resumed = await client.resumeSession(
+        { provider: "acp", sessionId: "session-1", metadata: { cwd } },
+        { cwd },
+      );
+      try {
+        expect(resumed.describePersistence()).toMatchObject({
+          provider: "acp",
+          sessionId: "session-1",
+        });
+        expect((await resumed.getRuntimeInfo()).sessionId).toBe("session-1");
+      } finally {
+        await resumed.close();
+      }
+    }, cursorPersistenceFakeACPAgentScript);
+  });
+
+  test("classifies Cursor session/load not-found errors as MissingProviderSessionError", async () => {
+    await withFakeACPAgent(async (command, cwd) => {
+      const client = new CursorACPAgentClient({ logger: createTestLogger(), command });
+
+      let missingError: unknown;
+      try {
+        await client.resumeSession(
+          { provider: "acp", sessionId: "missing-sess", metadata: { cwd } },
+          { cwd },
+        );
+      } catch (error) {
+        missingError = error;
+      }
+      expect(isMissingProviderSessionError(missingError, "missing-sess")).toBe(true);
+      expect(missingError).toBeInstanceOf(Error);
+      expect((missingError as Error).message).toBe(
+        'Invalid params: Session "missing-sess" not found',
+      );
+
+      let otherError: unknown;
+      try {
+        await client.resumeSession(
+          { provider: "acp", sessionId: "other-invalid-params", metadata: { cwd } },
+          { cwd },
+        );
+      } catch (error) {
+        otherError = error;
+      }
+      expect(isMissingProviderSessionError(otherError)).toBe(false);
+      expect((otherError as Error).message).toContain("Unknown model config option");
+    }, cursorPersistenceFakeACPAgentScript);
+  });
+
+  test("advertises subagents capability, translates live & nested subagents, replays history, and cleans up on crash", async () => {
+    await withFakeACPAgent(verifyCursorSubagentsScenario, cursorSubagentsFakeACPAgentScript);
+  });
+});
+
+async function waitForPermissionRequestId(
+  session: Awaited<ReturnType<CursorACPAgentClient["createSession"]>>,
+): Promise<string> {
+  return await new Promise<string>((resolve) => {
+    const unsubscribe = session.subscribe((event) => {
+      if (event.type === "permission_requested") {
+        unsubscribe();
+        resolve(event.request.id);
+      }
+    });
+  });
+}
+
+async function verifyCursorSubagentsScenario(
+  command: [string, ...string[]],
+  cwd: string,
+): Promise<void> {
+  const client = new CursorACPAgentClient({ logger: createTestLogger(), command });
+
+  // 1. Verify live subagents + nested subagent + child permission + canStopRuntime veto.
+  const session = await client.createSession({ provider: "acp", cwd });
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+
+  try {
+    expect(await session.canStopRuntime?.()).toBe(true);
+
+    const permissionPromise = waitForPermissionRequestId(session);
+    const turnPromise = session.run("run-subagents");
+
+    // Wait for the child's permission request; while it's pending the subagent is running.
+    const permissionId = await permissionPromise;
+    expect(await session.canStopRuntime?.()).toBe(false);
+
+    // Verify the negotiated capability was confirmed by the fake Cursor agent in subagent metadata.
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "provider_subagent",
+        event: expect.objectContaining({
+          type: "upsert",
+          id: "sub-1",
+          status: "running",
+          title: "explore",
+          description: "Inspect codebase",
+          subtitle: "explore · claude-4.6-sonnet",
+          toolCallId: "parent-task-1",
+          parentSubagentId: null,
+        }),
+      }),
+    );
+
+    // Child permission request should resolve the child's tool snapshot.
+    const permEvent = events.find((event) => event.type === "permission_requested");
+    expect(permEvent?.type === "permission_requested" && permEvent.request.title).toContain(
+      "Web fetch",
+    );
+
+    await session.respondToPermission(permissionId, { behavior: "allow" });
+    await turnPromise;
+
+    // Parent timeline must NOT contain child tool calls or child assistant messages.
+    const parentTimeline = events
+      .filter((event) => event.type === "timeline")
+      .map((event) => event.item);
+    expect(
+      parentTimeline.some(
+        (item) => item.type === "assistant_message" && item.text.includes("Child output"),
+      ),
+    ).toBe(false);
+    expect(
+      parentTimeline.some(
+        (item) => item.type === "assistant_message" && item.text.includes("Parent summary"),
+      ),
+    ).toBe(true);
+
+    // Child timeline and nested grandchild lifecycle must be routed to provider_subagent events.
+    const subagentEvents = events
+      .filter((event) => event.type === "provider_subagent")
+      .map((event) => event.event);
+    expect(subagentEvents).toContainEqual(
+      expect.objectContaining({
+        type: "timeline",
+        id: "sub-1",
+        item: expect.objectContaining({ type: "reasoning", text: "Checking files" }),
+      }),
+    );
+    expect(subagentEvents).toContainEqual(
+      expect.objectContaining({
+        type: "timeline",
+        id: "sub-1",
+        item: expect.objectContaining({ type: "assistant_message", text: "Child output" }),
+      }),
+    );
+    const nestedSpawn = subagentEvents.find(
+      (event) =>
+        event.type === "upsert" && event.id === "sub-nested-1" && event.status === "running",
+    );
+    expect(nestedSpawn).toEqual({
+      type: "upsert",
+      id: "sub-nested-1",
+      parentSubagentId: "sub-1",
+      title: "shell",
+      status: "running",
+    });
+    const nestedModelOnlySpawn = subagentEvents.find(
+      (event) =>
+        event.type === "upsert" && event.id === "sub-nested-2" && event.status === "running",
+    );
+    expect(nestedModelOnlySpawn).toEqual({
+      type: "upsert",
+      id: "sub-nested-2",
+      parentSubagentId: "sub-1",
+      title: "shell",
+      subtitle: "gpt-5.4",
+      status: "running",
+    });
+    expect(subagentEvents).toContainEqual(
+      expect.objectContaining({
+        type: "upsert",
+        id: "sub-nested-1",
+        status: "canceled",
+      }),
+    );
+    expect(subagentEvents).toContainEqual(
+      expect.objectContaining({
+        type: "upsert",
+        id: "sub-nested-2",
+        status: "completed",
+      }),
+    );
+    expect(subagentEvents).toContainEqual(
+      expect.objectContaining({
+        type: "upsert",
+        id: "sub-1",
+        status: "completed",
+      }),
+    );
+    expect(await session.canStopRuntime?.()).toBe(true);
+  } finally {
+    await session.close();
+  }
+
+  // 2. Verify historical subagent replay during session/load surfaces via streamHistory().
+  const resumed = await client.resumeSession(
+    { provider: "acp", sessionId: "session-with-history", metadata: { cwd } },
+    { cwd },
+  );
+  try {
+    const replayed: AgentStreamEvent[] = [];
+    for await (const event of resumed.streamHistory()) {
+      replayed.push(event);
+    }
+    expect(replayed).toContainEqual(
+      expect.objectContaining({
+        type: "provider_subagent",
+        event: expect.objectContaining({
+          type: "upsert",
+          id: "hist-sub-1",
+          title: "shell",
+          description: "Run tests",
+          status: "running",
+        }),
+      }),
+    );
+    expect(replayed).toContainEqual(
+      expect.objectContaining({
+        type: "provider_subagent",
+        event: expect.objectContaining({
+          type: "upsert",
+          id: "hist-sub-1",
+          status: "completed",
+        }),
+      }),
+    );
+    expect(await resumed.canStopRuntime?.()).toBe(true);
+  } finally {
+    await resumed.close();
+  }
+
+  // 3. Verify unexpected process exit cancels running subagents and their running tool calls.
+  const crashSession = await client.createSession({ provider: "acp", cwd });
+  const crashEvents: AgentStreamEvent[] = [];
+  crashSession.subscribe((event) => crashEvents.push(event));
+  try {
+    await expect(crashSession.run("crash-with-subagent")).rejects.toThrow();
+    expect(crashEvents).toContainEqual(
+      expect.objectContaining({
+        type: "provider_subagent",
+        event: expect.objectContaining({
+          type: "timeline",
+          id: "crash-sub-1",
+          item: expect.objectContaining({
+            type: "tool_call",
+            callId: "crash-tool-1",
+            status: "canceled",
+          }),
+        }),
+      }),
+    );
+    expect(crashEvents).toContainEqual(
+      expect.objectContaining({
+        type: "provider_subagent",
+        event: expect.objectContaining({
+          type: "upsert",
+          id: "crash-sub-1",
+          status: "canceled",
+        }),
+      }),
+    );
+    expect(await crashSession.canStopRuntime?.()).toBe(true);
+  } finally {
+    await crashSession.close();
+  }
+}
+
 async function withFakeACPAgent(
   run: (command: [string, ...string[]], cwd: string) => Promise<void>,
+  script: string = fakeACPAgentScript,
 ): Promise<void> {
   const testDir = await mkdtemp(path.join(tmpdir(), "paseo-cursor-usage-"));
   try {
     const scriptPath = path.join(testDir, "fake-acp-agent.cjs");
-    await writeFile(scriptPath, fakeACPAgentScript, "utf8");
+    await writeFile(scriptPath, script, "utf8");
     await run([process.execPath, scriptPath], testDir);
   } finally {
     await rm(testDir, { recursive: true, force: true });
   }
 }
+
+const cursorPersistenceFakeACPAgentScript = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+function write(message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+}
+rl.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    write({
+      id: message.id,
+      result: {
+        protocolVersion: message.params?.protocolVersion ?? 1,
+        agentCapabilities: { loadSession: true },
+      },
+    });
+  } else if (message.method === "session/new") {
+    write({ id: message.id, result: { sessionId: "session-1" } });
+  } else if (message.method === "session/load") {
+    const sid = message.params?.sessionId;
+    if (sid === "missing-sess") {
+      write({
+        id: message.id,
+        error: { code: -32602, message: "Invalid params", data: { message: 'Session "missing-sess" not found' } },
+      });
+    } else if (sid === "other-invalid-params") {
+      write({
+        id: message.id,
+        error: { code: -32602, message: "Invalid params", data: { message: "Unknown model config option: reasoning" } },
+      });
+    } else {
+      write({ id: message.id, result: {} });
+    }
+  } else if (message.method === "session/prompt") {
+    const text = (message.params?.prompt || []).map((block) => block.text || "").join("\\n");
+    if (text.includes("fail-first-turn")) {
+      write({
+        id: message.id,
+        error: { code: -32000, message: "backend unavailable" },
+      });
+    } else {
+      write({
+        method: "session/update",
+        params: {
+          sessionId: message.params?.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+        },
+      });
+      write({ id: message.id, result: { stopReason: "end_turn" } });
+    }
+  } else if (message.id !== undefined) {
+    write({ id: message.id, result: {} });
+  }
+});
+`;
+
+const cursorSubagentsFakeACPAgentScript = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+let subagentsNegotiated = false;
+let pendingPromptId = null;
+function write(message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+}
+rl.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    const meta = message.params?.clientCapabilities?._meta;
+    subagentsNegotiated = Boolean(meta && meta.subagents === true && meta.parameterizedModelPicker === true);
+    write({
+      id: message.id,
+      result: {
+        protocolVersion: message.params?.protocolVersion ?? 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: subagentsNegotiated ? { subagents: {} } : {},
+        },
+      },
+    });
+  } else if (message.method === "session/new") {
+    write({ id: message.id, result: { sessionId: "session-sub" } });
+  } else if (message.method === "session/load") {
+    const sid = message.params?.sessionId;
+    write({
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Hi" } },
+      },
+    });
+    if (subagentsNegotiated) {
+      write({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "subagent_spawned",
+            subagentSessionId: "hist-sub-1",
+            name: "shell",
+            task: "Run tests",
+            capabilities: {},
+            _meta: { cursor: { toolCallId: "replay-0-0", agentId: "hist-sub-1" } },
+          },
+        },
+      });
+      write({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "subagent_state_update",
+            subagentSessionId: "hist-sub-1",
+            state: "completed",
+            _meta: { cursor: { toolCallId: "replay-0-0", agentId: "hist-sub-1" } },
+          },
+        },
+      });
+    }
+    write({ id: message.id, result: {} });
+  } else if (message.method === "session/prompt") {
+    const sid = message.params?.sessionId;
+    const text = (message.params?.prompt || []).map((block) => block.text || "").join("\\n");
+    if (!subagentsNegotiated) {
+      write({ id: message.id, error: { code: -32000, message: "subagents capability not negotiated" } });
+      return;
+    }
+    if (text.includes("crash-with-subagent")) {
+      write({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "subagent_spawned",
+            subagentSessionId: "crash-sub-1",
+            name: "explore",
+            task: "Crash test",
+            capabilities: {},
+          },
+        },
+      });
+      write({
+        method: "session/update",
+        params: {
+          sessionId: "crash-sub-1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "crash-tool-1",
+            title: "Run long command",
+            kind: "execute",
+            status: "in_progress",
+          },
+        },
+      });
+      setTimeout(() => process.exit(1), 20);
+      return;
+    }
+    pendingPromptId = message.id;
+    write({
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "subagent_spawned",
+          subagentSessionId: "sub-1",
+          name: "explore",
+          task: "Inspect codebase",
+          capabilities: {},
+          _meta: {
+            cursor: {
+              toolCallId: "parent-task-1",
+              agentId: "sub-1",
+              model: "claude-4.6-sonnet",
+            },
+          },
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking files" } },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "child-fetch-1",
+          title: "Web fetch https://example.com",
+          kind: "fetch",
+          status: "pending",
+        },
+      },
+    });
+    write({
+      id: 9001,
+      method: "session/request_permission",
+      params: {
+        sessionId: "sub-1",
+        toolCall: {
+          toolCallId: "child-fetch-1",
+          title: "Web fetch https://example.com",
+          kind: "fetch",
+          status: "pending",
+        },
+        options: [
+          { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+        ],
+      },
+    });
+  } else if (message.id === 9001 && !message.method) {
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "child-fetch-1",
+          status: "completed",
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: {
+          sessionUpdate: "subagent_spawned",
+          subagentSessionId: "sub-nested-1",
+          name: "shell",
+          task: "",
+          capabilities: {},
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: {
+          sessionUpdate: "subagent_state_update",
+          subagentSessionId: "sub-nested-1",
+          state: "disconnected",
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: {
+          sessionUpdate: "subagent_spawned",
+          subagentSessionId: "sub-nested-2",
+          name: "shell",
+          task: "",
+          capabilities: {},
+          _meta: { cursor: { model: "gpt-5.4" } },
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: {
+          sessionUpdate: "subagent_state_update",
+          subagentSessionId: "sub-nested-2",
+          state: "completed",
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "sub-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Child output" } },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "session-sub",
+        update: {
+          sessionUpdate: "subagent_state_update",
+          subagentSessionId: "sub-1",
+          state: "completed",
+          _meta: { cursor: { toolCallId: "parent-task-1", agentId: "sub-1" } },
+        },
+      },
+    });
+    write({
+      method: "session/update",
+      params: {
+        sessionId: "session-sub",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Parent summary" } },
+      },
+    });
+    write({ id: pendingPromptId, result: { stopReason: "end_turn" } });
+    pendingPromptId = null;
+  } else if (message.id !== undefined) {
+    write({ id: message.id, result: {} });
+  }
+});
+`;
 
 const fakeACPAgentScript = `
 const readline = require("node:readline");

@@ -120,6 +120,11 @@ import {
   resolveDefaultAgentCreateConfig,
 } from "../create-agent-mode.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
+import { MissingProviderSessionError } from "../missing-provider-session-error.js";
+import type {
+  ProviderSubagentInputEvent,
+  ProviderSubagentStatus,
+} from "../provider-subagents/store.js";
 import { StaleProviderSessionError } from "../stale-provider-session-error.js";
 import { composeAgentSystemPrompt } from "../system-prompt.js";
 import {
@@ -145,6 +150,11 @@ import {
 import { withTimeout } from "../../../utils/promise-timeout.js";
 
 const ACP_AUTO_ACCEPT_FEATURE_ID = "auto_accept";
+// Draft ACP subagent lifecycle updates (`subagent_spawned`, `subagent_state_update`) are sent
+// over `session/update` by providers such as Cursor CLI, but `@agentclientprotocol/sdk` validates
+// `session/update` against a closed union. Rewriting only those notifications to an internal
+// extension notification method preserves wire ordering while bypassing the SDK union rejection.
+const ACP_INTERNAL_SUBAGENT_UPDATE_METHOD = "_paseo/acp/subagent_update";
 
 function assertChildWithPipes(
   child: ChildProcess,
@@ -262,6 +272,23 @@ function toACPRequestError(error: unknown): Error {
   return new ACPRequestError(error);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isACPSessionNotFoundError(error: unknown, sessionId: string): error is ACPRequestError {
+  if (!(error instanceof ACPRequestError)) {
+    return false;
+  }
+  if (error.code !== -32602 && error.code !== -32002) {
+    return false;
+  }
+  const escaped = escapeRegExp(sessionId);
+  return new RegExp(`\\bsession\\s+["']?${escaped}["']?\\s+not\\s+found\\b`, "i").test(
+    error.message,
+  );
+}
+
 function resolveTerminalCommand(
   command: string,
   args?: string[],
@@ -369,6 +396,62 @@ function summarizeMalformedACPStdoutError(error: unknown): { type: string; messa
   };
 }
 
+function isACPSubagentSessionUpdateType(
+  value: unknown,
+): value is "subagent_spawned" | "subagent_state_update" {
+  return value === "subagent_spawned" || value === "subagent_state_update";
+}
+
+function readTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function mapACPSubagentState(state: unknown): ProviderSubagentStatus | undefined {
+  switch (state) {
+    case "running":
+      return "running";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "cancelled":
+    case "canceled":
+    case "disconnected":
+      return "canceled";
+    default:
+      return undefined;
+  }
+}
+
+function readACPSubagentMeta(update: Record<string, unknown>): {
+  toolCallId?: string;
+  model?: string;
+} {
+  const meta = isRecord(update._meta) ? update._meta : undefined;
+  const cursor = meta && isRecord(meta.cursor) ? meta.cursor : undefined;
+  const toolCallId = readTrimmedString(cursor?.toolCallId) ?? readTrimmedString(update.toolCallId);
+  const model = readTrimmedString(cursor?.model) ?? readTrimmedString(update.model);
+  return {
+    ...(toolCallId !== undefined ? { toolCallId } : {}),
+    ...(model !== undefined ? { model } : {}),
+  };
+}
+
+function buildACPSubagentSubtitle(
+  title: string | undefined,
+  description: string | undefined,
+  model: string | undefined,
+): string | undefined {
+  // Without a task description, the subagent track promotes `title` to the primary label;
+  // omit `title` from `subtitle` so the same text is not repeated on both lines.
+  const parts = [description !== undefined ? title : undefined, model].filter(
+    (part): part is string => part !== undefined,
+  );
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 function normalizeACPIncomingMessage(message: AnyMessage): AnyMessage {
   if (
     "id" in message &&
@@ -385,6 +468,19 @@ function normalizeACPIncomingMessage(message: AnyMessage): AnyMessage {
         id: numericId,
       } as AnyMessage;
     }
+  }
+  if (
+    !("id" in message) &&
+    "method" in message &&
+    message.method === "session/update" &&
+    isRecord(message.params) &&
+    isRecord(message.params.update) &&
+    isACPSubagentSessionUpdateType(message.params.update.sessionUpdate)
+  ) {
+    return {
+      ...message,
+      method: ACP_INTERNAL_SUBAGENT_UPDATE_METHOD,
+    } as AnyMessage;
   }
   return message;
 }
@@ -523,6 +619,7 @@ interface ACPAgentClientOptions {
   extensionCommandsParser?: ACPExtensionCommandsParser;
   waitForInitialCommands?: boolean;
   initialCommandsWaitTimeoutMs?: number;
+  deferPersistenceUntilFirstTurn?: boolean;
   interruptGraceMs?: number;
   interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
@@ -564,6 +661,7 @@ interface ACPAgentSessionOptions {
   wrap?: AgentLaunchContext["wrap"];
   waitForInitialCommands?: boolean;
   initialCommandsWaitTimeoutMs?: number;
+  deferPersistenceUntilFirstTurn?: boolean;
   interruptGraceMs?: number;
   interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
@@ -680,8 +778,21 @@ interface PendingPermission {
   resolve: (response: RequestPermissionResponse) => void;
   reject: (error: Error) => void;
   turnId: string | null;
+  sessionId: string;
   toolCallId: string;
 }
+
+interface ACPSubagentState {
+  id: string;
+  parentSubagentId: string | null;
+  status: ProviderSubagentStatus;
+  toolCalls: Map<string, ACPToolSnapshot>;
+  fallbackAssistantMessageId: string | null;
+}
+
+type EarlyACPIncomingUpdate =
+  | { kind: "session"; params: SessionNotification }
+  | { kind: "subagent"; params: Record<string, unknown> };
 
 interface PendingUserMessage {
   text: string;
@@ -1113,6 +1224,7 @@ export class ACPAgentClient implements AgentClient {
   ) => Promise<void>;
   private readonly waitForInitialCommands: boolean;
   private readonly initialCommandsWaitTimeoutMs: number;
+  private readonly deferPersistenceUntilFirstTurn: boolean;
   private readonly interruptGraceMs?: number;
   private readonly interruptKillGraceMs?: number;
   private readonly extensionCommandsParser?: ACPExtensionCommandsParser;
@@ -1146,6 +1258,7 @@ export class ACPAgentClient implements AgentClient {
     this.thinkingOptionWriter = options.thinkingOptionWriter;
     this.waitForInitialCommands = options.waitForInitialCommands ?? false;
     this.initialCommandsWaitTimeoutMs = options.initialCommandsWaitTimeoutMs ?? 1500;
+    this.deferPersistenceUntilFirstTurn = options.deferPersistenceUntilFirstTurn ?? false;
     this.interruptGraceMs = options.interruptGraceMs;
     this.interruptKillGraceMs = options.interruptKillGraceMs;
     this.extensionCommandsParser = options.extensionCommandsParser;
@@ -1191,6 +1304,7 @@ export class ACPAgentClient implements AgentClient {
         extensionCommandsParser: this.extensionCommandsParser,
         waitForInitialCommands: this.waitForInitialCommands,
         initialCommandsWaitTimeoutMs: this.initialCommandsWaitTimeoutMs,
+        deferPersistenceUntilFirstTurn: this.deferPersistenceUntilFirstTurn,
         interruptGraceMs: this.interruptGraceMs,
         interruptKillGraceMs: this.interruptKillGraceMs,
         terminateProcess: this.terminateProcess,
@@ -1255,6 +1369,7 @@ export class ACPAgentClient implements AgentClient {
       extensionCommandsParser: this.extensionCommandsParser,
       waitForInitialCommands: this.waitForInitialCommands,
       initialCommandsWaitTimeoutMs: this.initialCommandsWaitTimeoutMs,
+      deferPersistenceUntilFirstTurn: this.deferPersistenceUntilFirstTurn,
       interruptGraceMs: this.interruptGraceMs,
       interruptKillGraceMs: this.interruptKillGraceMs,
       terminateProcess: this.terminateProcess,
@@ -1822,6 +1937,7 @@ export class ACPAgentClient implements AgentClient {
       async sessionUpdate(params): Promise<void> {
         await onSessionUpdate?.(params);
       },
+      async extNotification(): Promise<void> {},
       async readTextFile(params: ReadTextFileRequest) {
         const content = await fs.readFile(params.path, "utf8");
         return { content };
@@ -2061,8 +2177,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private pendingUserMessage: PendingUserMessage | null = null;
   private submittedUserMessageTurnId: string | null = null;
   private readonly toolCalls = new Map<string, ACPToolSnapshot>();
+  private readonly subagents = new Map<string, ACPSubagentState>();
   private readonly terminalEntries = new Map<string, TerminalEntry>();
   private readonly persistedHistory: AgentTimelineItem[] = [];
+  private readonly persistedProviderSubagentEvents: Extract<
+    AgentStreamEvent,
+    { type: "provider_subagent" }
+  >[] = [];
   private readonly initialHandle?: AgentPersistenceHandle;
   private readonly resumePurpose: AgentResumePurpose;
 
@@ -2078,7 +2199,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private connection: ClientSideConnection | null = null;
   private agentCapabilities: ACPAgentCapabilities | null = null;
   private sessionId: string | null = null;
-  private readonly earlySessionUpdates: SessionNotification[] = [];
+  private readonly deferPersistenceUntilFirstTurn: boolean;
+  // Providers like Cursor CLI create their session DB lazily on the first turn. Until a turn
+  // settles (or the session was loaded from disk), reporting sessionId as resumable causes idle
+  // cleanup or restarts to close a session that session/load will later reject as not found.
+  private savedSessionId: string | null = null;
+  private readonly earlyIncomingUpdates: EarlyACPIncomingUpdate[] = [];
   private currentMode: string | null = null;
   private availableModes: AgentMode[];
   private sessionModeState: SessionStateResponse["modes"] = null;
@@ -2166,6 +2292,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.currentTitle = config.title ?? null;
     this.waitForInitialCommands = options.waitForInitialCommands ?? false;
     this.initialCommandsWaitTimeoutMs = options.initialCommandsWaitTimeoutMs ?? 1500;
+    this.deferPersistenceUntilFirstTurn = options.deferPersistenceUntilFirstTurn ?? false;
     this.extensionCommandsParser = options.extensionCommandsParser;
   }
 
@@ -2206,10 +2333,15 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         }),
       );
       this.sessionId = response.sessionId;
+      this.savedSessionId = this.deferPersistenceUntilFirstTurn ? null : response.sessionId;
       this.bootstrapThreadEventPending = true;
       this.applySessionState(response);
-      for (const update of this.earlySessionUpdates.splice(0)) {
-        await this.sessionUpdate(update);
+      for (const update of this.earlyIncomingUpdates.splice(0)) {
+        if (update.kind === "session") {
+          await this.sessionUpdate(update.params);
+        } else {
+          this.handleSubagentNotification(update.params);
+        }
       }
       await this.applyConfiguredOverrides();
     } catch (error) {
@@ -2236,12 +2368,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       this.connection = spawned.connection;
       this.agentCapabilities = spawned.initialize.agentCapabilities ?? null;
       this.sessionId = handle.sessionId;
+      this.savedSessionId = handle.sessionId;
       this.bootstrapThreadEventPending = true;
 
       const sessionCapabilities = this.agentCapabilities?.sessionCapabilities;
       if (this.agentCapabilities?.loadSession) {
         this.replayingHistory = true;
-        const response = await this.runACPRequest(() =>
+        const response = await this.runACPResumeRequest(handle.sessionId, () =>
           this.connection!.loadSession({
             sessionId: handle.sessionId,
             cwd: this.config.cwd,
@@ -2250,10 +2383,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         );
         this.deliverTranslatedEvents(this.flushPendingUserMessage());
         this.replayingHistory = false;
-        this.historyPending = this.persistedHistory.length > 0;
+        // Historical subagents replayed during session/load are not live tasks in the newly spawned process.
+        this.subagents.clear();
+        this.historyPending =
+          this.persistedHistory.length > 0 || this.persistedProviderSubagentEvents.length > 0;
         this.applySessionState(response);
       } else if (sessionCapabilities?.resume) {
-        const response = await this.runACPRequest(() =>
+        const response = await this.runACPResumeRequest(handle.sessionId, () =>
           this.connection!.unstable_resumeSession({
             sessionId: handle.sessionId,
             cwd: this.config.cwd,
@@ -2426,6 +2562,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       return;
     }
     this.synthesizeCanceledToolCalls();
+    this.cancelRunningSubagents();
     const error = describeACPDisconnect(child);
     this.finishTurn({
       type: "turn_failed",
@@ -2438,11 +2575,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   subscribe(callback: (event: AgentStreamEvent) => void): () => void {
     this.subscribers.add(callback);
-    if (this.sessionId) {
+    const sessionId = this.persistedSessionId();
+    if (sessionId) {
       callback({
         type: "thread_started",
         provider: this.provider,
-        sessionId: this.sessionId,
+        sessionId,
       });
     }
     return () => {
@@ -2451,15 +2589,21 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
-    if (!this.historyPending || this.persistedHistory.length === 0) {
+    if (
+      !this.historyPending ||
+      (this.persistedHistory.length === 0 && this.persistedProviderSubagentEvents.length === 0)
+    ) {
       return;
     }
     const history = [...this.persistedHistory];
+    const subagentEvents = [...this.persistedProviderSubagentEvents];
     this.persistedHistory.length = 0;
+    this.persistedProviderSubagentEvents.length = 0;
     this.historyPending = false;
     for (const item of history) {
       yield { type: "timeline", provider: this.provider, item };
     }
+    yield* subagentEvents;
   }
 
   async getRuntimeInfo(): Promise<AgentRuntimeInfo> {
@@ -3045,8 +3189,27 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     }
   }
 
-  describePersistence(): AgentPersistenceHandle | null {
+  private persistedSessionId(): string | null {
     if (!this.sessionId) {
+      return null;
+    }
+    if (!this.deferPersistenceUntilFirstTurn) {
+      return this.sessionId;
+    }
+    return this.savedSessionId === this.sessionId ? this.sessionId : null;
+  }
+
+  private markSessionPersisted(): void {
+    if (!this.sessionId || this.savedSessionId === this.sessionId) {
+      return;
+    }
+    this.savedSessionId = this.sessionId;
+    this.emitBootstrapThreadEvent();
+  }
+
+  describePersistence(): AgentPersistenceHandle | null {
+    const sessionId = this.persistedSessionId();
+    if (!sessionId) {
       return null;
     }
     const {
@@ -3056,13 +3219,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       ...persistedConfig
     } = this.config;
     const instructionReceipt =
-      this.instructionReceipt?.sessionId === this.sessionId
-        ? { ...this.instructionReceipt }
-        : undefined;
+      this.instructionReceipt?.sessionId === sessionId ? { ...this.instructionReceipt } : undefined;
     return {
       provider: this.provider,
-      sessionId: this.sessionId,
-      nativeHandle: this.sessionId,
+      sessionId,
+      nativeHandle: sessionId,
       metadata: {
         ...persistedConfig,
         title: this.currentTitle,
@@ -3132,6 +3293,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       this.connection = null;
       this.retiredAfterInterrupt = true;
       this.synthesizeCanceledToolCalls();
+      this.cancelRunningSubagents();
       this.toolCalls.clear();
     } finally {
       this.retiringForInterrupt = false;
@@ -3223,6 +3385,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       this.activeForegroundTurnId === null &&
       this.pendingPermissions.size === 0 &&
       this.pendingUserMessage === null &&
+      !this.hasRunningSubagents() &&
       !Array.from(this.terminalEntries.values()).some((terminal) => terminal.running)
     );
   }
@@ -3294,8 +3457,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     // Match Zed acp.rs:3189-3220 when Paseo is not handling the request locally.
     const requestId = randomUUID();
+    const subagentToolSnapshot =
+      params.sessionId !== this.sessionId
+        ? this.subagents.get(params.sessionId)?.toolCalls.get(params.toolCall.toolCallId)
+        : undefined;
     let toolSnapshot =
+      subagentToolSnapshot ??
       this.toolCalls.get(params.toolCall.toolCallId) ??
+      this.findSubagentToolSnapshot(params.toolCall.toolCallId) ??
       mergeToolSnapshot(params.toolCall.toolCallId, params.toolCall);
     if (this.toolSnapshotTransformer) {
       toolSnapshot = this.toolSnapshotTransformer(toolSnapshot);
@@ -3309,6 +3478,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         resolve,
         reject,
         turnId: this.activeForegroundTurnId,
+        sessionId: params.sessionId,
         toolCallId: params.toolCall.toolCallId,
       });
     });
@@ -3333,10 +3503,35 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       "provider.acp.raw_event",
     );
     if (!this.sessionId) {
-      this.earlySessionUpdates.push(params);
+      this.earlyIncomingUpdates.push({ kind: "session", params });
       return;
     }
+
+    const rawUpdate = params.update as unknown;
+    if (isRecord(rawUpdate) && isACPSubagentSessionUpdateType(rawUpdate.sessionUpdate)) {
+      this.handleSubagentLifecycleUpdate(params.sessionId, rawUpdate);
+      return;
+    }
+
     if (params.sessionId !== this.sessionId) {
+      const subagent = this.subagents.get(params.sessionId);
+      if (!subagent) {
+        return;
+      }
+      const events = this.translateSubagentSessionUpdate(subagent, params.update);
+      this.logger.trace(
+        {
+          agentId: this.agentId,
+          provider: this.provider,
+          sessionId: this.sessionId,
+          subagentSessionId: subagent.id,
+          turnId: this.activeForegroundTurnId ?? undefined,
+          rawEvent: params,
+          events,
+        },
+        "provider.acp.parsed_event",
+      );
+      this.deliverTranslatedEvents(events);
       return;
     }
 
@@ -3360,6 +3555,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       for (const event of events) {
         if (event.type === "timeline") {
           this.persistedHistory.push(event.item);
+        } else if (event.type === "provider_subagent") {
+          this.persistedProviderSubagentEvents.push(event);
         }
       }
       return;
@@ -3381,6 +3578,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       },
       "provider.acp.extension_notification",
     );
+
+    if (method === ACP_INTERNAL_SUBAGENT_UPDATE_METHOD) {
+      this.handleSubagentNotification(params);
+      return;
+    }
 
     const parsedCommands = this.extensionCommandsParser?.(method, params);
     if (parsedCommands) {
@@ -3585,6 +3787,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         { pid: child.pid, code, signal, idle: !this.activeForegroundTurnId },
         "ACP agent process exited unexpectedly",
       );
+      this.cancelRunningSubagents();
       if (this.activeForegroundTurnId) {
         this.synthesizeCanceledToolCalls();
         this.finishTurn({
@@ -3629,6 +3832,17 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       return await request();
     } catch (error) {
       throw toACPRequestError(error);
+    }
+  }
+
+  private async runACPResumeRequest<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
+    try {
+      return await this.runACPRequest(request);
+    } catch (error) {
+      if (isACPSessionNotFoundError(error, sessionId)) {
+        throw new MissingProviderSessionError(sessionId, error.message, { cause: error });
+      }
+      throw error;
     }
   }
 
@@ -4140,6 +4354,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   private handlePromptResponse(response: PromptResponse, turnId: string): void {
     this.commitPendingInstructionReceipt(turnId);
+    this.markSessionPersisted();
     this.currentTurnUsage = mapACPUsage(response.usage) ?? this.currentTurnUsage;
 
     switch (response.stopReason) {
@@ -4219,7 +4434,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private runtimeInfo(): AgentRuntimeInfo {
     return {
       provider: this.provider,
-      sessionId: this.sessionId,
+      sessionId: this.persistedSessionId(),
       model: this.currentModel,
       thinkingOptionId: this.thinkingOptionId,
       modeId: this.currentMode,
@@ -4279,14 +4494,15 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   private emitBootstrapThreadEvent(): void {
-    if (!this.bootstrapThreadEventPending || !this.sessionId) {
+    const sessionId = this.persistedSessionId();
+    if (!this.bootstrapThreadEventPending || !sessionId) {
       return;
     }
     this.bootstrapThreadEventPending = false;
     this.pushEvent({
       type: "thread_started",
       provider: this.provider,
-      sessionId: this.sessionId,
+      sessionId,
     });
   }
 
@@ -4302,6 +4518,280 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           }),
         );
       }
+    }
+  }
+
+  private hasRunningSubagents(): boolean {
+    for (const subagent of this.subagents.values()) {
+      if (subagent.status === "running") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private findSubagentToolSnapshot(toolCallId: string): ACPToolSnapshot | undefined {
+    for (const subagent of this.subagents.values()) {
+      const snapshot = subagent.toolCalls.get(toolCallId);
+      if (snapshot) {
+        return snapshot;
+      }
+    }
+    return undefined;
+  }
+
+  private wrapSubagentTimeline(subagentId: string, item: AgentTimelineItem): AgentStreamEvent {
+    return {
+      type: "provider_subagent",
+      provider: this.provider,
+      event: {
+        type: "timeline",
+        id: subagentId,
+        item,
+      },
+    };
+  }
+
+  private handleSubagentNotification(params: Record<string, unknown>): void {
+    if (!this.sessionId) {
+      this.earlyIncomingUpdates.push({ kind: "subagent", params });
+      return;
+    }
+    const parentSessionId = typeof params.sessionId === "string" ? params.sessionId : null;
+    const update = isRecord(params.update) ? params.update : null;
+    if (!parentSessionId || !update || !isACPSubagentSessionUpdateType(update.sessionUpdate)) {
+      return;
+    }
+    this.handleSubagentLifecycleUpdate(parentSessionId, update);
+  }
+
+  private handleSubagentLifecycleUpdate(
+    parentSessionId: string,
+    update: Record<string, unknown>,
+  ): void {
+    const subagentSessionId = readTrimmedString(update.subagentSessionId);
+    if (!subagentSessionId) {
+      return;
+    }
+
+    if (update.sessionUpdate === "subagent_spawned") {
+      this.handleSubagentSpawned(parentSessionId, subagentSessionId, update);
+      return;
+    }
+    this.handleSubagentStateUpdate(parentSessionId, subagentSessionId, update);
+  }
+
+  private handleSubagentSpawned(
+    parentSessionId: string,
+    subagentSessionId: string,
+    update: Record<string, unknown>,
+  ): void {
+    if (parentSessionId !== this.sessionId && !this.subagents.has(parentSessionId)) {
+      return;
+    }
+    const parentSubagentId = parentSessionId === this.sessionId ? null : parentSessionId;
+    const existing = this.subagents.get(subagentSessionId);
+    this.subagents.set(subagentSessionId, {
+      id: subagentSessionId,
+      parentSubagentId,
+      status: "running",
+      toolCalls: existing?.toolCalls ?? new Map(),
+      fallbackAssistantMessageId: null,
+    });
+
+    const title = readTrimmedString(update.name);
+    const description = readTrimmedString(update.task);
+    const { toolCallId, model } = readACPSubagentMeta(update);
+    const subtitle = buildACPSubagentSubtitle(title, description, model);
+    const event: ProviderSubagentInputEvent = {
+      type: "upsert",
+      id: subagentSessionId,
+      status: "running",
+      parentSubagentId,
+      ...(title !== undefined ? { title } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(subtitle !== undefined ? { subtitle } : {}),
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+    };
+    this.deliverTranslatedEvents([
+      {
+        type: "provider_subagent",
+        provider: this.provider,
+        event,
+      },
+    ]);
+  }
+
+  private handleSubagentStateUpdate(
+    parentSessionId: string,
+    subagentSessionId: string,
+    update: Record<string, unknown>,
+  ): void {
+    if (
+      parentSessionId !== this.sessionId &&
+      !this.subagents.has(parentSessionId) &&
+      !this.subagents.has(subagentSessionId)
+    ) {
+      return;
+    }
+    const status = mapACPSubagentState(update.state);
+    if (!status) {
+      return;
+    }
+
+    const { toolCallId } = readACPSubagentMeta(update);
+    const events: AgentStreamEvent[] = [];
+    const existing = this.subagents.get(subagentSessionId);
+    if (existing) {
+      existing.status = status;
+      if (status !== "running") {
+        this.cancelPendingPermissions(
+          (pending) =>
+            pending.sessionId === existing.id || existing.toolCalls.has(pending.toolCallId),
+        );
+        if (status === "canceled" || status === "failed") {
+          events.push(...this.collectCanceledSubagentToolCallEvents(existing));
+        }
+        existing.toolCalls.clear();
+        existing.fallbackAssistantMessageId = null;
+      }
+    }
+
+    events.push({
+      type: "provider_subagent",
+      provider: this.provider,
+      event: {
+        type: "upsert",
+        id: subagentSessionId,
+        status,
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
+      },
+    });
+    this.deliverTranslatedEvents(events);
+  }
+
+  private translateSubagentSessionUpdate(
+    subagent: ACPSubagentState,
+    update: SessionUpdate,
+  ): AgentStreamEvent[] {
+    switch (update.sessionUpdate) {
+      case "agent_message_chunk": {
+        const text = contentBlockToText(update.content);
+        if (!text) return [];
+        let messageId: string;
+        if (update.messageId) {
+          subagent.fallbackAssistantMessageId = null;
+          messageId = update.messageId;
+        } else {
+          subagent.fallbackAssistantMessageId ??= randomUUID();
+          messageId = subagent.fallbackAssistantMessageId;
+        }
+        return [
+          this.wrapSubagentTimeline(subagent.id, {
+            type: "assistant_message",
+            text,
+            messageId,
+          }),
+        ];
+      }
+      case "agent_thought_chunk": {
+        subagent.fallbackAssistantMessageId = null;
+        const text = contentBlockToText(update.content);
+        return text ? [this.wrapSubagentTimeline(subagent.id, { type: "reasoning", text })] : [];
+      }
+      case "tool_call":
+        subagent.fallbackAssistantMessageId = null;
+        return this.handleSubagentToolCallUpdate(subagent, update.toolCallId, update, undefined);
+      case "tool_call_update":
+        return this.handleSubagentToolCallUpdate(
+          subagent,
+          update.toolCallId,
+          update,
+          subagent.toolCalls.get(update.toolCallId),
+        );
+      case "plan":
+        subagent.fallbackAssistantMessageId = null;
+        return [this.wrapSubagentTimeline(subagent.id, mapPlanToTimeline(update))];
+      case "user_message_chunk": {
+        subagent.fallbackAssistantMessageId = null;
+        const text = contentBlockToText(update.content);
+        if (!text.trim()) return [];
+        return [
+          this.wrapSubagentTimeline(subagent.id, {
+            type: "user_message",
+            text,
+            ...(update.messageId ? { messageId: update.messageId } : {}),
+          }),
+        ];
+      }
+      default:
+        return [];
+    }
+  }
+
+  private handleSubagentToolCallUpdate(
+    subagent: ACPSubagentState,
+    toolCallId: string,
+    update: ToolCall | ToolCallUpdate,
+    previous: ACPToolSnapshot | undefined,
+  ): AgentStreamEvent[] {
+    let snapshot = mergeToolSnapshot(toolCallId, update, previous);
+    if (this.toolSnapshotTransformer) {
+      snapshot = this.toolSnapshotTransformer(snapshot);
+    }
+    subagent.toolCalls.set(toolCallId, snapshot);
+    if (update.status === "completed" || update.status === "failed") {
+      this.cancelPendingPermissions((pending) => pending.toolCallId === toolCallId);
+    }
+    return [
+      this.wrapSubagentTimeline(
+        subagent.id,
+        mapToolSnapshotToTimeline(snapshot, this.terminalEntries),
+      ),
+    ];
+  }
+
+  private collectCanceledSubagentToolCallEvents(subagent: ACPSubagentState): AgentStreamEvent[] {
+    const events: AgentStreamEvent[] = [];
+    for (const snapshot of subagent.toolCalls.values()) {
+      const mapped = mapToolSnapshotToTimeline(snapshot, this.terminalEntries);
+      if (mapped.status === "running") {
+        events.push(
+          this.wrapSubagentTimeline(subagent.id, {
+            ...mapped,
+            status: "canceled",
+            error: null,
+          }),
+        );
+      }
+    }
+    return events;
+  }
+
+  private cancelRunningSubagents(): void {
+    for (const subagent of this.subagents.values()) {
+      if (subagent.status !== "running") {
+        continue;
+      }
+      subagent.status = "canceled";
+      this.cancelPendingPermissions(
+        (pending) =>
+          pending.sessionId === subagent.id || subagent.toolCalls.has(pending.toolCallId),
+      );
+      for (const event of this.collectCanceledSubagentToolCallEvents(subagent)) {
+        this.pushEvent(event);
+      }
+      subagent.toolCalls.clear();
+      subagent.fallbackAssistantMessageId = null;
+      this.pushEvent({
+        type: "provider_subagent",
+        provider: this.provider,
+        event: {
+          type: "upsert",
+          id: subagent.id,
+          status: "canceled",
+        },
+      });
     }
   }
 

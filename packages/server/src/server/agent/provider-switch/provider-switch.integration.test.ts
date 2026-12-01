@@ -7,7 +7,8 @@ import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { AgentManager, AgentProviderSwitchStartError } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
-import { startAgentRun } from "../agent-prompt.js";
+import { MissingProviderSessionError } from "../missing-provider-session-error.js";
+import { AgentTurnBusyError, startAgentRun } from "../agent-prompt.js";
 import {
   createStoredAgentTimeline,
   TimelineRewindSegmentBoundaryError,
@@ -48,6 +49,7 @@ class FakeSession implements AgentSession {
   readonly fileRewindCalls: string[] = [];
   interruptCalls = 0;
   closed = false;
+  pendingWakeup = false;
   private listeners = new Set<(event: AgentStreamEvent) => void>();
   private persistence: AgentPersistenceHandle | null;
   private turnCount = 0;
@@ -84,6 +86,10 @@ class FakeSession implements AgentSession {
 
   emit(event: AgentStreamEvent): void {
     for (const listener of this.listeners) listener(event);
+  }
+
+  hasPendingWakeup(): boolean {
+    return this.pendingWakeup;
   }
 
   subscribe(listener: (event: AgentStreamEvent) => void): () => void {
@@ -195,6 +201,7 @@ class FakeClient implements AgentClient {
   resumeCalls = 0;
   available = true;
   failNextCreate: Error | null = null;
+  failResume?: (handle: AgentPersistenceHandle) => Error | null;
   initialPersistenceNull = false;
   persistAfterFirstTurn = false;
   echoBeforeStartResolves = false;
@@ -237,6 +244,10 @@ class FakeClient implements AgentClient {
 
   async resumeSession(handle: AgentPersistenceHandle): Promise<AgentSession> {
     this.resumeCalls += 1;
+    const resumeError = this.failResume?.(handle);
+    if (resumeError) {
+      throw resumeError;
+    }
     const session = new FakeSession({
       id: handle.sessionId,
       provider: this.provider,
@@ -854,6 +865,261 @@ describe("AgentManager provider switching", () => {
     expect(renderProviderPromptText(rolledFallback.handoffPrompt!)).toContain(
       "<chat-history-summary>",
     );
+  });
+
+  it("keeps unpersisted prompt-less rollovers out of idle cleanup and preserves metadata across reopen", async () => {
+    const { cwd, manager, storage, logger, codex } = createHarness();
+    codex.initialPersistenceNull = true;
+    codex.persistAfterFirstTurn = true;
+
+    const created = await manager.createAgent(
+      { provider: "codex", cwd, title: "Long running work" },
+      randomUUID(),
+      {},
+    );
+    await runAndWaitIdle(manager, created.id, "Turn before rollover", "msg-1");
+    await manager.flush();
+    const beforeRollover = await storage.get(created.id);
+    expect(beforeRollover?.lastUserMessageAt).not.toBeNull();
+    expect(beforeRollover?.persistence?.sessionId).toBe("codex-late-codex-sess-1");
+
+    const rolled = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      allowSameProvider: true,
+    });
+    expect(rolled.handoffPrompt).toBeNull();
+    expect(rolled.agent.persistence ?? null).toBeNull();
+
+    // Idle runtime cleanup sees no persisted sessionId and skips collecting the live runtime.
+    const candidates = manager.getRuntimeCleanupCandidates();
+    expect(candidates).toEqual([expect.objectContaining({ agentId: created.id, sessionId: null })]);
+
+    // Simulate a daemon restart while the rolled-over segment still has persistence === null.
+    await manager.closeAgent(created.id);
+    await manager.flush();
+    const reopened = await ensureAgentLoaded(created.id, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+    });
+    expect(reopened.lastUserMessageAt?.toISOString()).toBe(beforeRollover?.lastUserMessageAt);
+    const storedAfterReopen = await storage.get(created.id);
+    expect(storedAfterReopen?.title).toBe("Long running work");
+    expect(storedAfterReopen?.lastUserMessageAt).toBe(beforeRollover?.lastUserMessageAt);
+    expect(storedAfterReopen?.previousSessions).toEqual([
+      expect.objectContaining({ provider: "codex", sessionId: "codex-late-codex-sess-1" }),
+    ]);
+
+    // Turn 1 after reopen injects pre-rollover handoff and materializes persistence.
+    await runAndWaitIdle(manager, created.id, "Continue after restart", "msg-2");
+    const rendered = renderProviderPromptText(codex.createdSessions[2]!.receivedPrompts[0]!.prompt);
+    expect(rendered).toContain("<chat-history-summary>");
+    expect(rendered).toContain("Turn before rollover");
+    expect(rendered).toContain("Continue after restart");
+    expect((await storage.get(created.id))?.persistence?.sessionId).toBe("codex-late-codex-sess-3");
+  });
+
+  it("self-heals a wedged empty-segment persistence handle on MissingProviderSessionError and keeps handoff", async () => {
+    const { cwd, manager, storage, logger, codex } = createHarness();
+
+    const created = await manager.createAgent(
+      { provider: "codex", cwd, title: "Wedged rollover session" },
+      randomUUID(),
+      {},
+    );
+    await runAndWaitIdle(manager, created.id, "Important pre-rollover context", "msg-1");
+
+    // Roll over while provider prematurely reported a session handle that never wrote store.db.
+    const rolled = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      allowSameProvider: true,
+    });
+    const staleSessionId = rolled.agent.persistence?.sessionId;
+    expect(staleSessionId).toBe("codex-sess-2");
+    await manager.closeAgent(created.id);
+    await manager.flush();
+
+    // Provider rejects session/load for the unmaterialized session, and newly opened sessions
+    // defer persistence until turn 1.
+    codex.initialPersistenceNull = true;
+    codex.persistAfterFirstTurn = true;
+    codex.failResume = (handle) =>
+      handle.sessionId === staleSessionId
+        ? new MissingProviderSessionError(
+            handle.sessionId,
+            `Invalid params: Session "${handle.sessionId}" not found`,
+          )
+        : null;
+
+    const recovered = await ensureAgentLoaded(created.id, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+    });
+    expect(recovered.provider).toBe("codex");
+    expect(recovered.persistence ?? null).toBeNull();
+    await manager.flush();
+    const repairedRecord = await storage.get(created.id);
+    expect(repairedRecord?.persistence ?? null).toBeNull();
+    expect(repairedRecord?.title).toBe("Wedged rollover session");
+    expect(repairedRecord?.previousSessions).toEqual([
+      expect.objectContaining({ provider: "codex", sessionId: "codex-sess-1" }),
+    ]);
+
+    // Next turn receives pre-rollover handoff and persists the fresh session.
+    await runAndWaitIdle(manager, created.id, "Resume work", "msg-2");
+    const rendered = renderProviderPromptText(codex.createdSessions[2]!.receivedPrompts[0]!.prompt);
+    expect(rendered).toContain("<chat-history-summary>");
+    expect(rendered).toContain("Important pre-rollover context");
+    expect(rendered).toContain("Resume work");
+    expect((await storage.get(created.id))?.persistence?.sessionId).toBe("codex-late-codex-sess-3");
+  });
+
+  it("self-heals a brand-new 0-turn agent on MissingProviderSessionError, but refuses to replace a non-empty or history-load session", async () => {
+    const { cwd, manager, storage, logger, codex } = createHarness();
+
+    // 1. Brand-new 0-turn agent with missing provider session recovers safely.
+    const emptyAgent = await manager.createAgent({ provider: "codex", cwd }, randomUUID(), {});
+    const emptySessionId = emptyAgent.persistence!.sessionId;
+    await manager.closeAgent(emptyAgent.id);
+    await manager.flush();
+
+    codex.failResume = (handle) =>
+      new MissingProviderSessionError(
+        handle.sessionId,
+        `Invalid params: Session "${handle.sessionId}" not found`,
+      );
+
+    // History-only load must NOT fabricate a blank session.
+    await expect(
+      ensureAgentLoaded(emptyAgent.id, {
+        agentManager: manager,
+        agentStorage: storage,
+        purpose: "history",
+        logger,
+      }),
+    ).rejects.toThrow(`Session "${emptySessionId}" not found`);
+
+    const recoveredEmpty = await ensureAgentLoaded(emptyAgent.id, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+    });
+    expect(recoveredEmpty.id).toBe(emptyAgent.id);
+
+    // 2. Active segment with real conversation MUST fail loudly instead of silently resetting.
+    codex.failResume = undefined;
+    const activeAgent = await manager.createAgent({ provider: "codex", cwd }, randomUUID(), {});
+    await runAndWaitIdle(manager, activeAgent.id, "Real user turn", "msg-real");
+    const realSessionId = activeAgent.persistence!.sessionId;
+    await manager.closeAgent(activeAgent.id);
+    await manager.flush();
+
+    codex.failResume = (handle) =>
+      handle.sessionId === realSessionId
+        ? new MissingProviderSessionError(
+            handle.sessionId,
+            `Invalid params: Session "${handle.sessionId}" not found`,
+          )
+        : null;
+
+    await expect(
+      ensureAgentLoaded(activeAgent.id, {
+        agentManager: manager,
+        agentStorage: storage,
+        logger,
+      }),
+    ).rejects.toThrow(`Session "${realSessionId}" not found`);
+  });
+
+  it("blocks provider switch and rollover while subagents, provider background work, or wakeups are active, but allows daemon watches", async () => {
+    const { cwd, manager, codex } = createHarness();
+    const created = await manager.createAgent({ provider: "codex", cwd }, randomUUID(), {});
+    await runAndWaitIdle(manager, created.id, "Start background tasks", "msg-bg-1");
+    const liveSession = codex.createdSessions[0]!;
+
+    // 1. Running provider subagent blocks switch/rollover until terminal.
+    liveSession.emit({
+      type: "provider_subagent",
+      provider: "codex",
+      event: { type: "upsert", id: "sub-1", title: "worker", status: "running" },
+    });
+    await manager.flush();
+
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        allowSameProvider: true,
+      }),
+    ).rejects.toThrow(AgentTurnBusyError);
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        allowSameProvider: true,
+      }),
+    ).rejects.toThrow("has running subagents");
+
+    liveSession.emit({
+      type: "provider_subagent",
+      provider: "codex",
+      event: { type: "upsert", id: "sub-1", status: "completed" },
+    });
+    await manager.flush();
+
+    // 2. Active provider background work (e.g. background shell) blocks switch/rollover AND idle cleanup.
+    liveSession.emit({
+      type: "background_work",
+      provider: "codex",
+      items: [{ id: "shell-1", kind: "shell", description: "cargo test" }],
+    });
+    await manager.flush();
+
+    expect(manager.getRuntimeCleanupCandidates()[0]?.isEligible()).toBe(false);
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        allowSameProvider: true,
+      }),
+    ).rejects.toThrow("has active background work");
+
+    liveSession.emit({
+      type: "background_work",
+      provider: "codex",
+      items: [],
+    });
+    await manager.flush();
+
+    // 3. Pending wakeup blocks switch/rollover AND idle cleanup.
+    liveSession.pendingWakeup = true;
+    expect(manager.getRuntimeCleanupCandidates()[0]?.isEligible()).toBe(false);
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        allowSameProvider: true,
+      }),
+    ).rejects.toThrow("has active background work");
+    liveSession.pendingWakeup = false;
+
+    // 4. Daemon-owned background work (heartbeat / change-request watch) outlives provider sessions
+    // and must NOT block provider switch or rollover.
+    manager.setDaemonBackgroundWork({
+      agentId: created.id,
+      namespace: "heartbeat",
+      id: "hb-1",
+      kind: "heartbeat",
+      countsAsRunning: false,
+      description: "Periodic check",
+      startedAt: new Date().toISOString(),
+      stop: async () => {},
+    });
+    expect(manager.getRuntimeCleanupCandidates()[0]?.isEligible()).toBe(true);
+
+    const rolled = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      allowSameProvider: true,
+    });
+    expect(rolled.agent.id).toBe(created.id);
+    expect(liveSession.closed).toBe(true);
   });
 });
 

@@ -30,6 +30,7 @@ interface GenericACPAgentClientOptions {
   configFeatureOptions?: ACPConfigFeatureOption[];
   extensionCommandsParser?: ACPExtensionCommandsParser;
   catalogModelResolver?: ACPCatalogModelResolver;
+  deferPersistenceUntilFirstTurn?: boolean;
   now?: () => number;
 }
 
@@ -57,6 +58,7 @@ export class GenericACPAgentClient extends ACPAgentClient {
       configFeatureOptions: options.configFeatureOptions,
       extensionCommandsParser: options.extensionCommandsParser,
       catalogModelResolver: options.catalogModelResolver,
+      deferPersistenceUntilFirstTurn: options.deferPersistenceUntilFirstTurn,
       now: options.now,
     });
 
