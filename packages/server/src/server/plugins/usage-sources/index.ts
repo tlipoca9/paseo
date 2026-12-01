@@ -135,6 +135,10 @@ export class UsageSourceRegistry {
     this.sources.set(source.id, source);
   }
 
+  getRegisteredSourceIds(): readonly string[] {
+    return [...this.sources.keys()];
+  }
+
   unregister(id: string): void {
     const prefix = `${id}:`;
     this.sources.delete(id);
@@ -540,26 +544,7 @@ export class UsageSourceRegistry {
   // COMPAT(providerUsageList): added in v0.1.98, remove after 2027-03-26.
   async listLegacyUsage(): Promise<{ fetchedAt: string; providers: ProviderUsage[] }> {
     const reports = await this.listReports();
-    return {
-      fetchedAt: reports.length
-        ? reports.reduce(
-            (oldest, entry) => (entry.fetchedAt < oldest ? entry.fetchedAt : oldest),
-            reports[0]!.fetchedAt,
-          )
-        : new Date(this.now()).toISOString(),
-      providers: reports.map((entry) => ({
-        providerId: entry.sourceId,
-        displayName: entry.account.label
-          ? `${entry.sourceLabel} (${entry.account.label})`
-          : entry.sourceLabel,
-        status: entry.report.status,
-        planLabel: entry.report.status === "available" ? (entry.report.planLabel ?? null) : null,
-        windows: entry.report.status === "available" ? entry.report.windows : [],
-        balances: entry.report.status === "available" ? (entry.report.balances ?? []) : [],
-        details: entry.report.status === "available" ? (entry.report.details ?? []) : [],
-        error: legacyError(entry.report, this.now()),
-      })),
-    };
+    return formatLegacyUsage(reports, this.now());
   }
 
   private fetchId(id: string, known: KnownReport, forceRefresh = false): Promise<UsageReportEntry> {
@@ -685,6 +670,35 @@ function legacyProblem(problem: UsageProblem, now: number): string {
   else if (elapsed >= 3_600_000) ago = `${Math.floor(elapsed / 3_600_000)}h ago`;
   else if (elapsed >= 60_000) ago = `${Math.floor(elapsed / 60_000)}m ago`;
   return `Login expired ${ago}. ${remedy}`;
+}
+
+// COMPAT(providerUsageList): added in v0.1.98, remove after 2027-03-26.
+export function formatLegacyUsage(
+  reports: readonly UsageReportEntry[],
+  now: number,
+): { fetchedAt: string; providers: ProviderUsage[] } {
+  const first = reports[0];
+  let oldest = first ? first.fetchedAt : new Date(now).toISOString();
+  for (const entry of reports) {
+    if (entry.fetchedAt < oldest) {
+      oldest = entry.fetchedAt;
+    }
+  }
+  return {
+    fetchedAt: oldest,
+    providers: reports.map((entry) => ({
+      providerId: entry.sourceId,
+      displayName: entry.account.label
+        ? `${entry.sourceLabel} (${entry.account.label})`
+        : entry.sourceLabel,
+      status: entry.report.status,
+      planLabel: entry.report.status === "available" ? (entry.report.planLabel ?? null) : null,
+      windows: entry.report.status === "available" ? entry.report.windows : [],
+      balances: entry.report.status === "available" ? (entry.report.balances ?? []) : [],
+      details: entry.report.status === "available" ? (entry.report.details ?? []) : [],
+      error: legacyError(entry.report, now),
+    })),
+  };
 }
 
 // COMPAT(providerUsageList): added in v0.1.98, remove after 2027-03-26.

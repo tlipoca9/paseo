@@ -21,9 +21,10 @@ import type {
   PluginTurnFinishDecision,
   PluginTurnFinishOutcome,
 } from "@getpaseo/plugin/server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { stat } from "node:fs/promises";
+import { ProviderCatalogCache, type ProviderCatalogSwrKey } from "./provider-catalog-cache.js";
 import {
   AGENT_LIFECYCLE_STATUSES,
   type AgentLifecycleStatus,
@@ -543,11 +544,18 @@ export interface CreateAgentOptions {
   background?: boolean;
 }
 
+export interface ProviderCatalogIdentity {
+  providerVersion?: string;
+  configFingerprint?: string;
+}
+
 export interface AgentManagerOptions {
   pluginLifecycle?: PluginLifecycle;
   /** An internal workspace makes every agent created inside it internal. */
   clients?: ProviderClientMap;
   providerDefinitions?: ProviderEnabledMap;
+  catalogCache?: ProviderCatalogCache;
+  getProviderCatalogIdentity?: (provider: AgentProvider) => ProviderCatalogIdentity;
   idFactory?: () => string;
   registry?: AgentStorage;
   onAgentAttention?: AgentAttentionCallback;
@@ -1412,6 +1420,8 @@ export class AgentManager {
     { token: string; promise: Promise<void>; resolve: () => void; onRelease?: () => void }
   >();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
+  private readonly attentionMutationTails = new Map<string, Promise<void>>();
+  private readonly attentionState = new Map<string, { epoch: number; attention: AttentionState }>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly pendingSubmittedPrompts = new Map<
     string,
@@ -1429,6 +1439,9 @@ export class AgentManager {
   private readonly resolvePaseoToolPolicy: (
     provider: AgentProvider,
   ) => ProviderPaseoToolsPolicy | undefined;
+  private catalogCache!: ProviderCatalogCache;
+  private getProviderCatalogIdentity!: (provider: AgentProvider) => ProviderCatalogIdentity;
+  private providerRegistryInitialized = false;
   private appendSystemPrompt: string;
   private onAgentAttention?: AgentAttentionCallback;
   private onAgentArchived?: AgentArchivedCallback;
@@ -1453,6 +1466,7 @@ export class AgentManager {
     this.resolvePaseoToolPolicy = options.resolvePaseoToolPolicy ?? (() => undefined);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
+    this.configureCatalogCache(options);
     this.rescueTimeouts = {
       reloadSessionCloseMs:
         options.rescueTimeouts?.reloadSessionCloseMs ?? RELOAD_SESSION_CLOSE_TIMEOUT_MS,
@@ -1484,6 +1498,11 @@ export class AgentManager {
     this.hasActiveVoiceTools = options.hasActiveVoiceTools ?? (() => false);
   }
 
+  private configureCatalogCache(options: AgentManagerOptions): void {
+    this.catalogCache = options.catalogCache ?? new ProviderCatalogCache(null, this.logger);
+    this.getProviderCatalogIdentity = options.getProviderCatalogIdentity ?? (() => ({}));
+  }
+
   registerClient(provider: AgentProvider, client: AgentClient): void {
     this.clients.set(provider, client);
   }
@@ -1493,6 +1512,12 @@ export class AgentManager {
     clients: ProviderClientMap;
     retiredProviders?: readonly AgentProvider[];
   }): void {
+    const affectedProviders = new Set<AgentProvider>([
+      ...this.clients.keys(),
+      ...Object.keys(input.clients),
+      ...this.providerDefinitions.keys(),
+      ...Object.keys(input.providerDefinitions),
+    ]);
     this.providerEnabled.clear();
     this.providerDefinitions.clear();
     for (const [provider, definition] of Object.entries(input.providerDefinitions)) {
@@ -1509,7 +1534,15 @@ export class AgentManager {
       }
     }
 
+    if (this.providerRegistryInitialized) {
+      for (const provider of affectedProviders) {
+        this.catalogCache.invalidateProviderSwr(provider);
+      }
+    }
+    this.providerRegistryInitialized = true;
+
     for (const provider of input.retiredProviders ?? []) {
+      this.catalogCache.deleteProvider(provider);
       for (const agent of this.agents.values()) {
         if (agent.provider !== provider) continue;
         void this.closeAgent(agent.id).catch((error) => {
@@ -2011,10 +2044,94 @@ export class AgentManager {
   }
 
   async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
-    const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
+    const normalizedConfig = await this.normalizeConfig(config, {
+      resolveDefaultModel: false,
+      purpose: "history",
+    });
     const client = this.requireClient(normalizedConfig.provider);
-    if (!normalizedConfig.model) {
+    if (!normalizedConfig.model && !client.listCommands) {
       return [];
+    }
+    const swrKey = this.buildCatalogSwrKey(normalizedConfig);
+    const cached = await this.catalogCache.readCommands(swrKey, () =>
+      this.probeDraftCommands(client, normalizedConfig),
+    );
+    return cached.value;
+  }
+
+  async listLiveAgentCommands(agent: LiveManagedAgent): Promise<AgentSlashCommand[]> {
+    if (!agent.session.listCommands) {
+      throw new Error(`Provider '${agent.provider}' does not support listing commands`);
+    }
+    const swrKey = this.buildCatalogSwrKey(agent.config, {
+      cwdOverride: agent.cwd,
+      effectiveOptions: agent.effectiveOptions,
+    });
+    const cached = await this.catalogCache.readCommands(swrKey, () => {
+      const listCommands = agent.session.listCommands;
+      if (!listCommands) {
+        return Promise.resolve([]);
+      }
+      return listCommands.call(agent.session);
+    });
+    return cached.value;
+  }
+
+  async listDraftControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
+    const normalizedConfig = await this.normalizeConfig(config, {
+      resolveDefaultModel: false,
+      purpose: "history",
+    });
+    const client = this.requireClient(normalizedConfig.provider);
+    const options = this.effectiveOptionsFor(
+      normalizedConfig.provider,
+      normalizedConfig.providerOptions,
+    );
+    if (!normalizedConfig.model && !client.listControls) {
+      return { controls: [], options };
+    }
+    const swrKey = this.buildCatalogSwrKey(normalizedConfig, { effectiveOptions: options });
+    const cached = await this.catalogCache.readControls(
+      swrKey,
+      () => this.probeDraftControls(client, normalizedConfig, options),
+      { fallbackOptions: options },
+    );
+    return cached.value;
+  }
+
+  private buildCatalogSwrKey(
+    config: AgentSessionConfig,
+    overrides?: { cwdOverride?: string; effectiveOptions?: ProviderOptions },
+  ): ProviderCatalogSwrKey {
+    const identity = this.getProviderCatalogIdentity(config.provider);
+    const effectiveOptions =
+      overrides?.effectiveOptions ??
+      this.effectiveOptionsFor(config.provider, config.providerOptions);
+    const configFingerprint = createHash("sha256")
+      .update(
+        canonicalJsonForFingerprint({
+          providerConfigFingerprint: identity.configFingerprint ?? null,
+          model: config.model ?? null,
+          modeId: config.modeId ?? null,
+          thinkingOptionId: config.thinkingOptionId ?? null,
+          effectiveOptions,
+        }),
+      )
+      .digest("hex");
+    return {
+      provider: config.provider,
+      cwd: overrides?.cwdOverride ? resolve(overrides.cwdOverride) : config.cwd,
+      providerVersion: identity.providerVersion ?? null,
+      configFingerprint,
+    };
+  }
+
+  private async probeDraftCommands(
+    client: AgentClient,
+    normalizedConfig: AgentSessionConfig,
+  ): Promise<AgentSlashCommand[]> {
+    if (normalizedConfig.cwd) {
+      await assertUsableWorkingDirectory(normalizedConfig.cwd);
     }
     const available = await client.isAvailable();
     if (!available) {
@@ -2047,15 +2164,13 @@ export class AgentManager {
     }
   }
 
-  async listDraftControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
-    const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
-    const client = this.requireClient(normalizedConfig.provider);
-    const options = this.effectiveOptionsFor(
-      normalizedConfig.provider,
-      normalizedConfig.providerOptions,
-    );
-    if (!normalizedConfig.model && !client.listControls) {
-      return { controls: [], options };
+  private async probeDraftControls(
+    client: AgentClient,
+    normalizedConfig: AgentSessionConfig,
+    options: ProviderOptions,
+  ): Promise<AgentDraftControls> {
+    if (normalizedConfig.cwd) {
+      await assertUsableWorkingDirectory(normalizedConfig.cwd);
     }
     const available = await client.isAvailable();
     if (!available) {
@@ -2455,6 +2570,7 @@ export class AgentManager {
     // have read the record before a queued archive or restore completed. Residency is
     // settled before the config is prepared, because a history load reads an archived
     // agent whose working directory may be gone.
+    const attentionEpochAtStart = this.getAttentionEpoch(resolvedAgentId);
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
     const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
     const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
@@ -2512,6 +2628,7 @@ export class AgentManager {
             sessionMetrics: record.sessionMetrics,
           }
         : {}),
+      attentionEpoch: attentionEpochAtStart,
       workspaceId,
       launchEnv,
       persistence:
@@ -3391,7 +3508,8 @@ export class AgentManager {
     const preservedLastUsage = existing.lastUsage;
     const preservedSessionMetrics = existing.sessionMetrics;
     const preservedLastError = existing.lastError;
-    const preservedAttention = existing.attention;
+    const attentionEpochAtStart = this.getAttentionEpoch(agentId);
+    const preservedAttention = resolveInitialAttention(existing.attention);
     const handle = existing.persistence;
     const provider = handle?.provider ?? existing.provider;
     const client = this.requireClient(provider);
@@ -3440,6 +3558,12 @@ export class AgentManager {
       await this.cancelRunningProviderSubagents(agentId);
       this.clearProviderBackgroundWork(agentId);
       closedExisting = await this.prepareAgentForClosure(existing, "agent reloaded");
+      await this.awaitPendingAttentionMutations(agentId);
+      closedExisting.attention = this.reconcileAttention(
+        agentId,
+        closedExisting.attention,
+        attentionEpochAtStart,
+      );
       await this.persistSnapshot(closedExisting);
       this.assertAcceptingAgentRegistrations();
 
@@ -3469,6 +3593,7 @@ export class AgentManager {
         sessionMetrics: preservedSessionMetrics,
         lastError: preservedLastError,
         attention: preservedAttention,
+        attentionEpoch: attentionEpochAtStart,
         restoring: true,
       });
       return settleRewind
@@ -3476,6 +3601,11 @@ export class AgentManager {
         : registered.then((agent) => ({ agent, rewind: "none" as const }));
     } catch (error) {
       if (closedExisting) {
+        closedExisting.attention = this.reconcileAttention(
+          agentId,
+          closedExisting.attention,
+          attentionEpochAtStart,
+        );
         this.emitClosedAgent(closedExisting, { persist: false });
       } else if (this.agents.get(agentId) === existing) {
         existing.lifecycle = "error";
@@ -3716,6 +3846,7 @@ export class AgentManager {
       agent.pendingPermissions.size === 0 &&
       agent.inFlightPermissionResponses.size === 0 &&
       (this.collectingRuntimes.has(agent.id) || !this.lifecycleMutationTails.has(agent.id)) &&
+      !this.attentionMutationTails.has(agent.id) &&
       !this.foregroundMutationTails.has(agent.id) &&
       !this.replacementMutationTails.has(agent.id) &&
       !this.sessionEventTails.has(agent.id) &&
@@ -3749,6 +3880,7 @@ export class AgentManager {
     options?: { emitState?: boolean },
   ): Promise<ManagedAgentClosed | null> {
     const agent = this.requireAgent(agentId);
+    const attentionEpochAtStart = this.getAttentionEpoch(agentId);
     this.logger.trace(
       {
         agentId,
@@ -3772,6 +3904,12 @@ export class AgentManager {
     // close() drops the session's subscribers before the provider could report an empty list.
     this.clearProviderBackgroundWork(agentId);
     const closedAgent = await this.prepareAgentForClosure(agent, "agent closed");
+    await this.awaitPendingAttentionMutations(agentId);
+    closedAgent.attention = this.reconcileAttention(
+      agentId,
+      closedAgent.attention,
+      attentionEpochAtStart,
+    );
 
     let persistError: unknown;
     try {
@@ -4434,10 +4572,10 @@ export class AgentManager {
   }
 
   async clearAgentAttention(agentId: string): Promise<void> {
-    return this.runLifecycleMutation(agentId, () => this.clearAgentAttentionUnlocked(agentId));
+    return this.runAttentionMutation(agentId, () => this.clearAgentAttentionInLane(agentId));
   }
 
-  private async clearAgentAttentionUnlocked(agentId: string): Promise<void> {
+  private async clearAgentAttentionInLane(agentId: string): Promise<void> {
     const agent = this.agents.get(agentId);
     if (agent) {
       if (agent.attention.requiresAttention) {
@@ -4445,29 +4583,43 @@ export class AgentManager {
           return;
         }
         agent.attention = { requiresAttention: false };
-        await this.persistSnapshot(agent);
+        this.recordAttentionState(agentId, agent.attention);
+        if (this.registry) {
+          const cleared = await this.registry.clearAttention(agentId);
+          if (cleared) {
+            this.trackBackgroundTask(
+              cleared.persisted.catch((err) => {
+                this.logger.error({ err, agentId }, "Failed to persist cleared agent attention");
+              }),
+            );
+          } else {
+            this.enqueueBackgroundPersist(agent);
+          }
+        }
         this.emitState(agent, { persist: false });
       }
       return;
     }
 
     const registry = this.requireRegistry();
-    const record = await registry.get(agentId);
-    if (!record || record.internal || record.archivedAt || record.requiresAttention !== true) {
+    const cleared = await registry.clearAttention(agentId);
+    if (!cleared) {
       return;
     }
-    const nextRecord: StoredAgentRecord = {
-      ...record,
-      updatedAt: this.nextStoredUpdatedAt(record),
-      requiresAttention: false,
-      attentionReason: null,
-      attentionTimestamp: null,
-    };
-    await registry.upsert(nextRecord);
-    this.dispatchStoredAgentState(nextRecord);
+    this.recordAttentionState(agentId, { requiresAttention: false });
+    this.trackBackgroundTask(
+      cleared.persisted.catch((err) => {
+        this.logger.error({ err, agentId }, "Failed to persist cleared agent attention");
+      }),
+    );
+    this.dispatchStoredAgentState(cleared.record);
   }
 
   async markAgentUnread(agentId: string): Promise<void> {
+    return this.runAttentionMutation(agentId, () => this.markAgentUnreadInLane(agentId));
+  }
+
+  private async markAgentUnreadInLane(agentId: string): Promise<void> {
     const liveAgent = this.agents.get(agentId);
     if (liveAgent) {
       const attentionReason = unreadAttentionReason(liveAgent.lifecycle);
@@ -4482,6 +4634,7 @@ export class AgentManager {
         attentionReason,
         attentionTimestamp: new Date(),
       };
+      this.recordAttentionState(agentId, liveAgent.attention);
       await this.persistSnapshot(liveAgent);
       this.emitState(liveAgent, { persist: false });
       return;
@@ -4503,8 +4656,63 @@ export class AgentManager {
       attentionReason,
       attentionTimestamp: updatedAt,
     };
+    this.recordAttentionState(agentId, {
+      requiresAttention: true,
+      attentionReason,
+      attentionTimestamp: new Date(updatedAt),
+    });
     await registry.upsert(nextRecord);
     this.dispatchStoredAgentState(nextRecord);
+  }
+
+  private runAttentionMutation<T>(agentId: string, mutation: () => Promise<T>): Promise<T> {
+    const previous = this.attentionMutationTails.get(agentId) ?? Promise.resolve();
+    const result = previous.catch(() => undefined).then(mutation);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.attentionMutationTails.set(agentId, tail);
+    void tail.finally(() => {
+      if (this.attentionMutationTails.get(agentId) === tail) {
+        this.attentionMutationTails.delete(agentId);
+      }
+    });
+    return result;
+  }
+
+  private async awaitPendingAttentionMutations(agentId: string): Promise<void> {
+    let pending = this.attentionMutationTails.get(agentId);
+    while (pending) {
+      await pending;
+      const next = this.attentionMutationTails.get(agentId);
+      pending = next === pending ? undefined : next;
+    }
+  }
+
+  private getAttentionEpoch(agentId: string): number {
+    return this.attentionState.get(agentId)?.epoch ?? 0;
+  }
+
+  private recordAttentionState(agentId: string, attention: AttentionState): number {
+    const epoch = this.getAttentionEpoch(agentId) + 1;
+    this.attentionState.set(agentId, {
+      epoch,
+      attention: resolveInitialAttention(attention),
+    });
+    return epoch;
+  }
+
+  private reconcileAttention(
+    agentId: string,
+    fallback: AttentionState,
+    observedEpoch: number,
+  ): AttentionState {
+    const latest = this.attentionState.get(agentId);
+    if (latest && latest.epoch > observedEpoch) {
+      return resolveInitialAttention(latest.attention);
+    }
+    return resolveInitialAttention(fallback);
   }
 
   async archiveSnapshot(agentId: string, archivedAt: string): Promise<StoredAgentRecord> {
@@ -5200,6 +5408,7 @@ export class AgentManager {
       agent.activeForegroundTurnId = turnId;
       this.openActiveTurn(agent, turnId, turnStartedAt);
       agent.attention = { requiresAttention: false };
+      this.recordAttentionState(agent.id, agent.attention);
       agent.lifecycle = "running";
       this.touchUpdatedAt(agent);
       // AgentManager owns the accepted-turn boundary. Publish liveness before the canonical
@@ -6453,6 +6662,7 @@ export class AgentManager {
       sessionMetrics?: AgentMetric[];
       lastError?: string;
       attention?: AttentionState;
+      attentionEpoch?: number;
       /**
        * Bringing a known agent back, rather than starting a new one. Its timestamps and
        * attention come from what was already recorded, and installing the session is not
@@ -6500,6 +6710,22 @@ export class AgentManager {
         options,
       });
 
+      await this.awaitPendingAttentionMutations(resolvedAgentId);
+      const baseAttention = resolveInitialAttention(options.attention);
+      const reconciledAttention =
+        options.attentionEpoch !== undefined
+          ? this.reconcileAttention(resolvedAgentId, baseAttention, options.attentionEpoch)
+          : baseAttention;
+      const registerOptions = {
+        ...options,
+        attention: reconciledAttention,
+        ...(timelineInit.kind === "imported" &&
+        timelineInit.sessionMetrics !== undefined &&
+        options.sessionMetrics === undefined
+          ? { sessionMetrics: timelineInit.sessionMetrics }
+          : {}),
+      };
+
       const managed = this.buildManagedAgentForRegister({
         resolvedAgentId,
         session,
@@ -6510,12 +6736,7 @@ export class AgentManager {
         }),
         now,
         background: options?.background === true,
-        options:
-          timelineInit.kind === "imported" &&
-          timelineInit.sessionMetrics !== undefined &&
-          options.sessionMetrics === undefined
-            ? { ...options, sessionMetrics: timelineInit.sessionMetrics }
-            : options,
+        options: registerOptions,
       });
 
       this.assertAcceptingAgentRegistrations();
@@ -6865,6 +7086,7 @@ export class AgentManager {
 
   private async discardRetainedAgentState(agentId: string): Promise<void> {
     const removed = await this.providerSubagents.deleteParent(agentId);
+    this.attentionState.delete(agentId);
     this.discardRuntimeState(agentId);
     for (const event of removed) this.publishProviderSubagent(event);
   }
@@ -8071,6 +8293,7 @@ export class AgentManager {
     // turn the agent starts on its own, such as a reaction to background output, notify again.
     if (agent.attention.requiresAttention && agent.attention.attentionReason === "error") {
       agent.attention = { requiresAttention: false };
+      this.recordAttentionState(agent.id, agent.attention);
     }
     agent.lifecycle = "running";
     this.emitState(agent);
@@ -8524,6 +8747,7 @@ export class AgentManager {
         attentionReason: "finished",
         attentionTimestamp: new Date(),
       };
+      this.recordAttentionState(agent.id, agent.attention);
       this.broadcastAgentAttention(agent, "finished");
     }
   }
@@ -8543,6 +8767,7 @@ export class AgentManager {
       attentionReason: "error",
       attentionTimestamp: new Date(),
     };
+    this.recordAttentionState(agent.id, agent.attention);
     this.broadcastAgentAttention(agent, "error");
   }
 
@@ -8593,12 +8818,17 @@ export class AgentManager {
     this.agentStreamCoalescer.flushAll();
     // Drain tasks, including tasks spawned while awaiting.
     while (
+      this.attentionMutationTails.size > 0 ||
       this.backgroundTasks.size > 0 ||
       (options.includeAgentRegistrations && this.agentRegistrationTasks.size > 0)
     ) {
       const pending = options.includeAgentRegistrations
-        ? [...this.backgroundTasks, ...this.agentRegistrationTasks]
-        : [...this.backgroundTasks];
+        ? [
+            ...this.attentionMutationTails.values(),
+            ...this.backgroundTasks,
+            ...this.agentRegistrationTasks,
+          ]
+        : [...this.attentionMutationTails.values(), ...this.backgroundTasks];
       await Promise.allSettled(pending);
     }
   }
@@ -9178,4 +9408,14 @@ function withTurnMetrics(params: {
     : (agent.runtimeInfo?.model ?? agent.config.model);
   const metrics = withModelMetric(sanitizeAgentMetrics(reported), model);
   return metrics.length === 0 ? event : { ...event, metrics };
+}
+
+function canonicalJsonForFingerprint(value: unknown): string {
+  return JSON.stringify(value, (_key, nested: unknown) => {
+    if (nested === null || typeof nested !== "object" || Array.isArray(nested)) {
+      return nested;
+    }
+    const entries = Object.entries(nested).sort(([left], [right]) => left.localeCompare(right));
+    return Object.fromEntries(entries);
+  });
 }
