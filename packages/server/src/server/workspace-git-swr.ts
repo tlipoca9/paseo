@@ -131,8 +131,19 @@ export function createPriorityConcurrencyLimiter(
       const entry: QueuedLimiterTask = {
         key,
         start(isLow: boolean) {
-          Promise.resolve()
-            .then(task)
+          let result: Promise<T> | T;
+          try {
+            result = task();
+          } catch (error) {
+            active -= 1;
+            if (isLow) {
+              activeLow -= 1;
+            }
+            reject(error);
+            drain();
+            return;
+          }
+          Promise.resolve(result)
             .then(resolve, reject)
             .finally(() => {
               active -= 1;
