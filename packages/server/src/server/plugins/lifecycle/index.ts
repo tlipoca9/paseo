@@ -21,6 +21,8 @@ import type {
   PluginHookPayload,
   PluginHookContext,
   PluginLifecycleRegistration,
+  PluginTurnFinishDecision,
+  PluginTurnFinishEvent,
 } from "@getpaseo/plugin/server";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type {
@@ -210,6 +212,82 @@ const sessionOpenLocalResultSchema = beforeSchemas["agent.open.before"].extend({
   ),
 });
 
+const turnFinishOutcomeSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("completed") }).strict(),
+  z
+    .object({
+      kind: z.literal("failed"),
+      error: z
+        .object({
+          message: z.string(),
+          code: z.string().optional(),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
+const hookAgentSchema = z
+  .object({
+    id: z.string(),
+    workspaceId: z.string().nullable(),
+    parentAgentId: z.string().nullable(),
+    provider: z.string(),
+    cwd: z.string(),
+    title: z.string().nullable(),
+    background: z.boolean(),
+    metadata: z.record(z.string(), z.custom<JsonValue>()),
+  })
+  .strict();
+
+const turnFinishEventSchema = z
+  .object({
+    agent: hookAgentSchema,
+    turnId: z.string().min(1),
+    outcome: turnFinishOutcomeSchema,
+    attempt: z.number().int().nonnegative(),
+    lastAssistantText: z.string().nullable(),
+  })
+  .strict();
+
+const turnFinishDecisionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("finish") }).strict(),
+  z
+    .object({
+      action: z.literal("continue"),
+      prompt: z.string().refine((value) => value.trim().length > 0, "prompt must be non-empty"),
+      delayMs: z.number().int().min(0).max(60_000).optional(),
+      statusLabel: z
+        .string()
+        .max(200)
+        .refine((value) => value.trim().length > 0, "statusLabel must be non-empty")
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("fail"),
+      error: z.string().refine((value) => value.trim().length > 0, "error must be non-empty"),
+      code: z
+        .string()
+        .max(120)
+        .refine((value) => value.trim().length > 0, "code must be non-empty")
+        .optional(),
+    })
+    .strict(),
+]);
+
+export function validateTurnFinishEvent(value: unknown): PluginTurnFinishEvent {
+  return turnFinishEventSchema.parse(value);
+}
+
+export function validateTurnFinishDecision(value: unknown): PluginTurnFinishDecision {
+  if (value === undefined || value === null) {
+    return { action: "finish" };
+  }
+  return turnFinishDecisionSchema.parse(value);
+}
+
 export interface PluginLifecycle {
   wait(
     name: "worktree.create.after",
@@ -220,6 +298,11 @@ export interface PluginLifecycle {
     name: Name,
     request: PluginWireBeforeRequests[Name],
   ): Promise<PluginWireBeforeRequests[Name]>;
+  hasBeforeTurnFinishHooks?(): boolean;
+  beforeTurnFinish?(
+    payload: PluginTurnFinishEvent,
+    options?: { signal?: AbortSignal },
+  ): Promise<PluginTurnFinishDecision>;
 }
 
 export function validateBeforeRequest<Name extends keyof PluginWireBeforeRequests>(
@@ -451,6 +534,19 @@ export class PluginHookHandlers implements PluginLifecycleRegistration {
           if (result !== undefined) request = await validateBeforeResult(hookName, request, result);
         }
         return request;
+      }
+      if (name === "agent.turn.finish.before") {
+        const event = validateTurnFinishEvent(input);
+        for (const handler of this.handlers.get(name) ?? []) {
+          controller.signal.throwIfAborted();
+          const result = await handler(structuredClone(event), {
+            paseo,
+            signal: controller.signal,
+          });
+          const decision = validateTurnFinishDecision(result);
+          if (decision.action !== "finish") return decision;
+        }
+        return { action: "finish" } satisfies PluginTurnFinishDecision;
       }
       for (const handler of this.handlers.get(name) ?? []) {
         controller.signal.throwIfAborted();

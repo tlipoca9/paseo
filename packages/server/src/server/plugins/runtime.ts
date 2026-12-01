@@ -21,6 +21,8 @@ import {
 import type {
   PluginHookEvents,
   PluginHookAgent,
+  PluginTurnFinishDecision,
+  PluginTurnFinishEvent,
   AgentToolResult,
   PluginWorktreeCreateInput,
   PluginWorktreeRemoveRequest,
@@ -30,7 +32,12 @@ import type {
   TunnelTarget,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { validateBeforeRequest, validateBeforeResult } from "./lifecycle/index.js";
+import {
+  validateBeforeRequest,
+  validateBeforeResult,
+  validateTurnFinishDecision,
+  validateTurnFinishEvent,
+} from "./lifecycle/index.js";
 import { fork } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -903,6 +910,60 @@ export class PluginRuntime {
     return request;
   }
 
+  hasBeforeTurnFinishHooks(): boolean {
+    for (const loaded of this.plugins.values()) {
+      if (loaded.hooks.includes("agent.turn.finish.before")) return true;
+    }
+    return false;
+  }
+
+  async beforeTurnFinish(
+    input: PluginTurnFinishEvent,
+    options?: { signal?: AbortSignal },
+  ): Promise<PluginTurnFinishDecision> {
+    const event = validateTurnFinishEvent(input);
+    const plugins = [...this.plugins.values()].sort((left, right) => {
+      return left.id.localeCompare(right.id);
+    });
+    for (const loaded of plugins) {
+      if (!loaded.hooks.includes("agent.turn.finish.before")) {
+        continue;
+      }
+      options?.signal?.throwIfAborted();
+      try {
+        const output = await this.request(
+          loaded,
+          {
+            type: "hook",
+            requestId: randomUUID(),
+            name: "agent.turn.finish.before",
+            input: event,
+          },
+          { signal: options?.signal },
+        );
+        const decision = validateTurnFinishDecision(output);
+        if (decision.action !== "finish") {
+          return decision;
+        }
+      } catch (error) {
+        if (options?.signal?.aborted) {
+          throw error;
+        }
+        const message = describeError(error);
+        this.logger.warn(
+          { pluginId: loaded.id, agentId: event.agent.id, turnId: event.turnId, err: error },
+          "Plugin agent.turn.finish.before hook failed; failing open",
+        );
+        this.appendLog(
+          loaded.id,
+          "stderr",
+          `Lifecycle hook agent.turn.finish.before failed: ${message}`,
+        );
+      }
+    }
+    return { action: "finish" };
+  }
+
   hasWorktreeManager(options?: {
     operation?: "create" | "remove" | "restore";
     preferredPluginId?: string;
@@ -1098,6 +1159,8 @@ export class PluginRuntime {
         loaded.pending.delete(requestId);
         if (message.type === "tool.call")
           void send(child, { type: "tool.cancel", requestId }).catch(() => {});
+        if (message.type === "hook")
+          void send(child, { type: "hook.cancel", requestId }).catch(() => {});
         if (isWorktreeManagerRequest(message))
           void send(child, { type: "worktree.cancel", requestId }).catch(() => {});
         if (isInstallationRequest(message))

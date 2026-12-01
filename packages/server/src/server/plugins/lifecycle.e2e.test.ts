@@ -1913,3 +1913,221 @@ test("worktree includes reach the first agent without copying tracked or unignor
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }, 60_000);
+
+test("agent.turn.finish.before continues a turn in place and rewrites exhaustion to turn_failed across plugin IPC", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "plugin-turn-finish-before-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const workspace = path.join(root, "workspace");
+  const providerDir = path.join(root, "provider-plugin");
+  const retryPluginDir = path.join(root, "retry-plugin");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(providerDir, { recursive: true });
+  await mkdir(retryPluginDir, { recursive: true });
+
+  await writeFile(
+    path.join(providerDir, "paseo-plugin.json"),
+    JSON.stringify({ id: "flaky-provider-plugin", requirements: { paseo: ">=0.8.0" } }),
+  );
+  await writeFile(
+    path.join(providerDir, "index.server.ts"),
+    `import type {
+  ProviderEvent,
+  ProviderInput,
+  ProviderRegistration,
+} from "@getpaseo/plugin/server/provider";
+
+const CAPABILITIES = ["prompt.message", "session.persistence", "request.cancel"];
+
+const provider: ProviderRegistration = {
+  id: "flaky-provider",
+  label: "Flaky Provider",
+  async connect() {
+    let listener: ((event: ProviderEvent) => void) | null = null;
+    let turn = 0;
+    let mode = "recover";
+    const emit = (event: ProviderEvent) => listener?.(event);
+    return {
+      version: 1,
+      capabilities: CAPABILITIES,
+      async send(input: ProviderInput) {
+        if (input.type === "catalog") {
+          emit({
+            type: "catalog",
+            requestId: input.requestId,
+            catalog: {
+              models: [{ id: "flaky-model", label: "Flaky Model" }],
+              modes: [],
+              thinkingOptions: [],
+              defaultModel: "flaky-model",
+            },
+          });
+          return;
+        }
+        if (input.type === "session.open") {
+          emit({
+            type: "session.opened",
+            requestId: input.requestId,
+            sessionId: input.sessionId,
+            capabilities: CAPABILITIES,
+            restoration: "core",
+            persistence: { version: 1, data: { token: "root" } },
+            cwd: input.config.cwd,
+          });
+          emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+          return;
+        }
+        if (input.type === "session.prompt") {
+          turn += 1;
+          const turnId = "flaky-turn-" + turn;
+          const text =
+            input.prompt.input.type === "message"
+              ? input.prompt.input.content
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text)
+                  .join("")
+              : "";
+          if (text.includes("ALWAYS_FAIL")) mode = "always-fail";
+          if (text.includes("RECOVER_ONCE")) mode = "recover";
+          emit({
+            type: "session.prompt_result",
+            sessionId: input.sessionId,
+            clientMessageId: input.prompt.clientMessageId,
+            result: { type: "turn", turnId },
+          });
+          emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "started" });
+          const isFailure = mode === "always-fail" || turn === 1;
+          emit({
+            type: "timeline.item",
+            sessionId: input.sessionId,
+            item: {
+              type: "assistant_message",
+              id: "msg-" + turn,
+              text: isFailure
+                ? "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"
+                : "Recovered after retry.",
+            },
+          });
+          emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "completed" });
+          return;
+        }
+        if (input.type === "session.close") {
+          emit({ type: "session.closed", sessionId: input.sessionId });
+        }
+        if ("requestId" in input) {
+          emit({ type: "request.completed", requestId: input.requestId });
+        }
+      },
+      onEvent(next) {
+        listener = next;
+        return () => {
+          if (listener === next) listener = null;
+        };
+      },
+      async close() {},
+    };
+  },
+};
+
+export default function contribute(server: { registerProvider(p: ProviderRegistration): void }) {
+  server.registerProvider(provider);
+  return () => undefined;
+}
+`,
+  );
+
+  await writeFile(
+    path.join(retryPluginDir, "paseo-plugin.json"),
+    JSON.stringify({ id: "turn-retry-test", requirements: { paseo: ">=0.8.0" } }),
+  );
+  await writeFile(
+    path.join(retryPluginDir, "index.server.ts"),
+    `export default function contribute(server) {
+  server.addHook("agent.turn.finish.before", async (event) => {
+    if (event.agent.provider !== "flaky-provider") return { action: "finish" };
+    if (!event.lastAssistantText?.includes("Error: RetriableError:")) return { action: "finish" };
+    if (event.attempt < 1) {
+      return {
+        action: "continue",
+        prompt: "Continue from where you stopped.",
+        delayMs: 10,
+        statusLabel: "Retrying turn (1/1)",
+      };
+    }
+    return {
+      action: "fail",
+      error: "RetriableError persisted after 1 retry",
+      code: "retriable_error_exhausted",
+    };
+  });
+  return () => {};
+}
+`,
+  );
+
+  const daemon = await createTestPaseoDaemon({
+    paseoHomeRoot: path.join(root, "daemon"),
+    staticDir: path.join(root, "static"),
+    cleanup: false,
+    pluginsEnabled: true,
+    plugins: {
+      "flaky-provider-plugin": { source: "directory", path: providerDir, enabled: true },
+      "turn-retry-test": { source: "directory", path: retryPluginDir, enabled: true },
+    },
+  });
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.18.2",
+  });
+  try {
+    await client.connect();
+    await client.fetchAgents({ subscribe: {} });
+    const agent = await client.createAgent({
+      provider: "flaky-provider",
+      model: "flaky-model",
+      cwd: workspace,
+      title: "Flaky agent",
+    });
+
+    await client.sendMessage(agent.id, "RECOVER_ONCE");
+    const recovered = await client.waitForFinish(agent.id, 30_000);
+    expect(recovered.status).toBe("idle");
+    const recoveredTimeline = await client.fetchAgentTimeline(agent.id, {
+      direction: "tail",
+      limit: 20,
+    });
+    expect(
+      recoveredTimeline.entries.some(
+        (entry) =>
+          entry.item.type === "assistant_message" && entry.item.text === "Recovered after retry.",
+      ),
+    ).toBe(true);
+    expect(
+      recoveredTimeline.entries.some(
+        (entry) =>
+          entry.item.type === "tool_call" &&
+          entry.item.name === "turn_retry" &&
+          entry.item.status === "completed",
+      ),
+    ).toBe(true);
+
+    await client.sendMessage(agent.id, "ALWAYS_FAIL");
+    const failed = await client.waitForFinish(agent.id, 30_000);
+    expect(failed.status).toBe("error");
+    expect(failed.error).toBe("RetriableError persisted after 1 retry");
+    const failedTimeline = await client.fetchAgentTimeline(agent.id, {
+      direction: "tail",
+      limit: 20,
+    });
+    expect(
+      failedTimeline.entries.some(
+        (entry) =>
+          entry.item.type === "tool_call" &&
+          entry.item.name === "turn_retry" &&
+          entry.item.status === "failed",
+      ),
+    ).toBe(true);
+  } finally {
+    await client.close();
+    await daemon.close();
+  }
+}, 60_000);

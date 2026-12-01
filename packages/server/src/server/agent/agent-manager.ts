@@ -12,7 +12,11 @@ import { lastAssistantMessageText, TimelineProjection } from "./timeline-project
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
 import { applyRecordPatch } from "../record-patch.js";
-import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type {
+  PluginSessionOpenRequest,
+  PluginTurnFinishDecision,
+  PluginTurnFinishOutcome,
+} from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { stat } from "node:fs/promises";
@@ -823,6 +827,71 @@ function limitAgentStreamEventContent(event: AgentStreamEvent): AgentStreamEvent
     : event;
 }
 
+const MAX_TURN_FINISH_CONTINUATIONS = 10;
+
+interface ManagedTurnContinuation {
+  outerTurnId: string;
+  innerTurnId: string | null;
+  attempt: number;
+  attemptStartSeq: number;
+  pendingClientMessageId: string | null;
+  pendingPromptText: string | null;
+  statusItem: { callId: string; label: string } | null;
+  abortController: AbortController | null;
+  canceled: boolean;
+}
+
+type TurnContinuationStatusOutcome =
+  | { status: "running" | "completed" | "canceled" }
+  | { status: "failed"; error: string };
+
+function replaceAgentStreamEventTurnId(event: AgentStreamEvent, turnId: string): AgentStreamEvent {
+  return "turnId" in event ? ({ ...event, turnId } as AgentStreamEvent) : event;
+}
+
+function sleepWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (delayMs <= 0) {
+    signal?.throwIfAborted();
+    return Promise.resolve();
+  }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error("Turn continuation aborted"));
+  }
+  return new Promise((resolveSleep, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Turn continuation aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function buildTurnContinuationStatusItem(
+  callId: string,
+  label: string,
+  outcome: TurnContinuationStatusOutcome,
+): Extract<AgentTimelineItem, { type: "tool_call" }> {
+  const base = {
+    type: "tool_call" as const,
+    callId,
+    name: "turn_retry",
+    detail: {
+      type: "plain_text" as const,
+      label,
+      icon: "sparkles" as const,
+    },
+    metadata: { synthetic: true, source: "turn_finish_continuation" },
+  };
+  if (outcome.status === "failed") {
+    return { ...base, status: "failed", error: outcome.error };
+  }
+  return { ...base, status: outcome.status, error: null };
+}
+
 interface WriteLabelsResult {
   record: StoredAgentRecord | null;
   live: boolean;
@@ -1201,6 +1270,8 @@ export class AgentManager {
   private readonly backgroundWork = new AgentBackgroundWorkStore();
   private readonly agentsAwaitingInitialSnapshotPersist = new Set<string>();
   private readonly sessionEventTails = new Map<string, Promise<void>>();
+  private readonly turnContinuations = new Map<string, ManagedTurnContinuation>();
+  private readonly suppressedContinuationTurnIds = new Map<string, Set<string>>();
   private readonly steerEventBarriers = new Map<string, SteerEventBarrier>();
   private readonly foregroundMutationTails = new Map<string, Promise<void>>();
   private readonly replacementMutationTails = new Map<string, Promise<void>>();
@@ -3431,6 +3502,7 @@ export class AgentManager {
       },
       "agent.manager.close.start",
     );
+    this.abortTurnContinuation(agentId);
     await this.drainSessionEvents(agentId);
     if (canClose && !canClose()) return null;
     // Retain ownership until shutdown succeeds. A failed close may still own a
@@ -4955,6 +5027,10 @@ export class AgentManager {
     if (turnId) {
       this.runs.rememberFinalizedTurn(mutableAgent, turnId);
     }
+    const activeContinuation = this.turnContinuations.get(agent.id);
+    if (activeContinuation && (!turnId || activeContinuation.outerTurnId === turnId)) {
+      this.turnContinuations.delete(agent.id);
+    }
     mutableAgent.activeForegroundTurnId = null;
     this.applyActiveTurnTerminal(mutableAgent, turnId);
     const terminalError = mutableAgent.lastError;
@@ -5484,6 +5560,7 @@ export class AgentManager {
       for (const listener of this.stopListeners) listener(agentId);
     }
 
+    this.abortTurnContinuation(agentId);
     const interruptAcknowledged = await this.interruptSession(agent.session, agentId);
     const settlement = await this.waitWithTimeout({
       operation: run.settledPromise,
@@ -6522,6 +6599,9 @@ export class AgentManager {
 
   /** What a previous session of the agent left in this process; its saved history stays. */
   private discardRuntimeState(agentId: string): void {
+    this.abortTurnContinuation(agentId);
+    this.turnContinuations.delete(agentId);
+    this.suppressedContinuationTurnIds.delete(agentId);
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
     this.clearProviderBackgroundWork(agentId);
@@ -6655,6 +6735,10 @@ export class AgentManager {
       this.publishBackgroundWork(agent.id, items);
       return;
     }
+    if (this.shouldDropSuppressedContinuationEvent(agent.id, event)) {
+      return;
+    }
+    event = this.remapContinuationEvent(agent.id, event);
     // Resolve notice membership before selecting the foreground run's waiters.
     if (event.type === "timeline" && event.item.type === "notification") {
       event = attachManagedTurnIdentity(agent, event, false).event;
@@ -6673,24 +6757,24 @@ export class AgentManager {
       "agent.manager.dispatch_session_event",
     );
 
-    const shouldNotifyWaiters = await this.handleStreamEvent(agent, event);
+    const waiterEvent = await this.handleStreamEvent(agent, event);
 
-    if (!shouldNotifyWaiters) {
+    if (!waiterEvent) {
       return;
     }
 
-    this.runs.notifyWaiters(matchingWaiters, event, {
-      terminal: isTurnTerminalEvent(event),
+    this.runs.notifyWaiters(matchingWaiters, waiterEvent, {
+      terminal: isTurnTerminalEvent(waiterEvent),
     });
     this.logger.trace(
       {
         agentId: agent.id,
-        provider: event.provider,
+        provider: waiterEvent.provider,
         sessionId: agent.persistence?.sessionId ?? undefined,
         turnId,
         notifiedWaiterCount: matchingWaiters.length,
-        terminal: isTurnTerminalEvent(event),
-        event,
+        terminal: isTurnTerminalEvent(waiterEvent),
+        event: waiterEvent,
       },
       "agent.manager.notify_waiters",
     );
@@ -6833,7 +6917,7 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
     options?: HandleStreamEventOptions,
-  ): Promise<boolean> {
+  ): Promise<AgentStreamEvent | null> {
     event = limitAgentStreamEventContent(event);
     const identified = attachManagedTurnIdentity(agent, event, options?.fromHistory === true);
     event = identified.event;
@@ -6846,7 +6930,7 @@ export class AgentManager {
       this.runs.hasFinalizedTurn(agent, eventTurnId) &&
       this.runs.getTurnId(agent.id) !== eventTurnId
     ) {
-      return false;
+      return null;
     }
 
     // Only update timestamp for live events, not history replay
@@ -6854,11 +6938,22 @@ export class AgentManager {
       this.touchUpdatedAt(agent);
       if (this.agentStreamCoalescer.handle(agent.id, event)) {
         this.traceCoalescerBuffered(agent, event, eventTurnId);
-        return false;
+        return null;
       }
       this.agentStreamCoalescer.flushFor(agent.id);
       // A flushed chunk is committed and published before this event, e.g. a terminal status.
       await this.timeline.settled({ agentId: agent.id });
+
+      const resolution = await this.handleForegroundTurnTerminalHook(
+        agent,
+        event,
+        eventTurnId,
+        isForegroundEvent,
+      );
+      if (resolution.action === "continue") {
+        return null;
+      }
+      event = resolution.event;
     }
 
     let terminalDisposition: ActiveTurnTerminalDisposition = "untracked";
@@ -6900,7 +6995,403 @@ export class AgentManager {
 
     this.traceHandleStreamEventEnd(agent, event, eventTurnId, flags);
 
-    return flags.shouldNotifyWaiters;
+    return flags.shouldNotifyWaiters ? event : null;
+  }
+
+  private abortTurnContinuation(agentId: string): boolean {
+    const state = this.turnContinuations.get(agentId);
+    if (!state) return false;
+    state.canceled = true;
+    if (state.abortController) {
+      state.abortController.abort(new Error("Turn canceled"));
+      return true;
+    }
+    return false;
+  }
+
+  private shouldDropSuppressedContinuationEvent(agentId: string, event: AgentStreamEvent): boolean {
+    const turnId = getAgentStreamEventTurnId(event);
+    if (!turnId) return false;
+    const suppressed = this.suppressedContinuationTurnIds.get(agentId);
+    if (!suppressed?.has(turnId)) return false;
+    if (isTurnTerminalEvent(event)) {
+      suppressed.delete(turnId);
+      if (suppressed.size === 0) {
+        this.suppressedContinuationTurnIds.delete(agentId);
+      }
+    }
+    return true;
+  }
+
+  private remapContinuationEvent(agentId: string, event: AgentStreamEvent): AgentStreamEvent {
+    const state = this.turnContinuations.get(agentId);
+    if (!state?.innerTurnId) return event;
+    const turnId = getAgentStreamEventTurnId(event);
+    if (turnId !== state.innerTurnId) return event;
+    return replaceAgentStreamEventTurnId(event, state.outerTurnId);
+  }
+
+  private consumeContinuationPromptEcho(
+    agentId: string,
+    item: AgentTimelineItem,
+    turnId: string | undefined,
+  ): boolean {
+    if (item.type !== "user_message") return false;
+    const state = this.turnContinuations.get(agentId);
+    if (!state || state.outerTurnId !== turnId) return false;
+    if (state.pendingClientMessageId && item.clientMessageId === state.pendingClientMessageId) {
+      state.pendingClientMessageId = null;
+      state.pendingPromptText = null;
+      return true;
+    }
+    if (state.pendingPromptText !== null && item.text.trim() === state.pendingPromptText.trim()) {
+      state.pendingClientMessageId = null;
+      state.pendingPromptText = null;
+      return true;
+    }
+    return false;
+  }
+
+  private async readLastAssistantTextForTurnAttempt(
+    agentId: string,
+    turnId: string,
+    afterSeq: number,
+  ): Promise<string | null> {
+    const page = await this.timeline.fetch(
+      { agentId },
+      { direction: "tail", limit: 1, wholeTurns: true },
+    );
+    for (let index = page.rows.length - 1; index >= 0; index -= 1) {
+      const row = page.rows[index];
+      if (!row || row.seq <= afterSeq) break;
+      if (row.turnId !== turnId) continue;
+      if (row.item.type === "assistant_message") {
+        return row.item.text;
+      }
+    }
+    return null;
+  }
+
+  private async settleTurnContinuationStatusItem(
+    agent: ActiveManagedAgent,
+    turnId: string,
+    state: ManagedTurnContinuation,
+    outcome: Exclude<TurnContinuationStatusOutcome, { status: "running" }>,
+  ): Promise<void> {
+    const statusItem = state.statusItem;
+    if (!statusItem) return;
+    state.statusItem = null;
+    await this.recordAndDispatchTimelineItem(
+      agent.id,
+      buildTurnContinuationStatusItem(statusItem.callId, statusItem.label, outcome),
+      agent.provider,
+      turnId,
+      { notifyWaiters: true },
+    );
+  }
+
+  private async handleForegroundTurnTerminalHook(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+    eventTurnId: string | undefined,
+    isForegroundEvent: boolean,
+  ): Promise<{ action: "continue" } | { action: "finish"; event: AgentStreamEvent }> {
+    if (!isForegroundEvent || !eventTurnId) {
+      return { action: "finish", event };
+    }
+    if (event.type === "turn_canceled") {
+      const activeContinuation = this.turnContinuations.get(agent.id);
+      if (activeContinuation?.outerTurnId === eventTurnId) {
+        await this.finishTurnContinuation(agent, eventTurnId, activeContinuation, {
+          status: "canceled",
+        });
+      }
+      return { action: "finish", event };
+    }
+    if (!agent.internal && (event.type === "turn_completed" || event.type === "turn_failed")) {
+      return await this.resolveTurnFinishBefore(agent, event, eventTurnId);
+    }
+    return { action: "finish", event };
+  }
+
+  private async finishTurnContinuation(
+    agent: ActiveManagedAgent,
+    turnId: string,
+    state: ManagedTurnContinuation,
+    outcome: Exclude<TurnContinuationStatusOutcome, { status: "running" }>,
+  ): Promise<void> {
+    await this.settleTurnContinuationStatusItem(agent, turnId, state, outcome);
+    this.turnContinuations.delete(agent.id);
+  }
+
+  private async cancelTurnContinuation(
+    agent: ActiveManagedAgent,
+    turnId: string,
+    state: ManagedTurnContinuation,
+  ): Promise<{ action: "finish"; event: AgentStreamEvent }> {
+    await this.finishTurnContinuation(agent, turnId, state, { status: "canceled" });
+    return {
+      action: "finish",
+      event: {
+        type: "turn_canceled",
+        provider: agent.provider,
+        turnId,
+        reason: "interrupted",
+      },
+    };
+  }
+
+  private async invokeTurnFinishBeforeHook(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "turn_completed" | "turn_failed" }>,
+    eventTurnId: string,
+    state: ManagedTurnContinuation,
+    beforeTurnFinish: NonNullable<PluginLifecycle["beforeTurnFinish"]>,
+    abortController: AbortController,
+  ): Promise<PluginTurnFinishDecision | "canceled"> {
+    const outcome: PluginTurnFinishOutcome =
+      event.type === "turn_failed"
+        ? {
+            kind: "failed",
+            error: {
+              message: event.error,
+              ...(event.code !== undefined ? { code: event.code } : {}),
+            },
+          }
+        : { kind: "completed" };
+    try {
+      const lastAssistantText = await this.readLastAssistantTextForTurnAttempt(
+        agent.id,
+        eventTurnId,
+        state.attemptStartSeq,
+      );
+      if (abortController.signal.aborted || state.canceled) return "canceled";
+      return await beforeTurnFinish(
+        {
+          agent: describeHookAgent({ ...agent, title: agent.config.title }),
+          turnId: eventTurnId,
+          outcome,
+          attempt: state.attempt,
+          lastAssistantText,
+        },
+        { signal: abortController.signal },
+      );
+    } catch (error) {
+      if (abortController.signal.aborted || state.canceled) return "canceled";
+      this.logger.warn(
+        { err: error, agentId: agent.id, turnId: eventTurnId, attempt: state.attempt },
+        "agent.turn.finish.before failed; failing open",
+      );
+      return { action: "finish" };
+    } finally {
+      if (state.abortController === abortController) {
+        state.abortController = null;
+      }
+    }
+  }
+
+  private isTurnContinuationAborted(
+    agent: ActiveManagedAgent,
+    eventTurnId: string,
+    state: ManagedTurnContinuation,
+    abortController: AbortController,
+  ): boolean {
+    return (
+      abortController.signal.aborted ||
+      state.canceled ||
+      agent.activeForegroundTurnId !== eventTurnId
+    );
+  }
+
+  private async startTurnContinuationAttempt(
+    agent: ActiveManagedAgent,
+    eventTurnId: string,
+    state: ManagedTurnContinuation,
+    decision: Extract<PluginTurnFinishDecision, { action: "continue" }>,
+    abortController: AbortController,
+  ): Promise<{ action: "continue" } | { action: "finish"; event: AgentStreamEvent }> {
+    const nextAttempt = state.attempt + 1;
+    const statusCallId = state.statusItem?.callId ?? `turn-retry-${randomUUID()}`;
+    const statusLabel = decision.statusLabel ?? `Retrying turn (attempt ${nextAttempt})`;
+    state.statusItem = { callId: statusCallId, label: statusLabel };
+    await this.recordAndDispatchTimelineItem(
+      agent.id,
+      buildTurnContinuationStatusItem(statusCallId, statusLabel, { status: "running" }),
+      agent.provider,
+      eventTurnId,
+      { notifyWaiters: true },
+    );
+
+    const delayMs = Math.max(0, Math.min(60_000, decision.delayMs ?? 0));
+    state.abortController = abortController;
+    try {
+      if (delayMs > 0) {
+        await sleepWithSignal(delayMs, abortController.signal);
+      }
+      if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
+        return await this.cancelTurnContinuation(agent, eventTurnId, state);
+      }
+      const head = await this.timeline.describe({ agentId: agent.id });
+      state.attemptStartSeq = head?.seq ?? state.attemptStartSeq;
+      const continuationClientMessageId = `turn-continuation-${randomUUID()}`;
+      state.attempt = nextAttempt;
+      state.pendingClientMessageId = continuationClientMessageId;
+      state.pendingPromptText = decision.prompt;
+
+      const started = await agent.session.startTurn(decision.prompt, {
+        clientMessageId: continuationClientMessageId,
+      });
+      if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
+        const suppressed = this.suppressedContinuationTurnIds.get(agent.id) ?? new Set<string>();
+        this.suppressedContinuationTurnIds.set(agent.id, suppressed);
+        suppressed.add(started.turnId);
+        void this.interruptSession(agent.session, agent.id);
+        return await this.cancelTurnContinuation(agent, eventTurnId, state);
+      }
+
+      state.innerTurnId = started.turnId;
+      return { action: "continue" };
+    } catch (error) {
+      if (
+        abortController.signal.aborted ||
+        state.canceled ||
+        error instanceof AgentTurnStartCanceledError
+      ) {
+        return await this.cancelTurnContinuation(agent, eventTurnId, state);
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(
+        { err: error, agentId: agent.id, turnId: eventTurnId, attempt: nextAttempt },
+        "Failed to start turn continuation",
+      );
+      await this.finishTurnContinuation(agent, eventTurnId, state, {
+        status: "failed",
+        error: message,
+      });
+      return {
+        action: "finish",
+        event: {
+          type: "turn_failed",
+          provider: agent.provider,
+          turnId: eventTurnId,
+          error: message,
+          code: "turn_continuation_failed",
+        },
+      };
+    } finally {
+      if (state.abortController === abortController) {
+        state.abortController = null;
+      }
+    }
+  }
+
+  private createTurnContinuationState(outerTurnId: string): ManagedTurnContinuation {
+    return {
+      outerTurnId,
+      innerTurnId: null,
+      attempt: 0,
+      attemptStartSeq: 0,
+      pendingClientMessageId: null,
+      pendingPromptText: null,
+      statusItem: null,
+      abortController: null,
+      canceled: false,
+    };
+  }
+
+  private getActiveTurnContinuation(
+    agentId: string,
+    eventTurnId: string,
+  ): ManagedTurnContinuation | undefined {
+    const existing = this.turnContinuations.get(agentId);
+    if (!existing) return undefined;
+    if (existing.outerTurnId !== eventTurnId) {
+      this.turnContinuations.delete(agentId);
+      return undefined;
+    }
+    return existing;
+  }
+
+  private async resolveTurnFinishBefore(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "turn_completed" | "turn_failed" }>,
+    eventTurnId: string,
+  ): Promise<{ action: "continue" } | { action: "finish"; event: AgentStreamEvent }> {
+    const activeState = this.getActiveTurnContinuation(agent.id, eventTurnId);
+    const terminalStatusOutcome: Exclude<TurnContinuationStatusOutcome, { status: "running" }> =
+      event.type === "turn_failed"
+        ? { status: "failed", error: event.error }
+        : { status: "completed" };
+
+    const beforeTurnFinish = this.pluginLifecycle?.beforeTurnFinish;
+    const hasHooks =
+      beforeTurnFinish !== undefined &&
+      this.pluginLifecycle?.hasBeforeTurnFinishHooks?.() !== false;
+
+    if (!hasHooks || activeState?.canceled) {
+      if (activeState) {
+        await this.finishTurnContinuation(agent, eventTurnId, activeState, terminalStatusOutcome);
+      }
+      return { action: "finish", event };
+    }
+
+    const state = activeState ?? this.createTurnContinuationState(eventTurnId);
+    this.turnContinuations.set(agent.id, state);
+    const abortController = new AbortController();
+    state.abortController = abortController;
+    state.innerTurnId = null;
+
+    const decision = await this.invokeTurnFinishBeforeHook(
+      agent,
+      event,
+      eventTurnId,
+      state,
+      beforeTurnFinish,
+      abortController,
+    );
+    if (decision === "canceled" || abortController.signal.aborted || state.canceled) {
+      return await this.cancelTurnContinuation(agent, eventTurnId, state);
+    }
+    if (decision.action === "finish") {
+      await this.finishTurnContinuation(agent, eventTurnId, state, terminalStatusOutcome);
+      return { action: "finish", event };
+    }
+    if (decision.action === "fail") {
+      await this.finishTurnContinuation(agent, eventTurnId, state, {
+        status: "failed",
+        error: decision.error,
+      });
+      return {
+        action: "finish",
+        event: {
+          type: "turn_failed",
+          provider: agent.provider,
+          turnId: eventTurnId,
+          error: decision.error,
+          ...(decision.code !== undefined ? { code: decision.code } : {}),
+        },
+      };
+    }
+    if (state.attempt >= MAX_TURN_FINISH_CONTINUATIONS) {
+      this.logger.warn(
+        {
+          agentId: agent.id,
+          turnId: eventTurnId,
+          attempt: state.attempt,
+          limit: MAX_TURN_FINISH_CONTINUATIONS,
+        },
+        "agent.turn.finish.before continuation cap reached; finishing turn",
+      );
+      await this.finishTurnContinuation(agent, eventTurnId, state, terminalStatusOutcome);
+      return { action: "finish", event };
+    }
+    return await this.startTurnContinuationAttempt(
+      agent,
+      eventTurnId,
+      state,
+      decision,
+      abortController,
+    );
   }
 
   private traceHandleStreamEventStart(
@@ -7131,6 +7622,12 @@ export class AgentManager {
     flags.shouldDispatchEvent = false;
     flags.shouldNotifyWaiters = false;
     for (const item of projectAgentMessages(event.item)) {
+      if (
+        !options?.fromHistory &&
+        this.consumeContinuationPromptEcho(agent.id, item, event.turnId)
+      ) {
+        continue;
+      }
       if (
         item.type === "user_message" &&
         item.clientMessageId &&

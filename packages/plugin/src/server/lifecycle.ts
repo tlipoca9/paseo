@@ -149,10 +149,44 @@ export interface PluginSessionOpenRequest {
   wrap?: PluginLaunchWrap;
 }
 
+
 export type PluginTurnOutcome =
   | { kind: "completed" }
   | { kind: "failed"; error: { message: string; code?: string } }
   | { kind: "canceled"; reason: string };
+
+export type PluginTurnFinishOutcome =
+  | { kind: "completed" }
+  | { kind: "failed"; error: { message: string; code?: string } };
+
+export interface PluginTurnFinishEvent {
+  agent: PluginHookAgent;
+  turnId: string;
+  outcome: PluginTurnFinishOutcome;
+  /** Number of in-turn continuations already performed for this turn (0 before the first retry). */
+  attempt: number;
+  /** Latest assistant message text committed during this attempt, or `null` if none. */
+  lastAssistantText: string | null;
+}
+
+export type PluginTurnFinishDecision =
+  | { action: "finish" }
+  | {
+      action: "continue";
+      /** Continuation prompt sent within the same turn. */
+      prompt: string;
+      /** Optional delay in milliseconds before running the continuation prompt (0..60000). */
+      delayMs?: number;
+      /** Optional status text shown in the timeline while retrying/continuing. */
+      statusLabel?: string;
+    }
+  | {
+      action: "fail";
+      /** Error message replacing the terminal turn outcome. */
+      error: string;
+      /** Optional machine-readable error code. */
+      code?: string;
+    };
 
 export interface PluginHookEvents {
   "agent.turn.before": { agent: PluginHookAgent; turnId: string | null };
@@ -218,6 +252,10 @@ export type PluginHooks = {
   };
 } & { [Name in keyof PluginHookEvents]: { payload: PluginHookEvents[Name] } } & {
   "worktree.create.after": { payload: { worktree: PluginHookWorktree } };
+  "agent.turn.finish.before": {
+    payload: PluginTurnFinishEvent;
+    result: PluginTurnFinishDecision;
+  };
 };
 
 export type PluginHookPayload<Name extends keyof PluginHooks> = {
@@ -273,6 +311,7 @@ export const pluginHookRegistry = {
   "agent.close.after": { waits: false },
   "agent.archive.after": { waits: false },
   "agent.turn.before": { waits: false },
+  "agent.turn.finish.before": { waits: true },
   "agent.turn.after": { waits: false },
   "agent.permission.before": { waits: false },
   "agent.permission.after": { waits: false },

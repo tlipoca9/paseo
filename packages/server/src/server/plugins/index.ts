@@ -53,6 +53,8 @@ interface PluginRuntimePort {
   drainEvents?: PluginRuntime["drainEvents"];
   before?: PluginLifecycle["before"];
   wait?: PluginLifecycle["wait"];
+  hasBeforeTurnFinishHooks?: PluginLifecycle["hasBeforeTurnFinishHooks"];
+  beforeTurnFinish?: PluginLifecycle["beforeTurnFinish"];
   hasWorktreeManager?: PluginWorktreeManagerRuntime["hasWorktreeManager"];
   createWorktree?: PluginWorktreeManagerRuntime["createWorktree"];
   removeWorktree?: PluginWorktreeManagerRuntime["removeWorktree"];
@@ -229,6 +231,21 @@ export class PluginService {
       return this.runtime.before(name, request);
     }
     return request;
+  };
+
+  readonly hasBeforeTurnFinishHooks: NonNullable<PluginLifecycle["hasBeforeTurnFinishHooks"]> =
+    () => {
+      return this.runtime.hasBeforeTurnFinishHooks?.() ?? false;
+    };
+
+  readonly beforeTurnFinish: NonNullable<PluginLifecycle["beforeTurnFinish"]> = async (
+    payload,
+    options,
+  ) => {
+    if (this.runtime.beforeTurnFinish) {
+      return this.runtime.beforeTurnFinish(payload, options);
+    }
+    return { action: "finish" };
   };
 
   readonly hasWorktreeManager: PluginWorktreeManagerRuntime["hasWorktreeManager"] = (options) => {

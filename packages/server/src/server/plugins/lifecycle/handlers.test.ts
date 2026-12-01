@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { validateBeforeResult, PluginHookHandlers } from "./index.js";
+import { validateBeforeResult, validateTurnFinishDecision, PluginHookHandlers } from "./index.js";
 
 const paseo = createPaseoApi(
   new DaemonClient({ url: "ws://127.0.0.1:1/ws", clientId: "lifecycle-unit" }),
@@ -604,3 +604,80 @@ test("agent creation hooks keep the workspace, including from plugins that omit 
     validateBeforeResult("agent.create.before", request, { ...request, workspaceId: "wks_b" }),
   ).rejects.toThrow("agent.create.before hooks cannot change the workspace");
 });
+
+test("agent.turn.finish.before validates decisions and stops at the first non-finish decision", async () => {
+  const event = {
+    agent: {
+      id: "agent-1",
+      workspaceId: "wks_1",
+      parentAgentId: null,
+      provider: "cursor",
+      cwd: "/work/a",
+      title: "Worker",
+      background: false,
+      metadata: {},
+    },
+    turnId: "turn-1",
+    outcome: { kind: "completed" as const },
+    attempt: 0,
+    lastAssistantText: "Error: RetriableError: [canceled] http/2 stream closed",
+  };
+
+  expect(validateTurnFinishDecision(undefined)).toEqual({ action: "finish" });
+  expect(validateTurnFinishDecision(null)).toEqual({ action: "finish" });
+  expect(
+    validateTurnFinishDecision({
+      action: "continue",
+      prompt: "Continue from where you stopped.",
+      delayMs: 1000,
+      statusLabel: "Retrying Cursor turn (1/3)",
+    }),
+  ).toEqual({
+    action: "continue",
+    prompt: "Continue from where you stopped.",
+    delayMs: 1000,
+    statusLabel: "Retrying Cursor turn (1/3)",
+  });
+  expect(
+    validateTurnFinishDecision({
+      action: "fail",
+      error: "Cursor retry limit reached",
+      code: "cursor_retriable_error_exhausted",
+    }),
+  ).toEqual({
+    action: "fail",
+    error: "Cursor retry limit reached",
+    code: "cursor_retriable_error_exhausted",
+  });
+  expect(() => validateTurnFinishDecision({ action: "continue", prompt: "   " })).toThrow(
+    "prompt must be non-empty",
+  );
+  expect(() =>
+    validateTurnFinishDecision({ action: "continue", prompt: "go", delayMs: 60_001 }),
+  ).toThrow();
+  expect(() => validateTurnFinishDecision({ action: "fail", error: "" })).toThrow(
+    "error must be non-empty",
+  );
+
+  const calls: string[] = [];
+  const hooks = new PluginHookHandlers(() => {});
+  hooks.addHook("agent.turn.finish.before", async () => {
+    calls.push("first");
+    return { action: "finish" };
+  });
+  hooks.addHook("agent.turn.finish.before", async (payload) => {
+    calls.push(`second:${payload.attempt}`);
+    return { action: "continue", prompt: "Continue." };
+  });
+  hooks.addHook("agent.turn.finish.before", async () => {
+    calls.push("third");
+    return { action: "fail", error: "should not run" };
+  });
+
+  await expect(hooks.invoke("req-1", "agent.turn.finish.before", event, paseo)).resolves.toEqual({
+    action: "continue",
+    prompt: "Continue.",
+  });
+  expect(calls).toEqual(["first", "second:0"]);
+});
+
