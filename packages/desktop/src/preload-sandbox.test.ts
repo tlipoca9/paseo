@@ -4,6 +4,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { PASEO_BROWSER_PROFILE_PARTITION } from "./features/browser-profile.js";
+import {
+  WINDOW_LIFECYCLE_GET_IPC_CHANNEL,
+  WINDOW_LIFECYCLE_IPC_CHANNEL,
+} from "./window/lifecycle.js";
 
 // The preload runs inside Electron's sandbox and is tsc-compiled (not bundled), so at
 // runtime it may only load Electron's sandbox allowlist. Any other module (local or
@@ -95,5 +99,11 @@ describe("preload sandbox safety", () => {
       "PASEO_BROWSER_PROFILE_PARTITION not found as a double-quoted string literal in preload.ts",
     ).not.toBeNull();
     expect(match![1]).toBe(PASEO_BROWSER_PROFILE_PARTITION);
+  });
+
+  it("inlines the window lifecycle IPC channels without runtime local imports", () => {
+    const source = readFileSync(preloadPath, "utf8");
+    expect(source).toContain(`"${WINDOW_LIFECYCLE_GET_IPC_CHANNEL}"`);
+    expect(source).toContain(`"${WINDOW_LIFECYCLE_IPC_CHANNEL}"`);
   });
 });

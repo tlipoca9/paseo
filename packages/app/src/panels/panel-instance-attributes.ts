@@ -15,9 +15,15 @@ export interface PanelInstanceAttributes {
 
 const DEFAULT_ATTRIBUTES: PanelInstanceAttributes = { modified: false };
 const attributesByPanel = new Map<string, PanelInstanceAttributes>();
+const modifiedTabIdsByWorkspace = new Map<string, Set<string>>();
 const listenersByPanel = new Map<string, Set<() => void>>();
 const allListeners = new Set<() => void>();
 let attributesRevision = 0;
+let modifiedWorkspaceKeysSnapshot: ReadonlySet<string> = new Set();
+
+function refreshModifiedWorkspaceKeysSnapshot(): void {
+  modifiedWorkspaceKeysSnapshot = new Set(modifiedTabIdsByWorkspace.keys());
+}
 
 function buildWorkspacePanelKey(workspaceKey: string, tabId: string): string {
   return `${workspaceKey}:${tabId}`;
@@ -53,8 +59,31 @@ export function setPanelInstanceAttributes(
   ) {
     return;
   }
-  if (attributes.modified) attributesByPanel.set(key, attributes);
-  else attributesByPanel.delete(key);
+  const workspaceKey = buildWorkspaceTabPersistenceKey(identity);
+  if (attributes.modified) {
+    attributesByPanel.set(key, attributes);
+    if (workspaceKey) {
+      let modifiedTabs = modifiedTabIdsByWorkspace.get(workspaceKey);
+      if (!modifiedTabs) {
+        modifiedTabs = new Set();
+        modifiedTabIdsByWorkspace.set(workspaceKey, modifiedTabs);
+        refreshModifiedWorkspaceKeysSnapshot();
+      }
+      modifiedTabs.add(identity.tabId);
+    }
+  } else {
+    attributesByPanel.delete(key);
+    if (workspaceKey) {
+      const modifiedTabs = modifiedTabIdsByWorkspace.get(workspaceKey);
+      if (modifiedTabs) {
+        modifiedTabs.delete(identity.tabId);
+        if (modifiedTabs.size === 0) {
+          modifiedTabIdsByWorkspace.delete(workspaceKey);
+          refreshModifiedWorkspaceKeysSnapshot();
+        }
+      }
+    }
+  }
   attributesRevision += 1;
   for (const listener of listenersByPanel.get(key) ?? []) listener();
   for (const listener of allListeners) listener();
@@ -66,6 +95,18 @@ export function subscribeAllPanelInstanceAttributes(listener: () => void): () =>
   return () => {
     allListeners.delete(listener);
   };
+}
+
+export function getModifiedWorkspaceKeys(): ReadonlySet<string> {
+  return modifiedWorkspaceKeysSnapshot;
+}
+
+export function useModifiedWorkspaceKeys(): ReadonlySet<string> {
+  return useSyncExternalStore(
+    subscribeAllPanelInstanceAttributes,
+    getModifiedWorkspaceKeys,
+    getModifiedWorkspaceKeys,
+  );
 }
 
 export function useModifiedPanelTabIds(input: {

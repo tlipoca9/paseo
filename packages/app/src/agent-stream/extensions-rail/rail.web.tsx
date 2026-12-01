@@ -8,17 +8,9 @@ import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { extractSessionExtensionActivity } from "./activity";
 import { EXTENSIONS_RAIL_RIGHT_INSET } from "./geometry";
 import type { AgentExtensionsRailProps } from "./rail";
-import {
-  StatusDot,
-  SystemMonitorSection,
-  ensureRailMotionStyles,
-} from "./system-monitor.web";
+import { StatusDot, SystemMonitorSection, ensureRailMotionStyles } from "./system-monitor.web";
 import { useAgentExtensionsQuery } from "./use-agent-extensions";
-import {
-  formatBytesCompact,
-  getWorstServiceStatus,
-  useSystemHealth,
-} from "./use-system-health";
+import { formatBytesCompact, getWorstServiceStatus, useSystemHealth } from "./use-system-health";
 
 const STORAGE_KEY_COLLAPSED = "paseo.agentExtensionsRail.collapsed";
 
@@ -403,7 +395,7 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: theme.borderWidth[1],
     borderColor: theme.colors.border,
     backgroundColor: theme.colors.surface1,
-    opacity: 0.94,
+    opacity: 0.98,
     shadowColor: "#000000",
     shadowOpacity: 0.08,
     shadowRadius: 12,
@@ -425,7 +417,7 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: theme.borderWidth[1],
     borderColor: theme.colors.border,
     backgroundColor: theme.colors.surface1,
-    opacity: 0.88,
+    opacity: 0.96,
     shadowColor: "#000000",
     shadowOpacity: 0.06,
     shadowRadius: 8,

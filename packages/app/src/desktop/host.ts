@@ -100,6 +100,14 @@ export interface DesktopWindowChromeUpdate {
   trafficLightOffsetY?: number;
 }
 
+export interface DesktopWindowLifecycleState {
+  focused: boolean;
+  visible: boolean;
+  minimized: boolean;
+  occluded: boolean;
+  screenLocked: boolean;
+}
+
 export interface DesktopWindowBridge {
   label?: string;
   minimize?: () => Promise<void>;
@@ -111,6 +119,10 @@ export interface DesktopWindowBridge {
   updateChrome?: (update: DesktopWindowChromeUpdate) => Promise<void>;
   onResized?: <TEvent = unknown>(
     handler: (event: TEvent) => void,
+  ) => Promise<() => void> | (() => void);
+  getLifecycleState?: () => Promise<DesktopWindowLifecycleState>;
+  onLifecycleChange?: (
+    handler: (state: DesktopWindowLifecycleState) => void,
   ) => Promise<() => void> | (() => void);
   setBadgeCount?: (count?: number) => Promise<void>;
   onDragDropEvent?: <TEvent = unknown>(

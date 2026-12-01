@@ -227,6 +227,7 @@ import {
   type WorkspaceFileOpenRequest,
 } from "@/workspace/file-open";
 import { RenderProfile } from "@/utils/render-profiler";
+import { useRegisterVisibleRunningSource } from "@/render-budget/runtime";
 import { useWorkspaceCheckoutStatus } from "@/screens/workspace/use-workspace-checkout-status";
 import { useWorkspacePullRequestDiscovery } from "@/panels/pull-request";
 
@@ -236,6 +237,29 @@ const EMPTY_UI_TABS: WorkspaceTab[] = [];
 const EMPTY_WORKSPACE_SCRIPTS: WorkspaceDescriptor["scripts"] = [];
 const EMPTY_PINNED_AGENT_IDS = new Set<string>();
 const EMPTY_SET = new Set<string>();
+
+function buildWorkspaceRunningSourceKey(
+  persistenceKey: string | null,
+  serverId: string,
+  workspaceId: string,
+): string {
+  return `workspace:${persistenceKey ?? `${serverId}:${workspaceId}`}`;
+}
+
+function hasRunningVisibleAgent(
+  agents: Map<string, { status?: string }> | undefined,
+  visibleAgentIds: readonly string[],
+): boolean {
+  if (!agents || visibleAgentIds.length === 0) {
+    return false;
+  }
+  for (const agentId of visibleAgentIds) {
+    if (agents.get(agentId)?.status === "running") {
+      return true;
+    }
+  }
+  return false;
+}
 
 function getWorkspaceSetupStatus(workspace: WorkspaceDescriptor | null | undefined) {
   return workspace?.setupStatus ?? null;
@@ -1399,6 +1423,13 @@ function WorkspaceScreenContent({
     explorerPaneId: explorerSidebarPaneId,
     explorerVisible: isExplorerSidebarShowing,
   });
+  const hasVisibleRunningAgent = useSessionStore((state) =>
+    hasRunningVisibleAgent(state.sessions[normalizedServerId]?.agents, visibleAgentIds),
+  );
+  useRegisterVisibleRunningSource(
+    buildWorkspaceRunningSourceKey(persistenceKey, normalizedServerId, normalizedWorkspaceId),
+    hasVisibleRunningAgent,
+  );
   useEffect(() => {
     for (const agentId of visibleAgentIds) {
       void getHostRuntimeStore()
@@ -1901,7 +1932,8 @@ function WorkspaceScreenContent({
       const descriptor = session?.workspaces.get(normalizedWorkspaceId) ?? null;
       const workspaceTitle =
         descriptor?.title?.trim() || descriptor?.name?.trim() || normalizedWorkspaceId;
-      const cwd = agent?.cwd?.trim() || workspaceDirectory?.trim() || descriptor?.workspaceDirectory;
+      const cwd =
+        agent?.cwd?.trim() || workspaceDirectory?.trim() || descriptor?.workspaceDirectory;
       const reference = formatAgentSessionReference({
         agentId,
         agentTitle: agent?.title,
