@@ -3,6 +3,7 @@ export {
   DatabaseOpenError,
   DatabaseSchemaTooNewError,
   openDaemonDatabase,
+  type AsyncReadQuery,
   type DaemonDatabase,
   type Migration,
   type ReadSql,

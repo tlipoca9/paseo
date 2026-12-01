@@ -41,13 +41,13 @@ describe("reconcileRetainedWorkspaceSelections", () => {
     expect(retainedWorkspaceIds(entries)).toEqual(["B"]);
   });
 
-  it("retains the desktop deck limit on web", () => {
-    expect(resolveWorkspaceDeckRetentionLimit({ isNative: false })).toBe(
-      WORKSPACE_DECK_MAX_MOUNTED_WORKSPACES,
-    );
+  it("retains the desktop deck limit of 3 workspaces on web", () => {
+    expect(WORKSPACE_DECK_MAX_MOUNTED_WORKSPACES).toBe(3);
+    expect(WORKSPACE_DECK_INACTIVE_TTL_MS).toBe(3 * 60 * 1000);
+    expect(resolveWorkspaceDeckRetentionLimit({ isNative: false })).toBe(3);
   });
 
-  it("retains inactive workspaces for ten minutes across app-wide routes", () => {
+  it("retains inactive workspaces for three minutes across app-wide routes", () => {
     const retainedEntries = [retained("A", 1_000), retained("B", 2_000)];
 
     expect(
@@ -59,7 +59,7 @@ describe("reconcileRetainedWorkspaceSelections", () => {
     ).toEqual([retained("B", 2_000)]);
   });
 
-  it("keeps the active workspace and nine most recently activated inactive workspaces", () => {
+  it("keeps the active workspace and two most recently activated inactive workspaces", () => {
     let retainedEntries = Array.from(
       { length: WORKSPACE_DECK_MAX_MOUNTED_WORKSPACES },
       (_, index) => retained(String(index + 1), index + 1),
@@ -67,22 +67,33 @@ describe("reconcileRetainedWorkspaceSelections", () => {
 
     retainedEntries = reconcileRetainedWorkspaceSelections({
       currentEntries: retainedEntries,
-      activeSelection: workspace("11"),
-      now: 11,
+      activeSelection: workspace("4"),
+      now: 4,
     });
 
-    expect(retainedWorkspaceIds(retainedEntries)).toEqual([
-      "11",
-      "10",
-      "9",
-      "8",
-      "7",
-      "6",
-      "5",
-      "4",
-      "3",
-      "2",
-    ]);
+    expect(retainedWorkspaceIds(retainedEntries)).toEqual(["4", "3", "2"]);
+  });
+
+  it("protects workspaces with unsaved modifications from both LRU eviction and TTL expiration", () => {
+    const protectedWorkspaceKeys = new Set(["server:1"]);
+    const currentEntries = [retained("3", 3_000), retained("2", 2_000), retained("1", 1_000)];
+
+    const reconciled = reconcileRetainedWorkspaceSelections({
+      currentEntries,
+      activeSelection: workspace("4"),
+      now: 1_000 + WORKSPACE_DECK_INACTIVE_TTL_MS + 60_000,
+      protectedWorkspaceKeys,
+    });
+
+    expect(retainedWorkspaceIds(reconciled)).toEqual(["4", "1"]);
+    expect(
+      getNextWorkspaceDeckExpirationDelay({
+        entries: reconciled,
+        activeSelection: workspace("4"),
+        now: 1_000 + WORKSPACE_DECK_INACTIVE_TTL_MS + 60_000,
+        protectedWorkspaceKeys,
+      }),
+    ).toBeNull();
   });
 
   it("starts the TTL when the active workspace becomes inactive", () => {

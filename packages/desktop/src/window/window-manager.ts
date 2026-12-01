@@ -12,6 +12,7 @@ import {
 
 import type { WindowState, WindowStateStore } from "../settings/window-state.js";
 import type { DesktopWindowChromeMode } from "./chrome.js";
+import { getWindowLifecycleState, WINDOW_LIFECYCLE_GET_IPC_CHANNEL } from "./lifecycle.js";
 
 const WINDOW_STATE_SAVE_DEBOUNCE_MS = 400;
 const MAC_TRAFFIC_LIGHT_POSITION = { x: 16, y: 14 } as const;
@@ -171,6 +172,20 @@ export function registerWindowManager(input: { mode: DesktopWindowChromeMode }):
 
   ipcMain.handle("paseo:window:isMaximized", (event) => {
     return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
+  });
+
+  ipcMain.handle(WINDOW_LIFECYCLE_GET_IPC_CHANNEL, (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) {
+      return {
+        focused: false,
+        visible: false,
+        minimized: false,
+        occluded: false,
+        screenLocked: false,
+      };
+    }
+    return getWindowLifecycleState(win);
   });
 
   ipcMain.handle("paseo:window:setFullscreen", (event, fullscreen: unknown) => {

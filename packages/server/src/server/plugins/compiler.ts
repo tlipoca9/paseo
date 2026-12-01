@@ -1,13 +1,17 @@
 import { type ChildProcess, fork } from "node:child_process";
 import { createRequire } from "node:module";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import pLimit from "p-limit";
 import { ZodError } from "zod";
+import { resolvePaseoHome } from "../paseo-home.js";
 import type * as build from "./compiler-build.js";
-import type { PluginManifest } from "./manifest.js";
+import { ContentAddressedCompileCache, type CompileCacheArtifact } from "./compile-cache.js";
 import type { CompilerReply } from "./compiler-worker.js";
+import type { PluginManifest } from "./manifest.js";
 
 export {
+  CLIENT_HOST_MODULES,
   SERVER_HOST_MODULES,
   resolveExistingAsarUnpackedEsbuildBinary,
   unpackedEsbuildBinaryFromPackageDir,
@@ -29,6 +33,26 @@ interface TaskResult {
   prepare: void;
 }
 
+export interface PluginCompilerStats {
+  workerSpawns: number;
+  esbuildCompilations: number;
+  cacheHits: number;
+  cacheMisses: number;
+}
+
+export interface PluginCompilerOptions {
+  compileCache?: ContentAddressedCompileCache | null;
+}
+
+export interface CompileDirectoryOptions {
+  cache?: ContentAddressedCompileCache | null;
+  cacheDirectory?: string;
+}
+
+export interface CompiledDirectoryPluginResult extends CompileCacheArtifact {
+  cacheHit: boolean;
+}
+
 const IDLE_TIMEOUT_MS = 1_000;
 const source = import.meta.url.endsWith(".ts");
 const workerUrl = new URL(
@@ -44,42 +68,162 @@ interface CompilerProcess {
   exited: Promise<void>;
 }
 
+const cachesByDirectory = new Map<string, ContentAddressedCompileCache>();
+
+function getCacheForDirectory(cacheDirectory: string): ContentAddressedCompileCache {
+  const resolved = path.resolve(cacheDirectory);
+  let cache = cachesByDirectory.get(resolved);
+  if (!cache) {
+    cache = new ContentAddressedCompileCache({ cacheDirectory: resolved });
+    cachesByDirectory.set(resolved, cache);
+  }
+  return cache;
+}
+
+function toDirectoryResult(
+  artifact: CompileCacheArtifact,
+  cacheHit: boolean,
+): CompiledDirectoryPluginResult {
+  return {
+    manifest: artifact.manifest,
+    clientBundle: artifact.clientBundle,
+    clientBundleHash: artifact.clientBundleHash,
+    serverBundle: artifact.serverBundle,
+    serverBytecode: artifact.serverBytecode,
+    hasNativeAddon: artifact.hasNativeAddon,
+    cacheHit,
+  };
+}
+
 // Reuse the process during a build batch, then release TypeScript's heap.
 // esbuild starts a native child. Terminating a worker thread closes its libuv
 // loop before it can reap that child, leaving a zombie under the daemon PID.
-class PluginCompiler {
+export class PluginCompiler {
   private readonly queue = pLimit(1);
+  private readonly compileCache: ContentAddressedCompileCache | null;
   private worker: CompilerProcess | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private stopping: Promise<unknown> = Promise.resolve();
+  private readonly stats: PluginCompilerStats = {
+    workerSpawns: 0,
+    esbuildCompilations: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+  };
+
+  constructor(options: PluginCompilerOptions = {}) {
+    this.compileCache = options.compileCache ?? null;
+  }
+
+  getStats(): PluginCompilerStats {
+    return { ...this.stats };
+  }
 
   run<T extends CompilerTask>(
     task: T,
     onLog?: (data: Record<string, unknown>, message: string) => void,
   ): Promise<TaskResult[T["kind"]]> {
     return this.queue(async () => {
-      if (this.idleTimer) clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-      await this.stopping;
-      const worker = this.worker ?? this.startWorker();
-      worker.child.ref();
-      worker.child.channel?.ref();
-      try {
-        return await this.request<T>(worker, task, onLog);
-      } finally {
-        if (this.worker === worker) {
-          worker.child.unref();
-          worker.child.channel?.unref();
-          this.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
-          this.idleTimer.unref();
-        } else {
-          await this.stopping;
-        }
+      if (task.kind === "entries" || task.kind === "directory") {
+        this.stats.esbuildCompilations += 1;
       }
+      return this.runQueuedWorkerTask(task, onLog);
     });
   }
 
+  async compileDirectory(
+    directory: string,
+    version: string,
+    builtinId?: string,
+    options?: CompileDirectoryOptions,
+  ): Promise<CompiledDirectoryPluginResult> {
+    const activeCache = this.resolveCache(options);
+    if (activeCache !== null) {
+      const cached = await activeCache.get({ directory, daemonVersion: version, builtinId });
+      if (cached !== null) {
+        this.stats.cacheHits += 1;
+        return toDirectoryResult(cached, true);
+      }
+    }
+
+    return this.queue(async () => {
+      if (activeCache !== null) {
+        const coalesced = await activeCache.get({ directory, daemonVersion: version, builtinId });
+        if (coalesced !== null) {
+          this.stats.cacheHits += 1;
+          return toDirectoryResult(coalesced, true);
+        }
+      }
+      this.stats.cacheMisses += 1;
+      this.stats.esbuildCompilations += 1;
+      const compiled = await this.runQueuedWorkerTask({
+        kind: "directory",
+        directory,
+        version,
+        builtinId,
+      });
+      const artifact: CompileCacheArtifact = {
+        manifest: compiled.manifest,
+        clientBundle: compiled.clientBundle,
+        clientBundleHash: compiled.clientBundleHash,
+        serverBundle: compiled.serverBundle,
+        serverBytecode: compiled.serverBytecode,
+        hasNativeAddon: compiled.hasNativeAddon,
+      };
+      if (activeCache !== null) {
+        await activeCache.put({
+          directory,
+          daemonVersion: version,
+          builtinId,
+          artifact,
+          dependencyFiles: compiled.dependencyFiles,
+        });
+      }
+      return toDirectoryResult(artifact, false);
+    });
+  }
+
+  async dispose(): Promise<void> {
+    const worker = this.worker;
+    if (worker) {
+      worker.child.ref();
+      this.stopWorker(worker);
+    }
+    await this.stopping;
+  }
+
+  private resolveCache(options?: CompileDirectoryOptions): ContentAddressedCompileCache | null {
+    if (options?.cache !== undefined) return options.cache;
+    if (options?.cacheDirectory) return getCacheForDirectory(options.cacheDirectory);
+    return this.compileCache;
+  }
+
+  private async runQueuedWorkerTask<T extends CompilerTask>(
+    task: T,
+    onLog?: (data: Record<string, unknown>, message: string) => void,
+  ): Promise<TaskResult[T["kind"]]> {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    await this.stopping;
+    const worker = this.worker ?? this.startWorker();
+    worker.child.ref();
+    worker.child.channel?.ref();
+    try {
+      return await this.request<T>(worker, task, onLog);
+    } finally {
+      if (this.worker === worker) {
+        worker.child.unref();
+        worker.child.channel?.unref();
+        this.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
+        this.idleTimer.unref();
+      } else {
+        await this.stopping;
+      }
+    }
+  }
+
   private startWorker(): CompilerProcess {
+    this.stats.workerSpawns += 1;
     const child = fork(workerUrl, [], {
       execArgv: workerExecArgv,
       serialization: "advanced",
@@ -169,6 +313,17 @@ export function compilePlugin(entries: Parameters<typeof build.compilePlugin>[0]
   return runCompilerTask({ kind: "entries", entries });
 }
 
-export function compileDirectoryPlugin(directory: string, version: string, builtinId?: string) {
-  return runCompilerTask({ kind: "directory", directory, version, builtinId });
+export function compileDirectoryPlugin(
+  directory: string,
+  version: string,
+  builtinId?: string,
+  options?: CompileDirectoryOptions,
+): Promise<CompiledDirectoryPluginResult> {
+  let effectiveOptions = options;
+  if (effectiveOptions === undefined && process.env.PASEO_HOME) {
+    effectiveOptions = {
+      cacheDirectory: path.join(resolvePaseoHome(), "cache", "plugins"),
+    };
+  }
+  return compiler.compileDirectory(directory, version, builtinId, effectiveOptions);
 }
