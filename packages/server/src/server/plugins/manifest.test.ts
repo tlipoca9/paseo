@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { readPluginManifest } from "./manifest.js";
+import {
+  parsePluginActivationEvent,
+  readPluginManifest,
+  resolvePluginRuntimeConfig,
+} from "./manifest.js";
 
 const directories: string[] = [];
 const examplesDirectory = fileURLToPath(
@@ -160,5 +164,133 @@ describe("plugin manifest", () => {
       await writeFile(manifest, JSON.stringify({ id: "prepared", build }));
       await expect(readPluginManifest(directory)).rejects.toThrow();
     }
+  });
+
+  it("parses optional runtime declarations and resolves backward-compatible defaults", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "paseo-plugin-manifest-"));
+    directories.push(directory);
+    const manifestPath = path.join(directory, "paseo-plugin.json");
+
+    await writeFile(manifestPath, JSON.stringify({ id: "legacy-plugin", futureField: true }));
+    const legacy = await readPluginManifest(directory);
+    expect(legacy).toEqual({ id: "legacy-plugin" });
+    expect(resolvePluginRuntimeConfig(legacy.runtime)).toEqual({
+      isolation: "shared",
+      activationEvents: [{ kind: "startup" }],
+      activatesOnStartup: true,
+      idleUnloadMs: null,
+    });
+
+    const configured = {
+      id: "lazy-share",
+      runtime: {
+        isolation: "process" as const,
+        activationEvents: [
+          "onHook:agent.turn.finish.before",
+          "onRpc:share.create",
+          "onProvider:my-provider",
+          "onUsageSource:my-usage",
+        ],
+        idleUnloadMs: 60_000,
+      },
+    };
+    await writeFile(
+      manifestPath,
+      JSON.stringify({ ...configured, extraTopLevel: { ignored: true } }),
+    );
+    const parsed = await readPluginManifest(directory);
+    expect(parsed).toEqual(configured);
+    expect(resolvePluginRuntimeConfig(parsed.runtime)).toEqual({
+      isolation: "process",
+      activationEvents: [
+        { kind: "hook", name: "agent.turn.finish.before" },
+        { kind: "rpc", method: "share.create" },
+        { kind: "provider", providerId: "my-provider" },
+        { kind: "usageSource", sourceId: "my-usage" },
+      ],
+      activatesOnStartup: false,
+      idleUnloadMs: 60_000,
+    });
+
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        id: "eager-with-idle",
+        runtime: {
+          isolation: "shared",
+          activationEvents: ["onStartup"],
+          idleUnloadMs: 10_000,
+        },
+      }),
+    );
+    const eager = await readPluginManifest(directory);
+    expect(resolvePluginRuntimeConfig(eager.runtime)).toEqual({
+      isolation: "shared",
+      activationEvents: [{ kind: "startup" }],
+      activatesOnStartup: true,
+      idleUnloadMs: null,
+    });
+
+    expect(parsePluginActivationEvent("onStartup")).toEqual({ kind: "startup" });
+  });
+
+  it("accepts an empty runtime block with default resolution", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "paseo-plugin-manifest-"));
+    directories.push(directory);
+    await writeFile(
+      path.join(directory, "paseo-plugin.json"),
+      JSON.stringify({ id: "empty-runtime", runtime: {} }),
+    );
+    const parsed = await readPluginManifest(directory);
+    expect(parsed).toEqual({ id: "empty-runtime", runtime: {} });
+    expect(resolvePluginRuntimeConfig(parsed.runtime)).toEqual({
+      isolation: "shared",
+      activationEvents: [{ kind: "startup" }],
+      activatesOnStartup: true,
+      idleUnloadMs: null,
+    });
+  });
+
+  it.each([
+    { runtime: "shared" },
+    { runtime: null },
+    { runtime: { isolation: "worker" } },
+    { runtime: { isolation: "in-process" } },
+    { runtime: { isolation: "" } },
+    { runtime: { isolation: 1 } },
+    { runtime: { isolaton: "process" } },
+    { runtime: { activationEvents: [] } },
+    { runtime: { activationEvents: "onStartup" } },
+    { runtime: { activationEvents: ["*"] } },
+    { runtime: { activationEvents: ["startup"] } },
+    { runtime: { activationEvents: [" onStartup"] } },
+    { runtime: { activationEvents: ["onStartup "] } },
+    { runtime: { activationEvents: ["onUnknown:foo"] } },
+    { runtime: { activationEvents: ["hook:agent.turn.before"] } },
+    { runtime: { activationEvents: ["onHook:"] } },
+    { runtime: { activationEvents: ["onHook:agent.unknown.hook"] } },
+    { runtime: { activationEvents: ["onRpc:"] } },
+    { runtime: { activationEvents: ["onRpc:InvalidName"] } },
+    { runtime: { activationEvents: ["onRpc:has space"] } },
+    { runtime: { activationEvents: ["onProvider:"] } },
+    { runtime: { activationEvents: ["onProvider:BAD"] } },
+    { runtime: { activationEvents: ["onUsageSource:"] } },
+    { runtime: { activationEvents: ["onUsageSource:BAD"] } },
+    { runtime: { activationEvents: [42] } },
+    { runtime: { idleUnloadMs: 0 } },
+    { runtime: { idleUnloadMs: -1 } },
+    { runtime: { idleUnloadMs: -60_000 } },
+    { runtime: { idleUnloadMs: 1.5 } },
+    { runtime: { idleUnloadMs: "5000" } },
+    { runtime: { idleUnloadMs: null } },
+    { runtime: { idleUnloadMs: true } },
+  ])("rejects invalid runtime declaration: %j", async (fields) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "paseo-plugin-manifest-"));
+    directories.push(directory);
+    await writeFile(
+      path.join(directory, "paseo-plugin.json"),
+      JSON.stringify({ id: "example", futureField: true, ...fields }),
+    );
+    await expect(readPluginManifest(directory)).rejects.toThrow();
   });
 });
