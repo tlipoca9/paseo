@@ -7,13 +7,14 @@ import type {
 export interface RecordedSend {
   sessionId: string;
   text?: string;
-  binaryBase64?: string;
+  binary?: Uint8Array;
 }
 
 export interface FakeLocalDaemonTransportRpc extends LocalDaemonTransportRpc {
   readonly openCalls: OpenLocalTransportSessionInput[];
   readonly recordedSends: RecordedSend[];
   readonly closedSessions: string[];
+  readonly creditedBytes: Array<{ sessionId: string; bytes: number }>;
   resolveRegistration(): void;
   rejectOpen(error: Error): void;
   resolveListen(cleanup: () => void): void;
@@ -25,6 +26,7 @@ export function createFakeLocalDaemonTransportRpc(): FakeLocalDaemonTransportRpc
   const openCalls: OpenLocalTransportSessionInput[] = [];
   const recordedSends: RecordedSend[] = [];
   const closedSessions: string[] = [];
+  const creditedBytes: Array<{ sessionId: string; bytes: number }> = [];
   let eventHandler: ((event: LocalDaemonTransportEvent) => void) | null = null;
   let resolveRegistrationPromise: (() => void) | null = null;
   let rejectRegistrationPromise: ((error: Error) => void) | null = null;
@@ -35,6 +37,7 @@ export function createFakeLocalDaemonTransportRpc(): FakeLocalDaemonTransportRpc
     openCalls,
     recordedSends,
     closedSessions,
+    creditedBytes,
     openSession(input) {
       openCalls.push(input);
       return new Promise<void>((resolve, reject) => {
@@ -50,10 +53,21 @@ export function createFakeLocalDaemonTransportRpc(): FakeLocalDaemonTransportRpc
       });
     },
     async sendMessage(input) {
-      recordedSends.push(input);
+      let binary: Uint8Array | undefined;
+      if (input.binary instanceof Uint8Array || input.binary instanceof ArrayBuffer) {
+        binary = new Uint8Array(input.binary);
+      }
+      recordedSends.push({
+        sessionId: input.sessionId,
+        ...(input.text !== undefined ? { text: input.text } : {}),
+        ...(binary !== undefined ? { binary } : {}),
+      });
     },
     async closeSession(sessionId) {
       closedSessions.push(sessionId);
+    },
+    acknowledgeBytes(sessionId, bytes) {
+      creditedBytes.push({ sessionId, bytes });
     },
     resolveRegistration() {
       if (!resolveRegistrationPromise) {

@@ -462,6 +462,8 @@ export interface PaseoDaemon {
   stop(options?: { keepTerminals?: boolean }): Promise<void>;
   getListenTarget(): ListenTarget | null;
   getServerId(): string;
+  getPhysicalWebSocketCount(): number;
+  getActiveMuxConnectionCount(): number;
 }
 
 export interface PaseoDaemonDependencies {
@@ -2300,6 +2302,8 @@ async function assemblePaseoDaemon({
     stop,
     getListenTarget: () => boundListenTarget,
     getServerId: () => serverId,
+    getPhysicalWebSocketCount: () => wsServer?.getPhysicalSocketCount() ?? 0,
+    getActiveMuxConnectionCount: () => wsServer?.getActiveMuxConnectionCount() ?? 0,
   };
 }
 

@@ -4757,6 +4757,7 @@ export class AgentManager {
 
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
+    this.timeline.releaseActiveBuffer(agentId);
     if (!nextRecord.internal) this.dispatchStoredAgentState(nextRecord);
 
     await this.fireAgentArchived(agentId);
@@ -7061,6 +7062,7 @@ export class AgentManager {
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
     // The flushed output belongs before the closed state.
     await this.timeline.settled({ agentId: agent.id });
+    this.timeline.releaseActiveBuffer(agent.id);
     this.agents.delete(agent.id);
     this.previousStatuses.delete(agent.id);
     if (agent.unsubscribeSession) {
@@ -7106,6 +7108,7 @@ export class AgentManager {
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
     this.clearProviderBackgroundWork(agentId);
+    this.timeline.releaseActiveBuffer(agentId);
   }
 
   private emitClosedAgent(

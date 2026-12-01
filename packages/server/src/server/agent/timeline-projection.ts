@@ -172,7 +172,7 @@ function mergeIdentityMetadata(
   };
 }
 
-function projectionItemIdentity(item: AgentTimelineItem): string | null {
+export function projectionItemIdentity(item: AgentTimelineItem): string | null {
   const identity = timelineItemIdentity(item);
   if (identity !== null) return `${item.type}:${identity}`;
   if (item.type === "user_message" && item.messageId) {
@@ -572,7 +572,9 @@ export class TimelineProjection {
   isRetired(row: Pick<AgentTimelineRow, "item" | "turnId">): boolean {
     if (row.turnId !== undefined && this.retiredTurnIds.has(row.turnId)) return true;
     const identity = timelineItemIdentity(row.item);
-    if (identity === null || this.identities.has(identity)) return false;
+    if (identity === null) return false;
+    const projectionIdentity = projectionItemIdentity(row.item);
+    if (projectionIdentity !== null && this.identities.has(projectionIdentity)) return false;
     return this.retiredIdentities.has(identity);
   }
 

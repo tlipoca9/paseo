@@ -1,7 +1,10 @@
 import { limitAgentTimelineItemContent } from "../../agent-timeline-content.js";
 import type {
+  AgentTimelineFetchDirection,
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
+  AgentTimelineWindow,
+  TimelineDeferredPayloadMeta,
 } from "../../agent-timeline-store-types.js";
 import type {
   ProjectedTimelinePageOptions,
@@ -19,20 +22,28 @@ export interface TimelinePageHistory {
   activeSegmentStartSeq: number;
 }
 
-/**
- * The fetch contract every backend shares: cursor validation, gap and stale-cursor resets, and the
- * served item budget. `selectPage` is the backend's projected page selection.
- */
-export function fetchTimelinePage(input: {
+export interface TimelinePageSelectionResult extends ProjectedTimelinePageSelection {
+  deferredPayloads?: TimelineDeferredPayloadMeta[];
+}
+
+export interface TimelinePagePlan {
   history: TimelinePageHistory;
-  options: AgentTimelineFetchOptions;
-  selectPage: (options: ProjectedTimelinePageOptions) => ProjectedTimelinePageSelection;
-}): AgentTimelineFetchResult {
-  const { history, options } = input;
+  direction: AgentTimelineFetchDirection;
+  reset: boolean;
+  staleCursor: boolean;
+  gap: boolean;
+  window: AgentTimelineWindow;
+  pageOptions: ProjectedTimelinePageOptions;
+}
+
+export function resolveTimelinePagePlan(
+  history: TimelinePageHistory,
+  options: AgentTimelineFetchOptions,
+): TimelinePagePlan {
   const direction = options.direction ?? "tail";
   const cursor = options.cursor;
   const hasRows = history.minSeq !== 0;
-  const window = {
+  const window: AgentTimelineWindow = {
     minSeq: history.minSeq,
     maxSeq: history.nextSeq - 1,
     nextSeq: history.nextSeq,
@@ -49,20 +60,34 @@ export function fetchTimelinePage(input: {
     cursor !== undefined &&
     ((hasRows && cursor.seq < history.minSeq - 1) || cursor.seq > window.maxSeq);
   const reset = staleCursor || gap;
-  const page = input.selectPage({
-    bounds: window,
-    direction: reset ? "tail" : direction,
-    cursorSeq: cursor?.seq,
-    limit: options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT,
-    wholeTurns: options.wholeTurns,
-  });
   return {
-    epoch: history.epoch,
+    history,
     direction,
     reset,
     staleCursor,
     gap,
     window,
+    pageOptions: {
+      bounds: window,
+      direction: reset ? "tail" : direction,
+      cursorSeq: cursor?.seq,
+      limit: options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT,
+      wholeTurns: options.wholeTurns,
+    },
+  };
+}
+
+export function finalizeTimelinePageResult(
+  plan: TimelinePagePlan,
+  page: TimelinePageSelectionResult,
+): AgentTimelineFetchResult {
+  const result: AgentTimelineFetchResult = {
+    epoch: plan.history.epoch,
+    direction: plan.direction,
+    reset: plan.reset,
+    staleCursor: plan.staleCursor,
+    gap: plan.gap,
+    window: plan.window,
     hasOlder: page.hasOlder,
     hasNewer: page.hasNewer,
     startSeq: page.startSeq,
@@ -74,7 +99,35 @@ export function fetchTimelinePage(input: {
       }),
     ),
     retirements: page.retirements,
-    retirementCount: history.retirementCount,
-    activeSegmentStartSeq: history.activeSegmentStartSeq,
+    retirementCount: plan.history.retirementCount,
+    activeSegmentStartSeq: plan.history.activeSegmentStartSeq,
   };
+  if (page.deferredPayloads && page.deferredPayloads.length > 0) {
+    result.deferredPayloads = page.deferredPayloads;
+  }
+  return result;
+}
+
+/**
+ * The fetch contract every backend shares: cursor validation, gap and stale-cursor resets, and the
+ * served item budget. `selectPage` is the backend's projected page selection.
+ */
+export function fetchTimelinePage(input: {
+  history: TimelinePageHistory;
+  options: AgentTimelineFetchOptions;
+  selectPage: (options: ProjectedTimelinePageOptions) => TimelinePageSelectionResult;
+}): AgentTimelineFetchResult {
+  const plan = resolveTimelinePagePlan(input.history, input.options);
+  const page = input.selectPage(plan.pageOptions);
+  return finalizeTimelinePageResult(plan, page);
+}
+
+export async function fetchTimelinePageAsync(input: {
+  history: TimelinePageHistory;
+  options: AgentTimelineFetchOptions;
+  selectPage: (options: ProjectedTimelinePageOptions) => Promise<TimelinePageSelectionResult>;
+}): Promise<AgentTimelineFetchResult> {
+  const plan = resolveTimelinePagePlan(input.history, input.options);
+  const page = await input.selectPage(plan.pageOptions);
+  return finalizeTimelinePageResult(plan, page);
 }

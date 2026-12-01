@@ -2,9 +2,18 @@ import { describe, expect, it } from "vitest";
 import type { AgentTimelineItem } from "../agent-sdk-types.js";
 import type { AgentTimelineFetchOptions } from "../agent-timeline-store-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
-import type { AsyncReadQuery, DaemonDatabase, ReadSql, WriteSql } from "../../database/index.js";
+import {
+  DatabaseSchemaTooNewError,
+  openDaemonDatabase,
+  type AsyncReadQuery,
+  type DaemonDatabase,
+  type ReadSql,
+  type SchemaModule,
+  type WriteSql,
+} from "../../database/index.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { MemoryTimelineBackend } from "./internal/memory-backend.js";
-import { SqliteTimelineBackend } from "./internal/sqlite-backend.js";
+import { SqliteTimelineBackend, timelineSchema } from "./internal/sqlite-backend.js";
 import { nextTestDatabasePath } from "../../test-utils/test-database-path.js";
 import { DeferredTimelineBackend, openTestTimelineDatabase } from "./testing.js";
 import {
@@ -516,5 +525,408 @@ describe("SQLite timeline reads", () => {
     expect(database.rowsRead).toBeLessThan(5);
     await timeline.close();
     database.close();
+  });
+});
+
+describe("SQLite timeline v3 cold/hot blob storage", () => {
+  function externalizedRowBytes(database: DaemonDatabase): Array<{
+    seq_start: number;
+    row_bytes: number;
+    total_text_bytes: number;
+    payload_blob_hash: string | null;
+    inline_payload: string | null;
+  }> {
+    return database.read((sql) =>
+      sql.all(
+        "SELECT seq_start, length(CAST(row AS BLOB)) AS row_bytes, " +
+          "length(CAST(row AS BLOB)) + length(CAST(COALESCE(timestamp, '') AS BLOB)) + " +
+          "length(CAST(COALESCE(summary, '') AS BLOB)) + " +
+          "length(CAST(COALESCE(payload_blob_hash, '') AS BLOB)) + " +
+          "length(CAST(COALESCE(inline_payload, '') AS BLOB)) + " +
+          "length(CAST(COALESCE(identity, '') AS BLOB)) + " +
+          "length(CAST(COALESCE(turn_id, '') AS BLOB)) + " +
+          "length(CAST(item_type AS BLOB)) AS total_text_bytes, " +
+          "payload_blob_hash, inline_payload " +
+          "FROM timeline_rows ORDER BY seq_start",
+      ),
+    );
+  }
+
+  it("externalizes payloads > 2048 B with < 300 B skeleton rows, deduplicates by SHA-256, and keeps <= 2048 B inline", () => {
+    const database = openTestTimelineDatabase();
+    const backend = new SqliteTimelineBackend(database);
+    backend.create(scope, { epoch: "e" });
+
+    const repeatedOutput = "PASS packages/server/src/server/agent/timeline.test.ts\n".repeat(120);
+    const largeToolDetail = {
+      type: "shell" as const,
+      command: "npx vitest run",
+      output: repeatedOutput,
+      exitCode: 0,
+    };
+    const largePromptText = `Prompt body\0\ud83d\ude00 ${"context line\n".repeat(300)}`;
+    const largeHandoff = `<handoff>\0${"handoff detail\n".repeat(300)}</handoff>`;
+
+    backend.append(scope, [
+      entry({ type: "user_message", text: "short prompt", messageId: "u-short" }, { turnId: "t1" }),
+      entry(
+        {
+          type: "tool_call",
+          callId: "call-1",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: largeToolDetail,
+        },
+        { turnId: "t1" },
+      ),
+      entry(
+        {
+          type: "tool_call",
+          callId: "call-2",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: largeToolDetail,
+        },
+        { turnId: "t1" },
+      ),
+      entry(
+        {
+          type: "user_message",
+          text: largePromptText,
+          messageId: "u-big",
+          clientMessageId: "c-big",
+        },
+        { turnId: "t2", providerPromptText: largeHandoff },
+      ),
+    ]);
+
+    const rows = externalizedRowBytes(database);
+    expect(rows).toHaveLength(4);
+
+    // Row 1 (short prompt <= 2048 B): stays inline, no blob
+    expect(rows[0]!.payload_blob_hash).toBeNull();
+    expect(rows[0]!.inline_payload).not.toBeNull();
+
+    // Rows 2, 3, 4 (> 2048 B): externalized, inline_payload NULL, strictly < 300 B in timeline_rows
+    for (const row of rows.slice(1)) {
+      expect(row.payload_blob_hash).not.toBeNull();
+      expect(row.inline_payload).toBeNull();
+      expect(row.row_bytes).toBeLessThan(150);
+      expect(row.total_text_bytes).toBeLessThan(300);
+    }
+
+    // Identical tool payloads deduplicated to the exact same SHA-256 hash
+    expect(rows[1]!.payload_blob_hash).toBe(rows[2]!.payload_blob_hash);
+    const blobCount = database.read(
+      (sql) => sql.get<{ count: number }>("SELECT COUNT(*) AS count FROM timeline_blobs")!.count,
+    );
+    expect(blobCount).toBe(2);
+
+    // Full read round-trips every field including providerPromptText and NUL/surrogates
+    const readBack = backend.readRows(scope);
+    expect(readBack[1]!.item).toMatchObject({ callId: "call-1", detail: largeToolDetail });
+    expect(readBack[2]!.item).toMatchObject({ callId: "call-2", detail: largeToolDetail });
+    expect(readBack[3]!.item).toMatchObject({ type: "user_message", text: largePromptText });
+    expect(readBack[3]!.providerPromptText).toBe(largeHandoff);
+    database.close();
+  });
+
+  it("compacts streamed text chunks exceeding 2 KB into timeline_blobs while preserving NUL and split surrogates", () => {
+    const database = openTestTimelineDatabase();
+    const backend = new SqliteTimelineBackend(database);
+    backend.create(scope, { epoch: "e" });
+
+    const chunks = [
+      "prefix\0",
+      "\ud83d",
+      "\ude00 ",
+      ...Array.from({ length: 10 }, (_, i) => `chunk-${i} ${"x".repeat(400)}\n`),
+    ];
+    for (const chunk of chunks) {
+      backend.append(scope, [entry({ type: "assistant_message", text: chunk }, { turnId: "t1" })]);
+    }
+    // Appending a non-continuing row seals the completed streamed message into timeline_blobs
+    backend.append(scope, [entry({ type: "user_message", text: "next" }, { turnId: "t2" })]);
+
+    const remainingTextChunks = database.read(
+      (sql) => sql.get<{ count: number }>("SELECT COUNT(*) AS count FROM timeline_text")!.count,
+    );
+    expect(remainingTextChunks).toBe(0);
+
+    const rows = externalizedRowBytes(database);
+    expect(rows[0]!.payload_blob_hash).not.toBeNull();
+    expect(rows[0]!.total_text_bytes).toBeLessThan(300);
+
+    const readBack = backend.readRows(scope);
+    expect(readBack[0]!.item).toEqual({
+      type: "assistant_message",
+      text: chunks.join(""),
+    });
+    database.close();
+  });
+
+  it("protects retired and shared blobs during gcOrphanBlobs and cleans up blobs from deleted root and child scopes", () => {
+    const database = openTestTimelineDatabase();
+    const backend = new SqliteTimelineBackend(database);
+    const otherScope: TimelineScope = { agentId: "survivor" };
+    const childScope: TimelineScope = { agentId: "agent", subagentId: "child-1" };
+
+    backend.create(scope, { epoch: "e1" });
+    backend.create(otherScope, { epoch: "e2" });
+    backend.create(childScope, { epoch: "ec" });
+
+    const sharedOutput = "shared output line\n".repeat(250);
+    const uniqueRootOutput = "unique root output\n".repeat(250);
+    const uniqueChildOutput = "unique child output\n".repeat(250);
+    const retiredOutput = "retired turn output\n".repeat(250);
+
+    backend.append(scope, [
+      entry({ type: "user_message", text: "turn 1", messageId: "m1" }, { turnId: "t1" }),
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-shared",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "shared", output: sharedOutput, exitCode: 0 },
+        },
+        { turnId: "t1" },
+      ),
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-unique",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "unique", output: uniqueRootOutput, exitCode: 0 },
+        },
+        { turnId: "t1" },
+      ),
+      entry({ type: "user_message", text: "turn 2", messageId: "m2" }, { turnId: "t2" }),
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-retire",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "retire", output: retiredOutput, exitCode: 0 },
+        },
+        { turnId: "t2" },
+      ),
+    ]);
+    backend.append(otherScope, [
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-other",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "shared", output: sharedOutput, exitCode: 0 },
+        },
+        { turnId: "o1" },
+      ),
+    ]);
+    backend.append(childScope, [
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-child",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "child", output: uniqueChildOutput, exitCode: 0 },
+        },
+        { turnId: "ch1" },
+      ),
+    ]);
+
+    const blobCount = () =>
+      database.read(
+        (sql) => sql.get<{ count: number }>("SELECT COUNT(*) AS count FROM timeline_blobs")!.count,
+      );
+    expect(blobCount()).toBe(4);
+
+    // Retiring turn 2 keeps its blob referenced in timeline_rows; GC must not delete it.
+    backend.retire(scope, { retireFromSeq: 4, selectChildren: () => [] });
+    expect(backend.gcOrphanBlobs({ limit: 100 })).toEqual({ deleted: 0 });
+    expect(blobCount()).toBe(4);
+    expect(backend.retiredRows(scope)[1]!.item).toMatchObject({
+      callId: "c-retire",
+      detail: { output: retiredOutput },
+    });
+
+    // Deleting root cascades to child scope; GC deletes uniqueRoot, retired, and uniqueChild blobs,
+    // while keeping sharedOutput referenced by survivor.
+    backend.delete(scope);
+    expect(backend.gcOrphanBlobs({ limit: 100 })).toEqual({ deleted: 3 });
+    expect(blobCount()).toBe(1);
+    expect(backend.readRows(otherScope)[0]!.item).toMatchObject({
+      callId: "c-other",
+      detail: { output: sharedOutput },
+    });
+    database.close();
+  });
+
+  it("refuses downgrade from schema v3 to v2 reader", () => {
+    const file = nextTestDatabasePath();
+    const dbV3 = openDaemonDatabase({
+      path: file,
+      modules: [timelineSchema],
+      logger: createTestLogger(),
+    });
+    dbV3.close();
+
+    const v2Schema: SchemaModule = {
+      name: "timeline",
+      migrations: timelineSchema.migrations.slice(0, 2),
+    };
+    expect(() =>
+      openDaemonDatabase({ path: file, modules: [v2Schema], logger: createTestLogger() }),
+    ).toThrow(DatabaseSchemaTooNewError);
+  });
+
+  it("supports skeleton and expanded fetch modes with zero blob reads for collapsed tools and batch hydration via hydrateRows/hydrateRowsAsync", async () => {
+    const rawDb = openTestTimelineDatabase();
+    const database = new CountingDatabase(rawDb);
+    const backend = new SqliteTimelineBackend(database);
+    const timeline = new AgentTimeline(backend);
+    await timeline.create(scope, { epoch: "e" });
+
+    const bigPrompt = `User question ${"detail ".repeat(400)}`;
+    const bigToolOutput1 = "stdout line 1\n".repeat(300);
+    const bigToolOutput2 = "stdout line 2\n".repeat(300);
+    const bigReply = `Assistant answer ${"markdown ".repeat(400)}`;
+
+    await timeline.append(scope, [
+      entry({ type: "user_message", text: bigPrompt, messageId: "m1" }, { turnId: "t1" }),
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-short",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "echo hi", output: "hi", exitCode: 0 },
+        },
+        { turnId: "t1" },
+      ),
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-big-1",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "npm test", output: bigToolOutput1, exitCode: 0 },
+        },
+        { turnId: "t1" },
+      ),
+      entry(
+        {
+          type: "tool_call",
+          callId: "c-big-2",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "git diff", output: bigToolOutput2, exitCode: 0 },
+        },
+        { turnId: "t1" },
+      ),
+      entry({ type: "assistant_message", text: bigReply }, { turnId: "t1" }),
+    ]);
+
+    // Default fetch ("full") has no deferredPayloads and returns complete content
+    const fullPage = backend.fetch(scope, { direction: "tail", limit: 20 });
+    expect(fullPage.deferredPayloads).toBeUndefined();
+    expect(fullPage.rows).toHaveLength(5);
+
+    // Skeleton mode reads 0 blobs
+    database.rowsRead = 0;
+    const skeletonPage = backend.fetch(scope, {
+      direction: "tail",
+      limit: 20,
+      payloadMode: "skeleton",
+    });
+    const skeletonReads = database.rowsRead;
+    expect(skeletonPage.rows).toHaveLength(5);
+    expect(skeletonPage.deferredPayloads?.map((d) => d.seqStart)).toEqual([1, 2, 3, 4, 5]);
+    expect(skeletonPage.rows[2]!.item).toMatchObject({
+      type: "tool_call",
+      callId: "c-big-1",
+      detail: { type: "shell" },
+    });
+    expect(
+      "output" in (skeletonPage.rows[2]!.item as { detail: Record<string, unknown> }).detail,
+    ).toBe(false);
+
+    // Expanded mode hydrates messages + inline short tool + explicitly requested seqStart 3,
+    // leaving only collapsed externalized tool seqStart 4 deferred.
+    database.rowsRead = 0;
+    const expandedPage = backend.fetch(scope, {
+      direction: "tail",
+      limit: 20,
+      payloadMode: "expanded",
+      expandedSeqStarts: [3],
+    });
+    expect(expandedPage.deferredPayloads?.map((d) => d.seqStart)).toEqual([4]);
+    expect(expandedPage.rows[0]!.item).toEqual({
+      type: "user_message",
+      text: bigPrompt,
+      messageId: "m1",
+    });
+    expect(expandedPage.rows[1]!.item).toMatchObject({
+      callId: "c-short",
+      detail: { output: "hi" },
+    });
+    expect(expandedPage.rows[2]!.item).toMatchObject({
+      callId: "c-big-1",
+      detail: { output: bigToolOutput1 },
+    });
+    expect(expandedPage.rows[4]!.item).toEqual({
+      type: "assistant_message",
+      text: bigReply,
+    });
+    // Skeleton read strictly fewer rows than expanded because expanded hydrated 3 blobs
+    expect(skeletonReads).toBeLessThan(database.rowsRead);
+
+    // Batch hydrate on demand (sync + async off-thread + via AgentTimeline)
+    const hydratedSync = backend.hydrateRows(scope, [4, 3, 999]);
+    expect(hydratedSync).toEqual([fullPage.rows[2], fullPage.rows[3]]);
+
+    const hydratedAsync = await backend.hydrateRowsAsync(scope, [4, 3, 999]);
+    expect(hydratedAsync).toEqual(hydratedSync);
+
+    const hydratedViaTimeline = await timeline.hydrateRows(scope, [4]);
+    expect(hydratedViaTimeline).toEqual([fullPage.rows[3]]);
+
+    // Off-thread fetchAsync matches synchronous fetch across directions and modes
+    for (const options of [
+      { direction: "tail", limit: 20 } as AgentTimelineFetchOptions,
+      { direction: "tail", limit: 2, wholeTurns: true } as AgentTimelineFetchOptions,
+      {
+        direction: "tail",
+        limit: 20,
+        payloadMode: "expanded",
+        expandedSeqStarts: [3],
+      } as AgentTimelineFetchOptions,
+      { direction: "tail", limit: 20, payloadMode: "skeleton" } as AgentTimelineFetchOptions,
+      {
+        direction: "before",
+        limit: 2,
+        cursor: { epoch: "e", seq: 4 },
+      } as AgentTimelineFetchOptions,
+      { direction: "after", limit: 3, cursor: { epoch: "e", seq: 1 } } as AgentTimelineFetchOptions,
+    ]) {
+      expect(await backend.fetchAsync(scope, options)).toEqual(backend.fetch(scope, options));
+    }
+
+    await timeline.close();
+    rawDb.close();
   });
 });
