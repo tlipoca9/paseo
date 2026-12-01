@@ -66,6 +66,12 @@ export const CLIENT_CAPS = {
   // An agent sender's steer means wait-for-turn-end from clients without it, because older
   // CLIs and connected hosts send an explicit steer for every default agent send.
   agentActiveTurnBehaviors: "agent_active_turn_behaviors",
+  // COMPAT(localTransportMultiplex): added in v0.18.2, remove fallback after 2027-06-01.
+  // Transport-owned opt-in for single-connection channel multiplexing (0x32-0x36).
+  multiplex: "multiplex",
+  // COMPAT(binaryStreamV1): added in v0.18.2, remove JSON fallback after 2027-06-01.
+  // Value is "binary-v1" (or "json"); older peers omit it and stay on JSON text frames.
+  encoding: "encoding",
 } as const;
 
 export type ClientCapability = (typeof CLIENT_CAPS)[keyof typeof CLIENT_CAPS];

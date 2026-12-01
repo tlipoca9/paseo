@@ -7,6 +7,14 @@ import {
 } from "./file-transfer.js";
 import { decodePluginFrame, PluginFrameOpcode, type PluginFrame } from "./plugin.js";
 import {
+  decodeBinaryStreamFrame,
+  decodeMuxFrame,
+  isBinaryStreamOpcode,
+  isMuxOpcode,
+  type BinaryStreamFrame,
+  type MuxFrame,
+} from "./stream-mux.js";
+import {
   decodeTerminalStreamFrame,
   TerminalStreamOpcode,
   type TerminalStreamFrame,
@@ -17,11 +25,19 @@ export type BinaryFrame =
   | { kind: "host_route"; frame: HostRouteFrame }
   | { kind: "terminal"; frame: TerminalStreamFrame }
   | { kind: "file_transfer"; frame: FileTransferFrame }
-  | { kind: "plugin"; frame: PluginFrame };
+  | { kind: "plugin"; frame: PluginFrame }
+  | { kind: "mux"; frame: MuxFrame }
+  | { kind: "stream"; frame: BinaryStreamFrame };
 
 export function decodeBinaryFrame(bytes: Uint8Array): BinaryFrame | null {
   if (Object.values(DiffOpcode).some((opcode) => opcode === bytes[0])) {
     return { kind: "diff", frame: decodeDiffFrame(bytes) };
+  }
+  if (isMuxOpcode(bytes[0])) {
+    return { kind: "mux", frame: decodeMuxFrame(bytes) };
+  }
+  if (isBinaryStreamOpcode(bytes[0])) {
+    return { kind: "stream", frame: decodeBinaryStreamFrame(bytes) };
   }
   return decodeExistingBinaryFrame(bytes);
 }
