@@ -626,6 +626,7 @@ class AcpRuntime {
   private commandWaiter: (() => void) | null = null;
   private receivedInitialCommands = false;
   private messageSequence = 0;
+  private activeTurnLastAssistantId: string | null = null;
   /**
    * Fallback ids for streamed chunks that carry no `messageId`, one per
    * chunk kind. Consecutive chunks of a kind continue the same timeline
@@ -975,6 +976,7 @@ class AcpRuntime {
     this.replayWindow = null;
     const turnId = `acp:${input.prompt.clientMessageId}`;
     this.fallbackChunkIds.clear();
+    this.activeTurnLastAssistantId = null;
     this.emit({
       type: "timeline.item",
       sessionId: this.options.boundarySessionId,
@@ -1040,14 +1042,16 @@ class AcpRuntime {
           await this.settleDeferredPrompt(activePrompt);
           return undefined;
         }
-        this.finishPromptTurn(turnId, state);
+        await this.finishPromptTurnAndMaybeRetire(turnId, state);
         return undefined;
       },
       async (error): Promise<void> => {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
         if (activePrompt.retired) return undefined;
-        this.finishPromptTurn(turnId, "failed", { message: describeError(error) });
+        await this.finishPromptTurnAndMaybeRetire(turnId, "failed", {
+          message: describeError(error),
+        });
         return undefined;
       },
     );
@@ -1780,6 +1784,9 @@ class AcpRuntime {
       const id = this.resolveChunkId(update.sessionUpdate, update.messageId);
       const text = `${this.messages.get(id) ?? ""}${update.content.text}`;
       this.messages.set(id, text);
+      if (update.sessionUpdate === "agent_message_chunk") {
+        this.activeTurnLastAssistantId = id;
+      }
       this.emit({
         type: "timeline.item",
         sessionId: this.options.boundarySessionId,
@@ -2119,6 +2126,57 @@ class AcpRuntime {
     this.commandWaiter = null;
   }
 
+  private async finishPromptTurnAndMaybeRetire(
+    turnId: string,
+    state: "completed" | "failed" | "canceled",
+    error?: { message: string },
+    options?: { preserveQualifyingOpenTools?: boolean; suppressTrailingToolEcho?: boolean },
+  ): Promise<void> {
+    const lastAssistantText = this.activeTurnLastAssistantId
+      ? (this.messages.get(this.activeTurnLastAssistantId) ?? null)
+      : null;
+    this.activeTurnLastAssistantId = null;
+
+    const shouldRetire =
+      (state === "completed" || state === "failed") &&
+      !this.closing &&
+      !this.activeRetirement &&
+      this.agentCapabilities.loadSession &&
+      this.options.options.acpOptions?.retireProcessAfterTurn?.({
+        state,
+        lastAssistantText,
+        error,
+      }) === true;
+
+    if (!shouldRetire) {
+      this.finishPromptTurn(turnId, state, error, options);
+      return;
+    }
+
+    // Terminate the poisoned child process before publishing the terminal turn event and silent
+    // `session.closed`, so an immediate auto-continuation or manual retry cannot collide with
+    // the dying process and immediately sees a retired session (`StaleProviderSessionError`).
+    if (this.activePrompt?.turnId === turnId) {
+      this.activePrompt.retired = true;
+    }
+    const killGraceMs =
+      this.options.options.acpOptions?.interruptKillGraceMs ?? DEFAULT_INTERRUPT_KILL_GRACE_MS;
+    const retirement: Promise<InterruptResult> = this.close({
+      force: false,
+      timeoutMs: killGraceMs,
+      killGraceMs,
+    })
+      .catch(() => undefined)
+      .then(() => {
+        if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
+        this.finishPromptTurn(turnId, state, error, options);
+        this.options.onRetired?.();
+        return { retired: true as const };
+      });
+    this.activeRetirement = retirement;
+    await retirement;
+  }
+
   private finishPromptTurn(
     turnId: string,
     state: "completed" | "failed" | "canceled",
@@ -2268,10 +2326,10 @@ class AcpRuntime {
     });
     if (this.closing || this.activeRetirement) return;
     if (outcome.type === "fail") {
-      this.finishPromptTurn(active.turnId, "failed", outcome.error);
+      await this.finishPromptTurnAndMaybeRetire(active.turnId, "failed", outcome.error);
       return;
     }
-    this.finishPromptTurn(
+    await this.finishPromptTurnAndMaybeRetire(
       active.turnId,
       outcome.type === "cancel" ? "canceled" : "completed",
       undefined,

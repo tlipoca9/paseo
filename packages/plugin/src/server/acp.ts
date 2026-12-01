@@ -87,6 +87,17 @@ export interface AcpOptions {
     nativeMode: string;
     default?: boolean;
   };
+  /**
+   * Optional predicate evaluated when a turn completes or fails. When it returns true and the
+   * agent supports session resume (`loadSession`), the runtime closes the child process and
+   * retires the session silently (`session.closed` without error) so the next prompt resumes in
+   * a fresh process.
+   */
+  retireProcessAfterTurn?: (turn: {
+    state: "completed" | "failed";
+    lastAssistantText: string | null;
+    error?: { message: string };
+  }) => boolean;
 }
 
 export interface AcpContext {

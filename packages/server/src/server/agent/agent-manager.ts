@@ -7886,6 +7886,185 @@ export class AgentManager {
     );
   }
 
+  private async reopenSessionForContinuation(
+    agent: ActiveManagedAgent,
+    eventTurnId: string,
+    state: ManagedTurnContinuation,
+    abortController: AbortController,
+  ): Promise<boolean> {
+    const handle = agent.persistence;
+    if (!handle) {
+      this.logger.warn(
+        { agentId: agent.id, turnId: eventTurnId },
+        "Skipping reloadSession for non-persisted agent during turn continuation",
+      );
+      return false;
+    }
+
+    this.assertAcceptingAgentRegistrations();
+    const provider = handle.provider ?? agent.provider;
+    const client = this.requireClient(provider);
+    const refreshConfig = { ...agent.config, provider } as AgentSessionConfig;
+    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
+      refreshConfig,
+      agent.id,
+      { env: agent.launchEnv },
+    );
+    const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agent.id);
+    const previousPaseoToolPolicy = this.paseoToolPolicies.get(agent.id);
+    const launchContext = await this.buildLaunchContext(
+      agent.id,
+      client,
+      storedConfig.cwd,
+      paseoToolPolicy,
+      agent.launchEnv,
+      {
+        reason: "refresh",
+        purpose: "interactive",
+        workspaceId: agent.workspaceId,
+        title: await this.resolveInitialPersistedTitle(agent.id, agent.config, null),
+        background: agent.background,
+        labels: agent.labels,
+        metadata: agent.metadata,
+      },
+    );
+    const providerLaunchConfig = this.resolveReloadLaunchConfig(agent, launchConfig, launchContext);
+    const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+
+    let newSession: AgentSession | undefined;
+    let handedToAgent = false;
+    try {
+      if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
+        throw new AgentTurnStartCanceledError();
+      }
+
+      // Unsubscribe first so closing the stale process cannot enqueue late events on this lane.
+      const previousSession = agent.session;
+      agent.unsubscribeSession?.();
+      agent.unsubscribeSession = null;
+      await this.closeReloadedSession(previousSession, agent.id);
+      await this.cancelRunningProviderSubagents(agent.id);
+      this.clearProviderBackgroundWork(agent.id);
+      this.assertAcceptingAgentRegistrations();
+      if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
+        throw new AgentTurnStartCanceledError();
+      }
+
+      this.paseoToolPolicies.set(agent.id, paseoToolPolicy);
+      const record = this.registry ? await this.registry.get(agent.id) : null;
+      const resumed = await this.resumeOrRecoverUnmaterializedSession({
+        agentId: agent.id,
+        client,
+        handle,
+        providerLaunchConfig,
+        launchContext,
+        allowUnmaterializedRecovery: true,
+        record,
+      });
+      newSession = resumed.session;
+      await this.requireExternalMcpSupport(newSession, providerLaunchConfig, launchContext);
+      this.assertAcceptingAgentRegistrations();
+      if (
+        this.isTurnContinuationAborted(agent, eventTurnId, state, abortController) ||
+        this.agents.get(agent.id) !== agent
+      ) {
+        throw new AgentTurnStartCanceledError();
+      }
+
+      handedToAgent = true;
+      agent.session = newSession;
+      agent.capabilities = newSession.capabilities;
+      agent.config = this.withOpenedOptions({ config: storedConfig, session: newSession });
+      agent.effectiveOptions = this.openedEffectiveOptions({
+        session: newSession,
+        launchedOptions,
+      });
+      const nextPersistence =
+        resolveResumedPersistence({
+          session: newSession,
+          handle,
+          purpose: "interactive",
+          recovered: resumed.recovered,
+        }) ?? handle;
+      const persistenceChanged = nextPersistence !== handle;
+      agent.persistence = nextPersistence;
+      this.runtimeCleanupIdentities.set(newSession, Object.freeze({ openedAt: Date.now() }));
+      this.pluginSessions?.sessionLaunched(agent.id);
+      await this.refreshSessionState(agent, { emit: false });
+      this.subscribeToSession(agent);
+      if (persistenceChanged) {
+        await this.persistSnapshot(agent).catch(() => undefined);
+      }
+      return true;
+    } finally {
+      if (!handedToAgent) {
+        this.pluginSessions?.sessionLaunchFailed(agent.id);
+        if (hadPreviousPaseoToolPolicy) {
+          this.paseoToolPolicies.set(agent.id, previousPaseoToolPolicy);
+        } else {
+          this.paseoToolPolicies.delete(agent.id);
+        }
+        if (newSession) {
+          await this.closeUnregisteredSession(newSession);
+        }
+      }
+    }
+  }
+
+  private async dispatchContinuationPrompt(
+    agent: ActiveManagedAgent,
+    eventTurnId: string,
+    state: ManagedTurnContinuation,
+    decision: Extract<PluginTurnFinishDecision, { action: "continue" }>,
+    continuationClientMessageId: string,
+    abortController: AbortController,
+  ): Promise<{ turnId: string }> {
+    let reloaded = false;
+    if (decision.reloadSession) {
+      reloaded = await this.reopenSessionForContinuation(
+        agent,
+        eventTurnId,
+        state,
+        abortController,
+      );
+      if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
+        throw new AgentTurnStartCanceledError();
+      }
+    }
+
+    try {
+      return await agent.session.startTurn(decision.prompt, {
+        clientMessageId: continuationClientMessageId,
+      });
+    } catch (error) {
+      if (
+        reloaded ||
+        !isStaleProviderSessionError(error) ||
+        !agent.persistence ||
+        this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)
+      ) {
+        throw error;
+      }
+      this.logger.info(
+        { agentId: agent.id, turnId: eventTurnId, err: error },
+        "Provider session went stale before turn continuation; reopening in place",
+      );
+      const reopened = await this.reopenSessionForContinuation(
+        agent,
+        eventTurnId,
+        state,
+        abortController,
+      );
+      if (!reopened) throw error;
+      if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
+        throw new AgentTurnStartCanceledError();
+      }
+      return await agent.session.startTurn(decision.prompt, {
+        clientMessageId: continuationClientMessageId,
+      });
+    }
+  }
+
   private async startTurnContinuationAttempt(
     agent: ActiveManagedAgent,
     eventTurnId: string,
@@ -7921,9 +8100,14 @@ export class AgentManager {
       state.pendingClientMessageId = continuationClientMessageId;
       state.pendingPromptText = decision.prompt;
 
-      const started = await agent.session.startTurn(decision.prompt, {
-        clientMessageId: continuationClientMessageId,
-      });
+      const started = await this.dispatchContinuationPrompt(
+        agent,
+        eventTurnId,
+        state,
+        decision,
+        continuationClientMessageId,
+        abortController,
+      );
       if (this.isTurnContinuationAborted(agent, eventTurnId, state, abortController)) {
         const suppressed = this.suppressedContinuationTurnIds.get(agent.id) ?? new Set<string>();
         this.suppressedContinuationTurnIds.set(agent.id, suppressed);

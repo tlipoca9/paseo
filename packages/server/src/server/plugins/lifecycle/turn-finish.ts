@@ -40,7 +40,13 @@ const TURN_FINISH_EVENT_KEYS = new Set([
   "lastAssistantText",
 ]);
 const FINISH_DECISION_KEYS = new Set(["action"]);
-const CONTINUE_DECISION_KEYS = new Set(["action", "prompt", "delayMs", "statusLabel"]);
+const CONTINUE_DECISION_KEYS = new Set([
+  "action",
+  "prompt",
+  "delayMs",
+  "statusLabel",
+  "reloadSession",
+]);
 const FAIL_DECISION_KEYS = new Set(["action", "error", "code"]);
 
 function validateOutcome(value: unknown): PluginTurnFinishEvent["outcome"] {
@@ -185,6 +191,12 @@ function validateContinueDecision(
       throw new Error("statusLabel must be non-empty");
     }
     decision.statusLabel = value.statusLabel;
+  }
+  if (value.reloadSession !== undefined) {
+    if (typeof value.reloadSession !== "boolean") {
+      throw new Error("reloadSession must be a boolean");
+    }
+    decision.reloadSession = value.reloadSession;
   }
   return decision;
 }

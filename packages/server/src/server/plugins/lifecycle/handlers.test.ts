@@ -662,6 +662,28 @@ test("agent.turn.finish.before validates decisions and stops at the first non-fi
     delayMs: 5 * 60 * 60 * 1000,
     statusLabel: "等待 Antigravity 5h 配额恢复，预计 15:12:05 自动继续（第 1/6 次）",
   });
+  expect(
+    validateTurnFinishDecision({
+      action: "continue",
+      prompt: "Resume after reload.",
+      delayMs: 2_000,
+      reloadSession: true,
+      statusLabel: "Antigravity 模型状态异常，正在重启会话进程并自动继续（第 1/2 次）",
+    }),
+  ).toEqual({
+    action: "continue",
+    prompt: "Resume after reload.",
+    delayMs: 2_000,
+    reloadSession: true,
+    statusLabel: "Antigravity 模型状态异常，正在重启会话进程并自动继续（第 1/2 次）",
+  });
+  expect(() =>
+    validateTurnFinishDecision({
+      action: "continue",
+      prompt: "go",
+      reloadSession: "yes",
+    }),
+  ).toThrow("reloadSession must be a boolean");
   expect(() => validateTurnFinishDecision({ action: "continue", prompt: "   " })).toThrow(
     "prompt must be non-empty",
   );
