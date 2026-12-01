@@ -76,4 +76,24 @@ describe("tool call expansion", () => {
     expansion.setCallExpanded({ callId: "first", expanded: false, standalone: true });
     expect(expansion.isCallExpanded("first", true)).toBe(false);
   });
+
+  it("exports and restores call and group expansion snapshots without losing explicit collapses", () => {
+    const source = createToolCallExpansion();
+    source.setCallExpanded({ callId: "open-call", expanded: true, standalone: false });
+    source.setCallExpanded({ callId: "closed-call", expanded: false, standalone: false });
+    source.setGroupExpanded("open-group", true);
+
+    const snapshot = source.exportSnapshot();
+    expect(snapshot).toEqual({
+      expandedToolCallIds: ["open-call"],
+      collapsedToolCallIds: ["closed-call"],
+      expandedToolCallGroupIds: ["open-group"],
+    });
+
+    const restored = createToolCallExpansion(snapshot);
+    expect(restored.isCallExpanded("open-call", false)).toBe(true);
+    expect(restored.isCallExpanded("closed-call", true)).toBe(false);
+    expect(restored.isCallExpanded("untouched", false)).toBe(false);
+    expect(restored.getExpandedGroups().has("open-group")).toBe(true);
+  });
 });

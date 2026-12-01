@@ -28,6 +28,7 @@ import { WEB_SCROLLBAR_SIZE_PX } from "@/styles/web-scrollbar";
 import { DomOverlayScrollbar } from "@/components/ui/overlay-scrollbar/dom-overlay-scrollbar";
 import { estimateStreamItemHeight } from "./web-virtualization";
 import { createReadingAnchor } from "./reading-anchor";
+import type { StreamScrollAnchorSnapshot } from "@/screens/workspace/workspace-ui-snapshot-store";
 import type { StreamRenderInput, StreamStrategy, StreamViewportHandle } from "./strategy";
 import { useRevisedHistoryRows } from "./history-row-revision";
 import { createStreamStrategy } from "./strategy";
@@ -395,6 +396,38 @@ function observedViewportGeometriesEqual(
   );
 }
 
+interface ResolvedInitialScrollState {
+  followOutput: boolean;
+  scrollTop: number;
+  pendingRestore: StreamScrollAnchorSnapshot | null;
+}
+
+function resolveInitialScrollState(
+  initialScrollAnchor: StreamScrollAnchorSnapshot | null,
+): ResolvedInitialScrollState {
+  if (!initialScrollAnchor) {
+    return { followOutput: true, scrollTop: 0, pendingRestore: null };
+  }
+  return {
+    followOutput: initialScrollAnchor.followOutput,
+    scrollTop: initialScrollAnchor.scrollTop,
+    pendingRestore: initialScrollAnchor.followOutput ? null : initialScrollAnchor,
+  };
+}
+
+function restoreDetachedScrollOffset(
+  scrollContainer: HTMLElement | null,
+  anchor: StreamScrollAnchorSnapshot,
+): number | null {
+  if (!scrollContainer || !isScrollContainerMeasurable(scrollContainer)) {
+    return null;
+  }
+  const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+  const restoredTop = Math.max(0, Math.min(anchor.scrollTop, maxScrollTop));
+  scrollContainer.scrollTop = restoredTop;
+  return scrollContainer.scrollTop;
+}
+
 function getScrollContainerDistanceFromBottom(
   scrollContainer: Pick<HTMLElement, "scrollTop" | "clientHeight" | "scrollHeight">,
 ): number {
@@ -446,6 +479,8 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     scrollEnabled,
     contentMaxWidth,
     outlineInset = 0,
+    initialScrollAnchor = null,
+    onScrollAnchorSnapshot,
     isMobileBreakpoint,
   } = props;
   const historyVirtualized = useRevisedHistoryRows(
@@ -471,7 +506,8 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
   const handleContentRef = useCallback((node: HTMLElement | null) => {
     contentRef.current = node;
   }, []);
-  const [followOutput, setFollowOutputr] = useState(true);
+  const initialScrollState = resolveInitialScrollState(initialScrollAnchor);
+  const [followOutput, setFollowOutputr] = useState(initialScrollState.followOutput);
   const [rangeProjectionEpoch, setRangeProjectionEpoch] = useState(0);
   const followOutputRef = useRef(followOutput);
   const setFollowOutput = (value: boolean) => {
@@ -479,8 +515,12 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     setFollowOutputr(value);
     return value;
   };
-  const lastKnownScrollTopRef = useRef(0);
-  const lastClampedBaselineScrollTopRef = useRef(0);
+  const lastKnownScrollTopRef = useRef(initialScrollState.scrollTop);
+  const lastClampedBaselineScrollTopRef = useRef(initialScrollState.scrollTop);
+  const pendingScrollRestoreRef = useRef<StreamScrollAnchorSnapshot | null>(
+    initialScrollState.pendingRestore,
+  );
+  const wasActiveForSnapshotRef = useRef(isActive);
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
   const isJumpSettlingRef = useRef<() => boolean>(() => false);
@@ -634,7 +674,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     count: segments.historyVirtualized.length,
     enabled: shouldUseVirtualizer,
     // History can become virtualized after the reader has already scrolled the mounted rows.
-    initialOffset: () => scrollContainerRef.current?.scrollTop ?? 0,
+    initialOffset: () => scrollContainerRef.current?.scrollTop ?? initialScrollState.scrollTop,
     initialRect: {
       width: scrollContainerRef.current?.clientWidth ?? 0,
       height: scrollContainerRef.current?.clientHeight ?? 0,
@@ -1207,9 +1247,52 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     };
   }, [disposeHistoryStart, evaluateHistoryStart]);
 
+  const emitScrollAnchorSnapshot = useStableEvent(() => {
+    if (!onScrollAnchorSnapshot) {
+      return;
+    }
+    const scrollTop = lastKnownScrollTopRef.current;
+    onScrollAnchorSnapshot({
+      scrollTop,
+      followOutput: followOutputRef.current,
+      readingRowId: readingAnchor.getReadingRowId(scrollTop, OUTLINE_READING_OFFSET_PX),
+    });
+  });
+
+  useEffect(() => {
+    if (wasActiveForSnapshotRef.current && !isActive) {
+      emitScrollAnchorSnapshot();
+    }
+    wasActiveForSnapshotRef.current = isActive;
+  }, [emitScrollAnchorSnapshot, isActive]);
+
+  useEffect(() => {
+    return () => {
+      emitScrollAnchorSnapshot();
+    };
+  }, [emitScrollAnchorSnapshot]);
+
   useLayoutEffect(() => {
     if (!isActiveRef.current || !isActivationReady) {
       return;
+    }
+    const pendingRestore = pendingScrollRestoreRef.current;
+    if (pendingRestore && !hasRouteBottomAnchorRequest) {
+      const restoredTop = restoreDetachedScrollOffset(scrollContainerRef.current, pendingRestore);
+      if (restoredTop !== null) {
+        lastKnownScrollTopRef.current = restoredTop;
+        lastClampedBaselineScrollTopRef.current = restoredTop;
+        setFollowOutput(false);
+        pendingScrollRestoreRef.current = null;
+        if (scrollContainerRef.current) {
+          reconcileProjectedRange(scrollContainerRef.current);
+        }
+        updateScrollMetrics();
+      }
+      return;
+    }
+    if (hasRouteBottomAnchorRequest) {
+      pendingScrollRestoreRef.current = null;
     }
     if (hasRouteBottomAnchorRequest && !followOutputRef.current) {
       return;
@@ -1237,7 +1320,9 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     forceStickToBottom,
     hasRouteBottomAnchorRequest,
     isActivationReady,
+    reconcileProjectedRange,
     scheduleStickToBottom,
+    updateScrollMetrics,
   ]);
 
   // Following output is a layout invariant: rows, footer, and bottom offset must

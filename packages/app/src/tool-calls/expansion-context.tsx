@@ -4,15 +4,22 @@ import {
   createToolCallExpansion,
   type ExpandedToolCallGroups,
   type ToolCallExpansion,
+  type ToolCallExpansionSnapshot,
 } from "./expansion";
 
 export const ToolCallExpansionContext = createContext<ToolCallExpansion | null>(null);
 
-/** One store per viewed agent; switching agents starts with every tool call closed. */
-export function useAgentToolCallExpansion(agentId: string): ToolCallExpansion {
-  const [owner, setOwner] = useState(() => ({ agentId, expansion: createToolCallExpansion() }));
+/** One store per viewed agent; optionally seeded from a lightweight workspace UI snapshot. */
+export function useAgentToolCallExpansion(
+  agentId: string,
+  initialSnapshot?: ToolCallExpansionSnapshot,
+): ToolCallExpansion {
+  const [owner, setOwner] = useState(() => ({
+    agentId,
+    expansion: createToolCallExpansion(initialSnapshot),
+  }));
   if (owner.agentId === agentId) return owner.expansion;
-  const next = { agentId, expansion: createToolCallExpansion() };
+  const next = { agentId, expansion: createToolCallExpansion(initialSnapshot) };
   setOwner(next);
   return next.expansion;
 }

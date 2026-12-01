@@ -5,6 +5,7 @@ import type {
   BrowserProxyTarget,
 } from "./features/browser-proxy/index.js";
 import type { DesktopWindowChromeMode } from "./window/chrome.js";
+import type { DesktopWindowLifecycleState } from "./window/lifecycle.js";
 
 // This preload runs in Electron's sandbox and is tsc-compiled (not bundled), so it MUST
 // NOT emit any runtime module load other than "electron" — a require() of a local or
@@ -84,6 +85,22 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
         ipcRenderer.on("paseo:window:resized", listener);
         return () => {
           ipcRenderer.removeListener("paseo:window:resized", listener);
+        };
+      },
+      getLifecycleState: () =>
+        ipcRenderer.invoke(
+          "paseo:window:getLifecycleState",
+        ) as Promise<DesktopWindowLifecycleState>,
+      onLifecycleChange: (handler: (state: DesktopWindowLifecycleState) => void): (() => void) => {
+        const listener = (
+          _ipcEvent: Electron.IpcRendererEvent,
+          payload: DesktopWindowLifecycleState,
+        ) => {
+          handler(payload);
+        };
+        ipcRenderer.on("paseo:window:lifecycle", listener);
+        return () => {
+          ipcRenderer.removeListener("paseo:window:lifecycle", listener);
         };
       },
       setBadgeCount: (count?: number) => ipcRenderer.invoke("paseo:window:setBadgeCount", count),
