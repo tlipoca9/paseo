@@ -18,6 +18,19 @@ function usageEnabled(persisted: PersistedConfig): boolean {
   return persisted.daemon?.usage?.enabled !== false;
 }
 
+function reloadableAgentsConfig(agents: NonNullable<PersistedConfig["agents"]>) {
+  return {
+    providers: (agents.providers ?? {}) as MutableDaemonConfig["providers"],
+    metadataGeneration: { providers: agents.metadataGeneration?.providers ?? [] },
+    idleRuntimeCleanup: agents.idleRuntimeCleanup !== false,
+    idleRuntimeCleanupTimeoutMs: agents.idleRuntimeCleanupTimeoutMs ?? 600_000,
+    warmPool: {
+      enabled: agents.warmPool?.enabled !== false,
+      providers: agents.warmPool?.providers ?? ["cursor", "codex"],
+    },
+  };
+}
+
 function reloadableConfig(
   persisted: PersistedConfig,
   options: { relayEnabledFallback?: boolean } = {},
@@ -33,11 +46,9 @@ function reloadableConfig(
     mcp: { enabled: true, injectIntoAgents: false },
     usage: { enabled: usageEnabled(persisted) },
     browserTools: { enabled: daemon.browserTools?.enabled ?? false },
-    providers: (agents.providers ?? {}) as MutableDaemonConfig["providers"],
-    metadataGeneration: { providers: agents.metadataGeneration?.providers ?? [] },
+    ...reloadableAgentsConfig(agents),
     autoArchiveAfterMerge: daemon.autoArchiveAfterMerge ?? false,
     enableTerminalAgentHooks: daemon.enableTerminalAgentHooks ?? false,
-    idleRuntimeCleanup: agents.idleRuntimeCleanup !== false,
     appendSystemPrompt: daemon.appendSystemPrompt ?? "",
     terminalProfiles: daemon.terminalProfiles,
     agentProfiles: daemon.agentProfiles,
@@ -1666,6 +1677,49 @@ describe("DaemonConfigStore reload", () => {
       overrideControlledPaths: [],
     });
     expect(store.get().idleRuntimeCleanup).toBe(false);
+  });
+
+  test("patches and reloads idleRuntimeCleanupTimeoutMs and warmPool without restart", async () => {
+    const { paseoHome, store, persisted } = createReloadableStore();
+    const timeoutChanges: unknown[] = [];
+    const warmPoolChanges: unknown[] = [];
+    store.onFieldChange("idleRuntimeCleanupTimeoutMs", (value) => timeoutChanges.push(value));
+    store.onFieldChange("warmPool", (value) => warmPoolChanges.push(value));
+
+    const patched = await store.patch({
+      idleRuntimeCleanupTimeoutMs: 1_800_000,
+      warmPool: { enabled: true, providers: ["cursor"] },
+    });
+    expect(patched.idleRuntimeCleanupTimeoutMs).toBe(1_800_000);
+    expect(patched.warmPool).toEqual({ enabled: true, providers: ["cursor"] });
+    expect(loadPersistedConfig(paseoHome).agents).toEqual({
+      idleRuntimeCleanupTimeoutMs: 1_800_000,
+      warmPool: { enabled: true, providers: ["cursor"] },
+    });
+
+    writeConfig(paseoHome, {
+      ...persisted,
+      agents: {
+        idleRuntimeCleanupTimeoutMs: 300_000,
+        warmPool: { enabled: false, providers: ["codex"] },
+      },
+    });
+    expect(await store.reload()).toEqual({
+      appliedPaths: [
+        "agents.idleRuntimeCleanupTimeoutMs",
+        "agents.warmPool.enabled",
+        "agents.warmPool.providers",
+      ],
+      restartRequiredPaths: [],
+      overrideControlledPaths: [],
+    });
+    expect(store.get().idleRuntimeCleanupTimeoutMs).toBe(300_000);
+    expect(store.get().warmPool).toEqual({ enabled: false, providers: ["codex"] });
+    expect(timeoutChanges).toEqual([1_800_000, 300_000]);
+    expect(warmPoolChanges).toEqual([
+      { enabled: true, providers: ["cursor"] },
+      { enabled: false, providers: ["codex"] },
+    ]);
   });
 
   test("applies the global plugin switch in both directions", async () => {

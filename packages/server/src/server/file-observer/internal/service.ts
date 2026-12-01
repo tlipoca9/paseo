@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import type { FocusTier, FocusTierCounts } from "@getpaseo/native-engine";
 import type {
   FileObserver,
   FileObserverCallback,
@@ -7,8 +8,14 @@ import type {
   FileObserverSubscription,
 } from "../index.js";
 import type { CreateObservationBackend, ObserverMetrics } from "./contracts.js";
+import { createFocusTierLru, type FocusTierTransition } from "./focus-tiers.js";
 import { createManagedObservation, type ManagedObservation } from "./observation.js";
 import type { ObserverPaths } from "./paths.js";
+
+export interface FileObserverServiceHooks {
+  onClose?: () => Promise<void>;
+  getEnginePendingEventCount?: () => number;
+}
 
 export class FileObserverService implements FileObserver {
   private state:
@@ -22,11 +29,14 @@ export class FileObserverService implements FileObserver {
     observations: new Set(),
     metrics: createObserverMetrics(),
   };
+  private readonly focusLru = createFocusTierLru();
+  private readonly focusManagedDirectories = new Set<ManagedObservation>();
   private closePromise: Promise<void> | null = null;
 
   constructor(
     private readonly createBackend: CreateObservationBackend,
     private readonly paths: ObserverPaths,
+    private readonly hooks: FileObserverServiceHooks = {},
   ) {}
 
   async subscribe(
@@ -36,19 +46,40 @@ export class FileObserverService implements FileObserver {
   ): Promise<FileObserverSubscription> {
     if (this.state.status === "closed") throw new Error("File observer is closed");
     const state = this.state;
+    const root = resolve(directory);
+    const focusManaged = options.focusManaged ?? options.focusTier !== undefined;
+    let initialFocusTier: FocusTier = options.focusTier ?? "focused";
+    let transitions: FocusTierTransition[] = [];
+
+    if (focusManaged) {
+      transitions = this.focusLru.register(root, options.focusTier);
+      initialFocusTier = this.focusLru.getTier(root) ?? initialFocusTier;
+    }
+
     let observation!: ManagedObservation;
     observation = createManagedObservation({
-      root: resolve(directory),
+      root,
       callback,
       options,
+      initialFocusTier,
+      focusManaged,
       paths: this.paths,
       metrics: state.metrics,
       createBackend: this.createBackend,
-      onClosed: () => state.observations.delete(observation),
+      onFocusTierRequested: focusManaged ? (tier) => this.setFocusTier(root, tier) : undefined,
+      onClosed: () => {
+        state.observations.delete(observation);
+        if (this.focusManagedDirectories.delete(observation)) {
+          this.focusLru.unregister(root);
+        }
+      },
     });
     const { signal } = options;
     signal?.throwIfAborted();
     state.observations.add(observation);
+    if (focusManaged) {
+      this.focusManagedDirectories.add(observation);
+    }
     const abort = () => void observation.close();
     signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -64,7 +95,31 @@ export class FileObserverService implements FileObserver {
       await observation.close();
       throw new Error("File observer is closed");
     }
+    if (transitions.length > 0) {
+      await this.applyFocusTransitions(transitions, observation);
+    }
     return observation.subscription();
+  }
+
+  async setFocusedDirectory(directory: string | null): Promise<void> {
+    if (this.state.status === "closed") return;
+    if (directory === null) {
+      const transitions = this.focusLru.clearFocus();
+      await this.applyFocusTransitions(transitions);
+      return;
+    }
+    const normalized = resolve(directory);
+    this.enrollDirectoryObservations(normalized);
+    const transitions = this.focusLru.focus(normalized);
+    await this.applyFocusTransitions(transitions);
+  }
+
+  async setFocusTier(directory: string, tier: FocusTier): Promise<void> {
+    if (this.state.status === "closed") return;
+    const normalized = resolve(directory);
+    this.enrollDirectoryObservations(normalized);
+    const transitions = this.focusLru.setTier(normalized, tier);
+    await this.applyFocusTransitions(transitions);
   }
 
   getDiagnostics(): FileObserverDiagnostics {
@@ -72,10 +127,11 @@ export class FileObserverService implements FileObserver {
     const { observations, metrics } = this.state;
     let nativeHandleCount = 0;
     let nativeTrackedFileCount = 0;
-    let pendingEventCount = 0;
+    let pendingEventCount = this.hooks.getEnginePendingEventCount?.() ?? 0;
     let pendingReconciliationWorkCount = 0;
     let pendingClassificationCount = 0;
     let reconciliationInFlightCount = 0;
+    const focusTierCounts: FocusTierCounts = { focused: 0, warm: 0, cold: 0 };
     for (const observation of observations) {
       const diagnostics = observation.getDiagnostics();
       nativeHandleCount += diagnostics.nativeHandleCount;
@@ -84,6 +140,13 @@ export class FileObserverService implements FileObserver {
       pendingReconciliationWorkCount += diagnostics.pendingReconciliationWorkCount;
       pendingClassificationCount += diagnostics.pendingClassificationCount;
       reconciliationInFlightCount += Number(diagnostics.reconciliationInFlight);
+      if (diagnostics.focusTier === "focused") {
+        focusTierCounts.focused += 1;
+      } else if (diagnostics.focusTier === "warm") {
+        focusTierCounts.warm += 1;
+      } else {
+        focusTierCounts.cold += 1;
+      }
     }
     return {
       activeObservationCount: observations.size,
@@ -93,6 +156,7 @@ export class FileObserverService implements FileObserver {
       pendingReconciliationWorkCount,
       pendingClassificationCount,
       reconciliationInFlightCount,
+      focusTierCounts,
       ...metrics,
     };
   }
@@ -102,10 +166,44 @@ export class FileObserverService implements FileObserver {
     if (this.state.status === "closed") return Promise.resolve();
     const observations = [...this.state.observations];
     this.state = { status: "closed" };
-    this.closePromise = Promise.allSettled(
-      observations.map((observation) => observation.close()),
-    ).then(() => undefined);
+    this.focusManagedDirectories.clear();
+    const runClose = async (): Promise<void> => {
+      await Promise.allSettled(observations.map((observation) => observation.close()));
+      if (this.hooks.onClose) {
+        await this.hooks.onClose();
+      }
+    };
+    this.closePromise = runClose();
     return this.closePromise;
+  }
+
+  private enrollDirectoryObservations(directory: string): void {
+    if (this.state.status === "closed") return;
+    for (const observation of this.state.observations) {
+      if (observation.root !== directory) continue;
+      if (this.focusManagedDirectories.has(observation)) continue;
+      this.focusManagedDirectories.add(observation);
+      this.focusLru.register(directory, observation.getFocusTier());
+    }
+  }
+
+  private async applyFocusTransitions(
+    transitions: FocusTierTransition[],
+    skipObservation?: ManagedObservation,
+  ): Promise<void> {
+    if (this.state.status === "closed" || transitions.length === 0) return;
+    const tasks: Promise<void>[] = [];
+    for (const transition of transitions) {
+      for (const observation of this.state.observations) {
+        if (observation === skipObservation) continue;
+        if (observation.root !== transition.directory) continue;
+        if (!this.focusManagedDirectories.has(observation)) continue;
+        tasks.push(observation.setFocusTier(transition.nextTier));
+      }
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
   }
 }
 
@@ -137,6 +235,7 @@ function emptyDiagnostics(): FileObserverDiagnostics {
     pendingReconciliationWorkCount: 0,
     pendingClassificationCount: 0,
     reconciliationInFlightCount: 0,
+    focusTierCounts: { focused: 0, warm: 0, cold: 0 },
     ...createObserverMetrics(),
   };
 }

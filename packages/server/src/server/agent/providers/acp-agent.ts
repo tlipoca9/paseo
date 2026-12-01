@@ -116,6 +116,14 @@ import {
   runProviderRefreshActivity,
 } from "../provider-refresh-deadline.js";
 import {
+  computeWarmShellFingerprint,
+  hasCustomLaunchEnv,
+  resolveBinaryFingerprint,
+  type WarmProviderAdapter,
+  type WarmProviderPool,
+  type WarmShellHandle,
+} from "../warm-pool/warm-provider-pool.js";
+import {
   isDefaultAgentCreateConfigUnattended,
   resolveDefaultAgentCreateConfig,
 } from "../create-agent-mode.js";
@@ -526,6 +534,8 @@ interface ACPAgentClientOptions {
   interruptGraceMs?: number;
   interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
+  warmPool?: WarmProviderPool;
+  warmPoolProviderId?: string;
   now?: () => number;
 }
 
@@ -567,6 +577,103 @@ interface ACPAgentSessionOptions {
   interruptGraceMs?: number;
   interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
+  warmPool?: WarmProviderPool;
+  warmPoolProviderId?: string;
+}
+
+export interface WarmACPShell {
+  readonly kind: "acp";
+  child: ChildProcessWithoutNullStreams;
+  connection: ClientSideConnection;
+  initialize: InitializeResponse;
+  stderrChunks: string[];
+  attachClient(target: ACPClient): void;
+}
+
+function isWarmACPShell(value: unknown): value is WarmACPShell {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    value.kind === "acp" &&
+    "attachClient" in value &&
+    typeof value.attachClient === "function"
+  );
+}
+
+function createDelegatingACPClient(): {
+  client: ACPClient;
+  attach(target: ACPClient): void;
+} {
+  let target: ACPClient | null = null;
+  function requireBoundTarget(method: string): ACPClient {
+    if (!target) {
+      throw new Error(`ACP warm shell received '${method}' before session attachment`);
+    }
+    return target;
+  }
+  const client: ACPClient = {
+    requestPermission: (params) =>
+      target
+        ? target.requestPermission(params)
+        : Promise.resolve({ outcome: { outcome: "cancelled" } }),
+    sessionUpdate: (params) => (target ? target.sessionUpdate(params) : Promise.resolve()),
+    readTextFile: (params) => {
+      const bound = requireBoundTarget("readTextFile");
+      if (!bound.readTextFile) {
+        return Promise.reject(new Error("ACP session does not support readTextFile"));
+      }
+      return bound.readTextFile(params);
+    },
+    writeTextFile: (params) => {
+      const bound = requireBoundTarget("writeTextFile");
+      if (!bound.writeTextFile) {
+        return Promise.reject(new Error("ACP session does not support writeTextFile"));
+      }
+      return bound.writeTextFile(params);
+    },
+    createTerminal: (params) => {
+      const bound = requireBoundTarget("createTerminal");
+      if (!bound.createTerminal) {
+        return Promise.reject(new Error("ACP session does not support createTerminal"));
+      }
+      return bound.createTerminal(params);
+    },
+    terminalOutput: (params) => {
+      const bound = requireBoundTarget("terminalOutput");
+      if (!bound.terminalOutput) {
+        return Promise.reject(new Error("ACP session does not support terminalOutput"));
+      }
+      return bound.terminalOutput(params);
+    },
+    waitForTerminalExit: (params) => {
+      const bound = requireBoundTarget("waitForTerminalExit");
+      if (!bound.waitForTerminalExit) {
+        return Promise.reject(new Error("ACP session does not support waitForTerminalExit"));
+      }
+      return bound.waitForTerminalExit(params);
+    },
+    releaseTerminal: (params) => {
+      const bound = requireBoundTarget("releaseTerminal");
+      if (!bound.releaseTerminal) {
+        return Promise.reject(new Error("ACP session does not support releaseTerminal"));
+      }
+      return bound.releaseTerminal(params);
+    },
+    killTerminal: (params) => {
+      const bound = requireBoundTarget("killTerminal");
+      if (!bound.killTerminal) {
+        return Promise.reject(new Error("ACP session does not support killTerminal"));
+      }
+      return bound.killTerminal(params);
+    },
+  };
+  return {
+    client,
+    attach(nextTarget: ACPClient) {
+      target = nextTarget;
+    },
+  };
 }
 
 export interface SpawnedACPProcess {
@@ -1119,11 +1226,15 @@ export class ACPAgentClient implements AgentClient {
   private readonly importPromptCache = new Map<string, ACPImportPromptCacheEntry>();
   private readonly now: () => number;
   protected readonly terminateProcess: ProcessTerminator;
+  protected readonly warmPool?: WarmProviderPool;
+  protected readonly warmPoolProviderId?: string;
 
   constructor(options: ACPAgentClientOptions) {
     this.provider = options.provider;
     this.usageProvider = options.usageProvider;
     this.terminateProcess = options.terminateProcess ?? terminateWithTreeKill;
+    this.warmPool = options.warmPool;
+    this.warmPoolProviderId = options.warmPoolProviderId;
     this.capabilities = options.capabilities ?? DEFAULT_ACP_CAPABILITIES;
     this.logger = options.logger.child({
       module: "agent",
@@ -1194,6 +1305,8 @@ export class ACPAgentClient implements AgentClient {
         interruptGraceMs: this.interruptGraceMs,
         interruptKillGraceMs: this.interruptKillGraceMs,
         terminateProcess: this.terminateProcess,
+        warmPool: this.warmPool,
+        warmPoolProviderId: this.warmPoolProviderId,
       },
     );
     await session.initializeNewSession();
@@ -1258,6 +1371,8 @@ export class ACPAgentClient implements AgentClient {
       interruptGraceMs: this.interruptGraceMs,
       interruptKillGraceMs: this.interruptKillGraceMs,
       terminateProcess: this.terminateProcess,
+      warmPool: this.warmPool,
+      warmPoolProviderId: this.warmPoolProviderId,
     });
     await session.initializeResumedSession();
     return session;
@@ -1645,6 +1760,185 @@ export class ACPAgentClient implements AgentClient {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  createWarmPoolAdapter(): WarmProviderAdapter | null {
+    const warmPoolProviderId = this.warmPoolProviderId;
+    if (!warmPoolProviderId) {
+      return null;
+    }
+    return {
+      provider: warmPoolProviderId,
+      spawnWarmShell: (signal) => this.spawnWarmACPShell(warmPoolProviderId, signal),
+    };
+  }
+
+  private async spawnWarmACPShell(
+    warmPoolProviderId: string,
+    signal: AbortSignal,
+  ): Promise<WarmShellHandle<WarmACPShell> | null> {
+    if (signal.aborted) {
+      return null;
+    }
+    const prefix = await resolveProviderLaunch({
+      commandConfig: this.runtimeSettings?.command,
+      defaultBinary: this.defaultCommand[0],
+    });
+    const availability = await checkProviderLaunchAvailable(prefix);
+    if (!availability.available || signal.aborted) {
+      return null;
+    }
+
+    const command = prefix.command;
+    const args = [...prefix.args, ...this.defaultCommand.slice(1)];
+    const binaryFingerprint = await resolveBinaryFingerprint(availability.resolvedPath);
+    const effectiveEnv = createProviderEnv({ runtimeSettings: this.runtimeSettings });
+    const clientCapabilities = buildACPClientCapabilities(
+      this.clientCapabilityMeta,
+      this.clientCapabilities,
+    );
+    const fingerprint = computeWarmShellFingerprint({
+      provider: warmPoolProviderId,
+      command: availability.resolvedPath ?? command,
+      args,
+      binaryFingerprint,
+      env: effectiveEnv,
+      extra: { clientCapabilities },
+    });
+
+    if (signal.aborted) {
+      return null;
+    }
+
+    const child = spawnProcess(command, args, {
+      cwd: homedir(),
+      ...createProviderEnvSpec({ runtimeSettings: this.runtimeSettings }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    assertChildWithPipes(child);
+
+    const stderrChunks: string[] = [];
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      stderrChunks.push(chunk.toString());
+    });
+
+    const delegating = createDelegatingACPClient();
+    const stream = createLoggedNdJsonStream(
+      Writable.toWeb(child.stdin),
+      Readable.toWeb(child.stdout),
+      { logger: this.logger, provider: this.provider },
+    );
+    const connection = new ClientSideConnection(() => delegating.client, stream);
+
+    let disposePromise: Promise<void> | null = null;
+    const disposeChild = (): Promise<void> => {
+      disposePromise ??= terminateChildProcess({ child }, 2_000, this.terminateProcess).catch(
+        (error) => {
+          this.logger.debug({ err: error }, "Failed to terminate warm ACP child");
+        },
+      );
+      return disposePromise;
+    };
+
+    try {
+      const initialize = await new Promise<InitializeResponse>((resolve, reject) => {
+        const onError = (error: Error) => {
+          const stderr = stderrChunks.join("").trim();
+          reject(new Error(stderr ? `${String(error)}\n${stderr}` : String(error)));
+        };
+        const onClose = (code: number | null, closeSignal: NodeJS.Signals | null) => {
+          const stderr = stderrChunks.join("").trim();
+          const status = closeSignal ? `signal ${closeSignal}` : `exit code ${code ?? "unknown"}`;
+          reject(
+            new Error(
+              `Warm ACP agent process exited before initialization completed (${status})${
+                stderr ? `\n${stderr}` : ""
+              }`,
+            ),
+          );
+        };
+        const onAbort = () => {
+          reject(new Error("Warm ACP shell initialization aborted"));
+        };
+        const cleanup = () => {
+          child.off("error", onError);
+          child.off("close", onClose);
+          signal.removeEventListener("abort", onAbort);
+        };
+
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        child.once("error", onError);
+        child.once("close", onClose);
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        void this.runACPRequest(() =>
+          connection.initialize({
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities,
+            clientInfo: resolveAcpClientInfo(),
+          }),
+        ).then(
+          (result) => {
+            cleanup();
+            resolve(result);
+            return undefined;
+          },
+          (error) => {
+            cleanup();
+            reject(error);
+          },
+        );
+      });
+
+      if (signal.aborted) {
+        await disposeChild();
+        return null;
+      }
+
+      const payload: WarmACPShell = {
+        kind: "acp",
+        child,
+        connection,
+        initialize,
+        stderrChunks,
+        attachClient: delegating.attach,
+      };
+      return {
+        payload,
+        fingerprint,
+        isHealthy: () =>
+          child.exitCode === null &&
+          child.signalCode === null &&
+          !child.killed &&
+          !child.stdin.destroyed &&
+          !child.stdout.destroyed,
+        onUnexpectedExit(listener) {
+          const onExit = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+            const status = exitSignal ? `signal ${exitSignal}` : `exit code ${code ?? "null"}`;
+            listener(status);
+          };
+          const onError = (error: Error) => {
+            listener(error.message);
+          };
+          child.once("exit", onExit);
+          child.once("error", onError);
+          return () => {
+            child.off("exit", onExit);
+            child.off("error", onError);
+          };
+        },
+        dispose: disposeChild,
+      };
+    } catch (error) {
+      await disposeChild();
+      if (signal.aborted) {
+        return null;
+      }
+      throw error;
     }
   }
 
@@ -2118,12 +2412,16 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private readonly interruptGraceMs: number;
   private readonly interruptKillGraceMs: number;
   private readonly terminateProcess: ProcessTerminator;
+  private readonly warmPool?: WarmProviderPool;
+  private readonly warmPoolProviderId?: string;
 
   constructor(config: AgentSessionConfig, options: ACPAgentSessionOptions) {
     this.provider = options.provider;
     this.interruptGraceMs = options.interruptGraceMs ?? ACP_INTERRUPT_GRACE_MS;
     this.interruptKillGraceMs = options.interruptKillGraceMs ?? ACP_INTERRUPT_KILL_GRACE_MS;
     this.terminateProcess = options.terminateProcess ?? terminateWithTreeKill;
+    this.warmPool = options.warmPool;
+    this.warmPoolProviderId = options.warmPoolProviderId;
     this.baseCapabilities = { ...options.capabilities };
     this.logger = options.logger.child({ module: "agent", provider: options.provider });
     this.runtimeSettings = options.runtimeSettings;
@@ -3544,34 +3842,10 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     return resolveResumeProcessCwd(this.config.cwd, this.resumePurpose);
   }
 
-  private async spawnProcess(): Promise<SpawnedACPProcess> {
-    const prefix = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: this.defaultCommand[0],
-    });
-    const availability = await checkProviderLaunchAvailable(prefix);
-    if (!availability.available) {
-      throw new Error(`${this.provider} command '${this.defaultCommand[0]}' not found`);
-    }
-
-    const command = prefix.command;
-    const args = [...prefix.args, ...this.defaultCommand.slice(1)];
-    const child = spawnProcess(command, args, {
-      wrap: this.wrap,
-      cwd: await this.resolveProcessCwd(),
-      ...createProviderEnvSpec({
-        runtimeSettings: this.runtimeSettings,
-        overlays: [this.launchEnv],
-      }),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    assertChildWithPipes(child);
-
-    const stderrChunks: string[] = [];
-    child.stderr.on("data", (chunk: Buffer | string) => {
-      stderrChunks.push(chunk.toString());
-    });
-    const processError = rejectOnProcessFailure(child, stderrChunks);
+  private attachChildExitHandler(
+    child: ChildProcessWithoutNullStreams,
+    stderrChunks: string[],
+  ): void {
     child.once("exit", (code, signal) => {
       if (
         this.closed ||
@@ -3596,6 +3870,73 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         });
       }
     });
+  }
+
+  private async spawnProcess(): Promise<SpawnedACPProcess> {
+    const prefix = await resolveProviderLaunch({
+      commandConfig: this.runtimeSettings?.command,
+      defaultBinary: this.defaultCommand[0],
+    });
+    const availability = await checkProviderLaunchAvailable(prefix);
+    if (!availability.available) {
+      throw new Error(`${this.provider} command '${this.defaultCommand[0]}' not found`);
+    }
+
+    const command = prefix.command;
+    const args = [...prefix.args, ...this.defaultCommand.slice(1)];
+    const clientCapabilities = buildACPClientCapabilities(
+      this.clientCapabilityMeta,
+      this.clientCapabilities,
+    );
+
+    if (this.warmPool && this.warmPoolProviderId && this.resumePurpose !== "history") {
+      const binaryFingerprint = await resolveBinaryFingerprint(availability.resolvedPath);
+      const effectiveEnv = createProviderEnv({ runtimeSettings: this.runtimeSettings });
+      const fingerprint = computeWarmShellFingerprint({
+        provider: this.warmPoolProviderId,
+        command: availability.resolvedPath ?? command,
+        args,
+        binaryFingerprint,
+        env: effectiveEnv,
+        extra: { clientCapabilities },
+      });
+      const claimed = this.warmPool.claim({
+        provider: this.warmPoolProviderId,
+        fingerprint,
+        wrap: this.wrap,
+        hasCustomLaunchEnv: hasCustomLaunchEnv(this.launchEnv),
+      });
+      if (isWarmACPShell(claimed)) {
+        claimed.attachClient(this);
+        this.child = claimed.child;
+        this.connection = claimed.connection;
+        this.attachChildExitHandler(claimed.child, claimed.stderrChunks);
+        return {
+          child: claimed.child,
+          connection: claimed.connection,
+          initialize: claimed.initialize,
+          stderrChunks: claimed.stderrChunks,
+        };
+      }
+    }
+
+    const child = spawnProcess(command, args, {
+      wrap: this.wrap,
+      cwd: await this.resolveProcessCwd(),
+      ...createProviderEnvSpec({
+        runtimeSettings: this.runtimeSettings,
+        overlays: [this.launchEnv],
+      }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    assertChildWithPipes(child);
+
+    const stderrChunks: string[] = [];
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      stderrChunks.push(chunk.toString());
+    });
+    const processError = rejectOnProcessFailure(child, stderrChunks);
+    this.attachChildExitHandler(child, stderrChunks);
 
     const stream = createLoggedNdJsonStream(
       Writable.toWeb(child.stdin),
@@ -3611,10 +3952,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       Promise.race([
         connection.initialize({
           protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: buildACPClientCapabilities(
-            this.clientCapabilityMeta,
-            this.clientCapabilities,
-          ),
+          clientCapabilities,
           clientInfo: resolveAcpClientInfo(),
         }),
         processError,

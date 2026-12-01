@@ -197,8 +197,14 @@ function mergeStoredAgentSnapshot(
   return record;
 }
 
+export interface ClearedStoredAttention {
+  record: StoredAgentRecord;
+  persisted: Promise<void>;
+}
+
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
+  private cacheVersion: Map<string, number> = new Map();
   private pathById: Map<string, string> = new Map();
   private pathsById: Map<string, Set<string>> = new Map();
   private pendingWrites: Map<string, Promise<void>> = new Map();
@@ -374,13 +380,55 @@ export class AgentStorage {
     await this.queueRecordWrite(record);
   }
 
+  /**
+   * Clears unread attention in the in-memory cache immediately without changing `updatedAt` and
+   * persists the update atomically in the agent's serialized write lane.
+   */
+  async clearAttention(agentId: string): Promise<ClearedStoredAttention | null> {
+    await this.load();
+    if (this.deleting.has(agentId)) {
+      return null;
+    }
+    const existing = this.cache.get(agentId);
+    if (
+      !existing ||
+      existing.internal ||
+      existing.archivedAt ||
+      existing.requiresAttention !== true
+    ) {
+      return null;
+    }
+    const nextRecord: StoredAgentRecord = {
+      ...existing,
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+    };
+    const version = (this.cacheVersion.get(agentId) ?? 0) + 1;
+    this.cacheVersion.set(agentId, version);
+    this.cache.set(agentId, nextRecord);
+
+    const persisted = this.queueRecordMutation(agentId, (latest) => {
+      if (!latest || latest.internal || latest.archivedAt) {
+        return null;
+      }
+      return {
+        ...latest,
+        requiresAttention: false,
+        attentionReason: null,
+        attentionTimestamp: null,
+      };
+    });
+    return { record: nextRecord, persisted };
+  }
+
   private queueRecordWrite(record: StoredAgentRecord): Promise<void> {
     return this.queueRecordMutation(record.id, () => record);
   }
 
   private queueRecordMutation(
     agentId: string,
-    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord,
+    mutate: (existing: StoredAgentRecord | null) => StoredAgentRecord | null,
   ): Promise<void> {
     const prev = this.pendingWrites.get(agentId) ?? Promise.resolve();
     const next = prev.then(async () => {
@@ -389,7 +437,11 @@ export class AgentStorage {
       }
 
       const record = mutate(this.cache.get(agentId) ?? null);
-      await this.writeRecord(record);
+      if (!record) {
+        return undefined;
+      }
+      const versionBeforeWrite = this.cacheVersion.get(agentId) ?? 0;
+      await this.writeRecord(record, versionBeforeWrite);
       return undefined;
     });
 
@@ -403,7 +455,7 @@ export class AgentStorage {
     return tracked;
   }
 
-  private async writeRecord(record: StoredAgentRecord): Promise<void> {
+  private async writeRecord(record: StoredAgentRecord, versionBeforeWrite: number): Promise<void> {
     const agentId = record.id;
     const nextPath = this.buildRecordPath(record);
     const previousPath = this.pathById.get(agentId);
@@ -428,7 +480,21 @@ export class AgentStorage {
       this.removeIndexedPath(agentId, previousPath);
     }
 
-    this.cache.set(agentId, record);
+    if ((this.cacheVersion.get(agentId) ?? 0) === versionBeforeWrite) {
+      this.cache.set(agentId, record);
+    } else {
+      // An optimistic clear landed while this write was flushing; keep the cleared attention
+      // while adopting any newer non-attention fields so the queued clear writes both to disk.
+      const current = this.cache.get(agentId);
+      if (current && current.requiresAttention === false && !record.archivedAt) {
+        this.cache.set(agentId, {
+          ...record,
+          requiresAttention: false,
+          attentionReason: null,
+          attentionTimestamp: null,
+        });
+      }
+    }
     this.indexOwner(record);
     this.pathById.set(agentId, nextPath);
   }
@@ -472,6 +538,7 @@ export class AgentStorage {
       this.refreshPromptTime(workspaceId);
     }
     this.cache.delete(agentId);
+    this.cacheVersion.delete(agentId);
     this.removeOwnerIndex(agentId);
     this.pathById.delete(agentId);
     this.pathsById.delete(agentId);
@@ -532,6 +599,7 @@ export class AgentStorage {
 
   private async doLoad(): Promise<void> {
     this.cache.clear();
+    this.cacheVersion.clear();
     this.pathById.clear();
     this.pathsById.clear();
     this.daemonAgentIdsByExecution.clear();

@@ -1,5 +1,15 @@
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { build } from "esbuild";
 import { describe, expect, it } from "vitest";
 import { parsePcm16Wav } from "@/utils/pcm16-wav";
+import {
+  THINKING_TONE_DURATION_MS,
+  THINKING_TONE_PCM_BYTE_LENGTH,
+  THINKING_TONE_PCM_MIME_TYPE,
+  createThinkingTonePlaybackSource,
+} from "@/utils/thinking-tone-loader";
 
 interface BuildWavInput {
   channels?: number;
@@ -72,5 +82,44 @@ describe("parsePcm16Wav", () => {
     const buffer = new TextEncoder().encode("not-a-wav").buffer;
 
     expect(parsePcm16Wav(buffer)).toBeNull();
+  });
+});
+
+describe("thinking-tone lazy loader", () => {
+  it("loads PCM audio bytes lazily via createThinkingTonePlaybackSource", async () => {
+    const source = createThinkingTonePlaybackSource();
+
+    expect(source.type).toBe(THINKING_TONE_PCM_MIME_TYPE);
+    expect(source.size).toBe(THINKING_TONE_PCM_BYTE_LENGTH);
+    expect(THINKING_TONE_DURATION_MS).toBe(2980);
+
+    const firstBuffer = await source.arrayBuffer();
+    const secondBuffer = await source.arrayBuffer();
+    expect(firstBuffer.byteLength).toBe(THINKING_TONE_PCM_BYTE_LENGTH);
+    expect(secondBuffer.byteLength).toBe(THINKING_TONE_PCM_BYTE_LENGTH);
+    expect(firstBuffer).not.toBe(secondBuffer);
+  });
+
+  it("splits the 127 KB PCM base64 payload into a separate dynamic chunk", async () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "paseo-thinking-tone-split-"));
+    try {
+      await build({
+        entryPoints: [path.join(import.meta.dirname, "thinking-tone-loader.ts")],
+        bundle: true,
+        splitting: true,
+        format: "esm",
+        platform: "neutral",
+        outdir: outDir,
+        external: ["buffer"],
+      });
+      const files = readdirSync(outDir).filter((file) => file.endsWith(".js"));
+      const entryCode = readFileSync(path.join(outDir, "thinking-tone-loader.js"), "utf8");
+      const chunkFiles = files.filter((file) => file !== "thinking-tone-loader.js");
+
+      expect(entryCode.length).toBeLessThan(4_000);
+      expect(chunkFiles.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
   });
 });

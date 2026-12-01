@@ -220,6 +220,8 @@ async function main() {
     // Resolve native speech packages from the same modules as the runtime.
     resolvedPackageFiles(repoRoot, sherpaModule, "sherpa-onnx-node"),
     resolvedPackageFiles(repoRoot, sherpaEnvModule, sherpaPlatformPackageName()),
+    // Native workspace engine .node binary loaded dynamically via createRequire.
+    "packages/native-engine/dist/native/*.node",
     ...(traceDesktop
       ? [
           // The unpackaged Nix launcher resolves these beside desktop/dist.

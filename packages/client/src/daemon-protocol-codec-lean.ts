@@ -85,29 +85,33 @@ function validateOutbound(input: unknown): OutboundValidationResult {
   return { success: false, error: { message: `Unknown envelope type: ${input.type}` } };
 }
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isOptionalNullableString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
+function isOptionalInteger(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && Number.isInteger(value));
+}
+
 function parseServerInfo(payload: unknown): ServerInfoStatusPayload | null {
   if (!isRecord(payload) || payload.status !== "server_info") return null;
   if (typeof payload.serverId !== "string") return null;
   const serverId = payload.serverId.trim();
   if (serverId.length === 0) return null;
   if (
-    payload.protocolVersion !== undefined &&
-    (typeof payload.protocolVersion !== "number" || !Number.isInteger(payload.protocolVersion))
+    !isOptionalInteger(payload.protocolVersion) ||
+    !isOptionalString(payload.protocolHash) ||
+    !isOptionalNullableString(payload.machineKind) ||
+    !isOptionalString(payload.sourceId) ||
+    (payload.desktopManaged !== undefined && typeof payload.desktopManaged !== "boolean") ||
+    (payload.features !== undefined && !isRecord(payload.features))
   ) {
     return null;
   }
-  if (
-    payload.machineKind !== undefined &&
-    payload.machineKind !== null &&
-    typeof payload.machineKind !== "string"
-  ) {
-    return null;
-  }
-  if (payload.sourceId !== undefined && typeof payload.sourceId !== "string") return null;
-  if (payload.desktopManaged !== undefined && typeof payload.desktopManaged !== "boolean") {
-    return null;
-  }
-  if (payload.features !== undefined && !isRecord(payload.features)) return null;
 
   const capabilities =
     payload.capabilities === undefined ? undefined : parseServerCapabilities(payload.capabilities);

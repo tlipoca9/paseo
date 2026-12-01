@@ -27,6 +27,19 @@ import type {
 import { UnknownTimelineError } from "./backend.js";
 import { MemoryTimelineBackend } from "./memory-backend.js";
 import { planProviderHistory } from "./provider-history.js";
+import {
+  ACTIVE_TIMELINE_RING_CAPACITY,
+  ActiveTimelineRingBuffer,
+  type TimelineRingFrame,
+  type TimelineRingMetadata,
+} from "./ring-buffer.js";
+
+export {
+  ACTIVE_TIMELINE_RING_CAPACITY,
+  ActiveTimelineRingBuffer,
+  type TimelineRingFrame,
+  type TimelineRingMetadata,
+};
 
 export type {
   TimelineChild,
@@ -201,6 +214,8 @@ export interface TimelineRetention {
 export class AgentTimeline {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly sizes = new Map<string, number>();
+  private readonly activeRings = new Map<string, ActiveTimelineRingBuffer>();
+  private readonly knownMinSeqs = new Map<string, number>();
   private closed = false;
 
   /** Agents whose history lives only in `memory`; see `TimelineRetention`. */
@@ -223,6 +238,10 @@ export class AgentTimeline {
   ): Promise<TimelineHead> {
     return this.run(scope, async () => {
       this.retain(scope, options);
+      if (scope.subagentId === undefined) {
+        this.clearRing(scope.agentId);
+        this.knownMinSeqs.set(scope.agentId, resolveSeedMinSeq(seed));
+      }
       return this.track(scope, await this.backendFor(scope).create(scope, seed));
     });
   }
@@ -231,7 +250,12 @@ export class AgentTimeline {
   open(scope: TimelineScope): Promise<TimelineHead> {
     return this.run(scope, async () => {
       const existing = await this.backendFor(scope).head(scope);
-      return existing ?? this.track(scope, await this.backendFor(scope).create(scope, {}));
+      if (existing) return existing;
+      if (scope.subagentId === undefined) {
+        this.clearRing(scope.agentId);
+        this.knownMinSeqs.set(scope.agentId, 0);
+      }
+      return this.track(scope, await this.backendFor(scope).create(scope, {}));
     });
   }
 
@@ -252,6 +276,10 @@ export class AgentTimeline {
         entries: entries.map(providerHistoryEntry),
         timestamp: options.timestamp,
       });
+      if (scope.subagentId === undefined) {
+        this.clearRing(scope.agentId);
+        this.knownMinSeqs.set(scope.agentId, entries.length > 0 ? 1 : 0);
+      }
       return { kind: "imported", head: this.track(scope, head) };
     });
   }
@@ -337,6 +365,7 @@ export class AgentTimeline {
       await this.backendFor(scope).delete(scope);
       this.sizes.delete(sizeKey(scope));
       if (scope.subagentId !== undefined) return;
+      this.releaseActiveBuffer(scope.agentId);
       this.memoryAgents.delete(scope.agentId);
       const childPrefix = sizeKey({ agentId: scope.agentId, subagentId: "" });
       for (const key of this.sizes.keys()) {
@@ -395,14 +424,16 @@ export class AgentTimeline {
     providerMessageId: string,
     options?: { providerPromptText?: string },
   ): Promise<AgentTimelineRow | null> {
-    return this.run(scope, () =>
-      this.backendFor(scope).attachProviderMessageId(
+    return this.run(scope, async () => {
+      const updated = await this.backendFor(scope).attachProviderMessageId(
         scope,
         clientMessageId,
         providerMessageId,
         options,
-      ),
-    );
+      );
+      if (updated && scope.subagentId === undefined) this.clearRing(scope.agentId);
+      return updated;
+    });
   }
 
   /** Records a completed turn's metrics on its footer row. Null when the turn has none. */
@@ -411,7 +442,11 @@ export class AgentTimeline {
     metrics: AgentMetric[],
     options?: { turnId?: string },
   ): Promise<ProjectedTimelineRow | null> {
-    return this.run(scope, () => this.backendFor(scope).stampTurnMetrics(scope, metrics, options));
+    return this.run(scope, async () => {
+      const stamped = await this.backendFor(scope).stampTurnMetrics(scope, metrics, options);
+      if (stamped && scope.subagentId === undefined) this.clearRing(scope.agentId);
+      return stamped;
+    });
   }
 
   findSubmittedPrompt(
@@ -427,7 +462,35 @@ export class AgentTimeline {
     scope: TimelineScope,
     options: AgentTimelineFetchOptions = {},
   ): Promise<AgentTimelineFetchResult> {
-    return this.run(scope, () => this.backendFor(scope).fetch(scope, options));
+    return this.run(scope, async () => {
+      if (scope.subagentId === undefined) {
+        const ring = this.activeRings.get(scope.agentId);
+        const hit = ring?.tryFetchAfter(options) ?? null;
+        if (hit !== null) return hit;
+      }
+      const backend = this.backendFor(scope);
+      const page = backend.fetchAsync
+        ? await backend.fetchAsync(scope, options)
+        : await backend.fetch(scope, options);
+      if (scope.subagentId === undefined && page.window.minSeq > 0) {
+        const ring = this.activeRings.get(scope.agentId);
+        if (ring !== undefined) {
+          this.knownMinSeqs.set(scope.agentId, page.window.minSeq);
+          ring.learnMinSeq(page.epoch, page.window.minSeq);
+        }
+      }
+      return page;
+    });
+  }
+
+  /** Batch-hydrates full projected rows for the requested `seqStart` anchors on demand. */
+  hydrateRows(scope: TimelineScope, seqStarts: readonly number[]): Promise<ProjectedTimelineRow[]> {
+    return this.run(scope, () => {
+      const backend = this.backendFor(scope);
+      return backend.hydrateRowsAsync
+        ? backend.hydrateRowsAsync(scope, seqStarts)
+        : backend.hydrateRows(scope, seqStarts);
+    });
   }
 
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
@@ -505,6 +568,9 @@ export class AgentTimeline {
         nextIntent,
       });
       this.track(scope, result.head);
+      if (scope.subagentId === undefined) {
+        this.recordRingFrames(scope.agentId, [result.row], [result.row.seq], result.head);
+      }
       const commit: TimelineCommit = {
         row: result.row,
         epoch: result.head.epoch,
@@ -661,6 +727,9 @@ export class AgentTimeline {
         selectChildren: childrenSpawnedBy,
       });
       this.track(scope, result.head);
+      if (scope.subagentId === undefined) {
+        this.clearRing(scope.agentId);
+      }
       const commit: TimelineRetirementCommit = {
         retirement: result.retirement,
         retiredRows: result.retiredRows,
@@ -686,12 +755,40 @@ export class AgentTimeline {
   }
 
   /**
+   * Releases the in-memory 64-frame ring buffer for a closed or archived agent without removing
+   * its persisted history.
+   */
+  releaseActiveBuffer(agentId: string): void {
+    this.clearRing(agentId);
+    this.knownMinSeqs.delete(agentId);
+  }
+
+  /** Number of active frames currently retained in memory for `scope` (`<= 64`, 0 when released). */
+  activeFrameCount(scope: TimelineScope): number {
+    if (scope.subagentId !== undefined) return 0;
+    return this.activeRings.get(scope.agentId)?.size ?? 0;
+  }
+
+  /** Reads recent committed frames after `afterSeq` directly from the active ring buffer. */
+  readRecentFrames(scope: TimelineScope, afterSeq = 0): TimelineRingFrame[] {
+    if (scope.subagentId !== undefined) return [];
+    return this.activeRings.get(scope.agentId)?.readAfter(afterSeq) ?? [];
+  }
+
+  /**
    * Refuses new operations with `TimelineClosedError` and resolves once every operation called
    * before it has finished. The daemon calls it before closing the store.
    */
   async close(): Promise<void> {
     this.closed = true;
     await Promise.all(this.tails.values());
+    for (const ring of this.activeRings.values()) {
+      ring.clear();
+    }
+    this.activeRings.clear();
+    this.knownMinSeqs.clear();
+    await this.backend.close?.();
+    await this.memory.close?.();
   }
 
   /** Projected row count as of the last committed write, for diagnostics. */
@@ -703,13 +800,55 @@ export class AgentTimeline {
     scope: TimelineScope,
     entries: readonly TimelineEntry[],
   ): Promise<TimelineCommit[]> {
-    const { rows, head } = await this.backendFor(scope).append(scope, entries.map(boundEntry));
+    const { rows, head, anchors } = await this.backendFor(scope).append(
+      scope,
+      entries.map(boundEntry),
+    );
     this.track(scope, head);
+    if (scope.subagentId === undefined && anchors !== undefined && anchors.length === rows.length) {
+      this.recordRingFrames(scope.agentId, rows, anchors, head);
+    }
     return rows.map((row) => ({
       row,
       epoch: head.epoch,
       retirementCount: head.retirementCount,
     }));
+  }
+
+  private recordRingFrames(
+    agentId: string,
+    rows: readonly AgentTimelineRow[],
+    anchors: readonly number[],
+    head: TimelineHead,
+  ): void {
+    if (rows.length === 0) return;
+    let knownMin = this.knownMinSeqs.get(agentId) ?? null;
+    if (knownMin === 0) {
+      knownMin = rows[0].seq;
+      this.knownMinSeqs.set(agentId, knownMin);
+    }
+    let ring = this.activeRings.get(agentId);
+    if (!ring) {
+      ring = new ActiveTimelineRingBuffer();
+      this.activeRings.set(agentId, ring);
+    }
+    const meta: TimelineRingMetadata = {
+      epoch: head.epoch,
+      minSeq: knownMin,
+      retirementCount: head.retirementCount,
+      activeSegmentStartSeq: head.activeSegmentStartSeq,
+    };
+    for (let i = 0; i < rows.length; i += 1) {
+      ring.push({ seq: rows[i].seq, seqStart: anchors[i], row: rows[i] }, meta);
+    }
+  }
+
+  private clearRing(agentId: string): void {
+    const ring = this.activeRings.get(agentId);
+    if (ring) {
+      ring.clear();
+      this.activeRings.delete(agentId);
+    }
   }
 
   private async requireHead(scope: TimelineScope): Promise<TimelineHead> {
@@ -751,6 +890,20 @@ export class AgentTimeline {
 }
 
 function settledOperation(): void {}
+
+function resolveSeedMinSeq(seed: TimelineSeed): number {
+  if (seed.rows && seed.rows.length > 0) {
+    let min = seed.rows[0].seq;
+    for (let i = 1; i < seed.rows.length; i += 1) {
+      if (seed.rows[i].seq < min) min = seed.rows[i].seq;
+    }
+    return min;
+  }
+  if (seed.entries && seed.entries.length > 0) {
+    return seed.nextSeq ?? 1;
+  }
+  return 0;
+}
 
 function boundEntry(entry: TimelineEntry): TimelineEntry {
   return { ...entry, item: limitAgentTimelineItemContent(entry.item) };

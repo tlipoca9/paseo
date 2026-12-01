@@ -1,5 +1,9 @@
-import { AddProjectFlow } from "@/add-project-flow";
+import { lazy, Suspense } from "react";
 import { useAddProjectFlowStore } from "@/stores/add-project-flow-store";
+
+const LazyAddProjectFlow = lazy(() =>
+  import("@/add-project-flow").then((mod) => ({ default: mod.AddProjectFlow })),
+);
 
 export function AddProjectFlowHost() {
   const request = useAddProjectFlowStore((state) => state.request);
@@ -7,5 +11,9 @@ export function AddProjectFlowHost() {
 
   if (!request) return null;
 
-  return <AddProjectFlow key={request.id} request={request} onClose={close} />;
+  return (
+    <Suspense fallback={null}>
+      <LazyAddProjectFlow key={request.id} request={request} onClose={close} />
+    </Suspense>
+  );
 }

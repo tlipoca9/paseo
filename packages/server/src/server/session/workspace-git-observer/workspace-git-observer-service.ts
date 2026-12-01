@@ -42,13 +42,14 @@ export interface WorkspaceGitObserverService {
   ): void;
   recordDescriptorState(workspaceId: string, workspace: WorkspaceDescriptorPayload | null): void;
   handleBranchSnapshot(cwd: string, branchName: string | null): void;
+  setFocusedWorkspace(workspaceId: string | null): void;
   getMetrics(): WorkspaceGitObserverMetrics;
   removeForWorkspaceId(workspaceId: string): void;
   dispose(): void;
 }
 
 export function createWorkspaceGitObserverService(deps: {
-  workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace">;
+  workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace" | "setFocusedWorkspace">;
   emitWorkspaceUpdateForCwd: (cwd: string) => Promise<void>;
   emitStatusUpdate: (cwd: string, snapshot: WorkspaceGitRuntimeSnapshot) => void;
   onBranchChanged?: (
@@ -210,6 +211,17 @@ export function createWorkspaceGitObserverService(deps: {
     },
 
     handleBranchSnapshot,
+
+    setFocusedWorkspace(workspaceId: string | null) {
+      if (workspaceId === null) {
+        void workspaceGitService.setFocusedWorkspace?.(null);
+        return;
+      }
+      const state = workspaceStates.get(workspaceId);
+      if (state) {
+        void workspaceGitService.setFocusedWorkspace?.(state.cwd);
+      }
+    },
 
     getMetrics() {
       return {

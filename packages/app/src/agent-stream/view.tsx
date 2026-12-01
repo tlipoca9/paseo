@@ -121,6 +121,10 @@ import { recordRenderProfileReasons } from "@/utils/render-profiler";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useStreamHistoryWindow } from "./use-stream-history-window";
 import { PluginTimelineItemView, useInstalledTimelineTransform } from "@/plugins/timeline";
+import {
+  workspaceUiSnapshotStore,
+  type StreamScrollAnchorSnapshot,
+} from "@/screens/workspace/workspace-ui-snapshot-store";
 
 function renderLiveAuxiliaryNode(input: {
   pendingPermissions: ReactNode;
@@ -386,17 +390,44 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         }),
       [isMobile],
     );
-    const nearBottom = useNearBottom(agentId);
-    const [expandedInlineToolCallIds, setExpandedInlineToolCallIds] = useState<Set<string>>(
-      new Set(),
-    );
-    const toolCallExpansion = useAgentToolCallExpansion(agentId);
-    const userMessageExpansion = useAgentUserMessageExpansion(agentId);
-    const expandedToolCallGroups = useExpandedToolCallGroups(toolCallExpansion);
-    const [expandedTurnHostIds, setExpandedTurnHostIds] = useState<ReadonlySet<string>>(new Set());
-
     // Get serverId (fallback to agent's serverId if not provided)
     const resolvedServerId = serverId ?? context.serverId ?? "";
+    const workspaceSnapshotKey = buildWorkspaceTabPersistenceKey({
+      serverId: resolvedServerId,
+      workspaceId: context.workspaceId ?? "",
+    });
+    const initialAgentUiSnapshot = useMemo(() => {
+      if (!workspaceSnapshotKey) {
+        return { expansion: undefined, scrollAnchor: null };
+      }
+      const snapshot = workspaceUiSnapshotStore.restore(workspaceSnapshotKey);
+      return {
+        expansion: snapshot?.expansions[agentId],
+        scrollAnchor: snapshot?.scrollAnchors[agentId] ?? null,
+      };
+    }, [agentId, workspaceSnapshotKey]);
+    const initialExpansionSnapshot = initialAgentUiSnapshot.expansion;
+    const initialScrollAnchor = initialAgentUiSnapshot.scrollAnchor;
+
+    const nearBottom = useNearBottom(agentId);
+    const [expandedInlineToolCallIds, setExpandedInlineToolCallIds] = useState<Set<string>>(
+      () => new Set(initialExpansionSnapshot?.expandedInlineToolCallIds ?? []),
+    );
+    const toolCallExpansion = useAgentToolCallExpansion(
+      agentId,
+      initialExpansionSnapshot
+        ? {
+            expandedToolCallIds: initialExpansionSnapshot.expandedToolCallIds,
+            collapsedToolCallIds: initialExpansionSnapshot.collapsedToolCallIds,
+            expandedToolCallGroupIds: initialExpansionSnapshot.expandedToolCallGroupIds,
+          }
+        : undefined,
+    );
+    const userMessageExpansion = useAgentUserMessageExpansion(agentId);
+    const expandedToolCallGroups = useExpandedToolCallGroups(toolCallExpansion);
+    const [expandedTurnHostIds, setExpandedTurnHostIds] = useState<ReadonlySet<string>>(
+      () => new Set(initialExpansionSnapshot?.expandedTurnHostIds ?? []),
+    );
     const transformTimelineItem = useInstalledTimelineTransform(resolvedServerId);
 
     const client = useSessionStore((state) => state.sessions[resolvedServerId]?.client ?? null);
@@ -446,6 +477,53 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       : agentHistoryPagination;
 
     const isActive = useRetainedPanelActive();
+    const wasActiveForUiSnapshotRef = useRef(isActive);
+
+    const persistExpansionSnapshot = useStableEvent(() => {
+      if (!workspaceSnapshotKey) {
+        return;
+      }
+      const toolSnapshot = toolCallExpansion.exportSnapshot();
+      workspaceUiSnapshotStore.update(workspaceSnapshotKey, (current) => ({
+        ...current,
+        expansions: {
+          ...current.expansions,
+          [agentId]: {
+            expandedToolCallIds: toolSnapshot.expandedToolCallIds,
+            collapsedToolCallIds: toolSnapshot.collapsedToolCallIds,
+            expandedToolCallGroupIds: toolSnapshot.expandedToolCallGroupIds,
+            expandedTurnHostIds: [...expandedTurnHostIds],
+            expandedInlineToolCallIds: [...expandedInlineToolCallIds],
+          },
+        },
+      }));
+    });
+
+    const handleScrollAnchorSnapshot = useStableEvent((anchor: StreamScrollAnchorSnapshot) => {
+      if (!workspaceSnapshotKey) {
+        return;
+      }
+      workspaceUiSnapshotStore.update(workspaceSnapshotKey, (current) => ({
+        ...current,
+        scrollAnchors: {
+          ...current.scrollAnchors,
+          [agentId]: anchor,
+        },
+      }));
+    });
+
+    useEffect(() => {
+      if (wasActiveForUiSnapshotRef.current && !isActive) {
+        persistExpansionSnapshot();
+      }
+      wasActiveForUiSnapshotRef.current = isActive;
+    }, [isActive, persistExpansionSnapshot]);
+
+    useEffect(() => {
+      return () => {
+        persistExpansionSnapshot();
+      };
+    }, [persistExpansionSnapshot]);
     const openInlineFile = useStableEvent(
       (location: WorkspaceFileLocation, disposition: OpenFileDisposition) => {
         if (onOpenWorkspaceFile) {
@@ -1250,6 +1328,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                     forwardListContentContainerStyle: stylesheet.forwardListContentContainer,
                     contentMaxWidth,
                     outlineInset,
+                    initialScrollAnchor,
+                    onScrollAnchorSnapshot: handleScrollAnchorSnapshot,
                   })}
                 </UserMessageExpansionContext.Provider>
               </ToolCallExpansionContext.Provider>

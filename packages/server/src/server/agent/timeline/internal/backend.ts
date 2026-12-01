@@ -122,6 +122,8 @@ export type RetiredChildSelector = (
 export interface TimelineBackendAppendResult {
   rows: AgentTimelineRow[];
   head: TimelineHead;
+  /** Projected `seqStart` anchor each appended source row landed on, parallel to `rows`. */
+  anchors?: number[];
 }
 
 export interface TimelineBackendRetireResult {
@@ -211,10 +213,30 @@ export interface AgentTimelineBackend {
     scope: TimelineScope,
     options: AgentTimelineFetchOptions,
   ): MaybePromise<AgentTimelineFetchResult>;
+  /** Optional off-thread async fetch for I/O-backed stores. */
+  fetchAsync?(
+    scope: TimelineScope,
+    options: AgentTimelineFetchOptions,
+  ): Promise<AgentTimelineFetchResult>;
+  /**
+   * Hydrates full projected rows for the requested active `seqStart` anchors in ascending order,
+   * omitting unknown anchors.
+   */
+  hydrateRows(
+    scope: TimelineScope,
+    seqStarts: readonly number[],
+  ): MaybePromise<ProjectedTimelineRow[]>;
+  /** Optional off-thread async hydration for I/O-backed stores. */
+  hydrateRowsAsync?(
+    scope: TimelineScope,
+    seqStarts: readonly number[],
+  ): Promise<ProjectedTimelineRow[]>;
   readRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
   lastItem(scope: TimelineScope): MaybePromise<AgentTimelineItem | null>;
   /** The trailing run of assistant messages joined, skipping later non-assistant rows. */
   lastAssistantMessage(scope: TimelineScope): MaybePromise<string | null>;
+  /** Optional cleanup hook invoked when `AgentTimeline.close()` runs. */
+  close?(): MaybePromise<void>;
 }
 
 /** The scope has no history: it was never created, or it was deleted. */

@@ -105,8 +105,13 @@ function getWebNotificationIconUrl(): string | undefined {
   }
 
   try {
-    const asset = Asset.fromModule(require("../../assets/images/notification-icon.png"));
-    notificationIconUrl = asset.uri ?? null;
+    const iconModule = require("../../assets/images/notification-icon.png");
+    if (typeof iconModule === "string") {
+      notificationIconUrl = iconModule;
+    } else {
+      const asset = Asset.fromModule(iconModule);
+      notificationIconUrl = asset.uri ?? null;
+    }
   } catch {
     notificationIconUrl = null;
   }

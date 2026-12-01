@@ -1,4 +1,4 @@
-import SettingsScreen from "@/screens/settings-screen";
+import SettingsScreen from "@/screens/lazy-settings-screen";
 
 const HOSTS_VIEW = { kind: "section" as const, section: "hosts" as const };
 
