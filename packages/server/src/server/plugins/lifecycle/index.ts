@@ -158,6 +158,35 @@ const beforeSchemas = {
       wrap: launchWrapSchema,
     })
     .strict(),
+  "agent.handoff.before": z
+    .object({
+      agentId: z.string(),
+      workspaceId: z.string().nullable(),
+      cwd: z.string(),
+      title: z.string().nullable(),
+      background: z.boolean(),
+      labels: z.record(z.string(), z.string()),
+      metadata: z.record(z.string(), z.custom<JsonValue>()),
+      fromProvider: z.string(),
+      toProvider: z.string(),
+      fromModel: z.string().nullable(),
+      toModel: z.string().nullable(),
+      reason: z.enum(["provider_switch", "session_rollover"]),
+      phase: z.enum(["switch", "first_turn"]),
+      segmentStartSeq: z.number().int().nonnegative().nullable(),
+      handoffText: z.string().nullable(),
+      handoffTitle: z.string(),
+      summary: z
+        .object({
+          includedItems: z.number().int().nonnegative(),
+          truncated: z.boolean(),
+          charCount: z.number().int().nonnegative(),
+          budgetChars: z.number().int().nonnegative(),
+          omittedReasons: z.array(z.string()).optional(),
+        })
+        .strict(),
+    })
+    .strict(),
 };
 
 // Request fields a hook reads but can't change, with the error a changed one gets.
@@ -169,6 +198,25 @@ const readOnlyRequestFields = {
   "command.run.before": {
     fields: ["workspaceId", "cwd", "purpose", "command"],
     message: "command.run.before hooks can only change env and wrap",
+  },
+  "agent.handoff.before": {
+    fields: [
+      "agentId",
+      "workspaceId",
+      "cwd",
+      "title",
+      "background",
+      "labels",
+      "metadata",
+      "fromProvider",
+      "toProvider",
+      "fromModel",
+      "toModel",
+      "reason",
+      "phase",
+      "segmentStartSeq",
+    ],
+    message: "agent.handoff.before hooks can only change handoffText, handoffTitle, and summary",
   },
 } as const;
 
@@ -472,6 +520,10 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
     const previous = schema.parse(input);
     const next = schema.parse(result);
     return withWrap(result, keepSelectedWrap(name, previous.wrap, next.wrap));
+  }
+  if (name === "agent.handoff.before") {
+    assertReadOnlyFields(name, input, result);
+    return result;
   }
   if (name === "worktree.create.before") {
     const previous = beforeSchemas["worktree.create.before"].parse(input);

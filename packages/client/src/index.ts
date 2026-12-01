@@ -38,7 +38,11 @@ import type {
   WorkspaceDescriptorPayload,
   WorkspaceCreateRequest,
 } from "@getpaseo/protocol/messages";
-import { DaemonClient, type CreateAgentRequestOptions } from "./daemon-client.js";
+import {
+  DaemonClient,
+  type CreateAgentRequestOptions,
+  type SwitchAgentProviderOptions,
+} from "./daemon-client.js";
 import {
   createTerminalActions,
   type PaseoTerminalActions,
@@ -414,6 +418,22 @@ export interface PaseoAgentBackgroundWorkSubscribeOptions {
   onError?: (error: unknown) => void;
 }
 
+export interface PaseoAgentSwitchProviderOptions {
+  /** Target provider id (or `provider/model` string). */
+  provider: string;
+  /** Allow opening a fresh session on the same provider (context rollover). */
+  allowSameProvider?: boolean;
+  model?: string | null;
+  modeId?: string | null;
+  thinkingOptionId?: string | null;
+  providerOptions?: Record<string, unknown>;
+  /** First prompt on the new session; omit with `allowSameProvider: true` for a prompt-less rollover. */
+  text?: string;
+  messageId?: string;
+  images?: Array<{ data: string; mimeType: string }>;
+  attachments?: SwitchAgentProviderOptions["attachments"];
+}
+
 export interface PaseoAgentHandle {
   readonly id: string;
   readonly address: AgentAddress;
@@ -452,6 +472,13 @@ export interface PaseoAgentHandle {
    * Interrupts a running turn and returns the refreshed snapshot.
    */
   reload(options?: { requestId?: string }): Promise<PaseoAgentRefetchResult | null>;
+  /**
+   * Switches the agent to a fresh session on another provider — or, with `allowSameProvider: true`,
+   * rolls over to a fresh session on the same provider while preserving history and invoking
+   * `agent.handoff.before`. Omit `text` with `allowSameProvider: true` to roll over cleanly before
+   * the next user prompt.
+   */
+  switchProvider(options: PaseoAgentSwitchProviderOptions): Promise<PaseoAgent | null>;
   send(text: string, options?: PaseoAgentSendOptions): Promise<void>;
   respondToPermission(options: PaseoAgentRespondToPermissionOptions): Promise<void>;
   /**
@@ -1168,6 +1195,34 @@ function createAgentHandleFactory(
         const result = await daemonClient.fetchAgent({ agentId: id });
         current = result?.agent ?? null;
         return result;
+      },
+      switchProvider: async (options) => {
+        const parsed = options.provider.includes("/")
+          ? parseProviderModel(options.provider)
+          : { provider: options.provider, model: undefined };
+        const model = options.model !== undefined ? options.model : parsed.model;
+        const result = await daemonClient.switchAgentProvider(id, {
+          provider: parsed.provider,
+          ...(options.allowSameProvider !== undefined
+            ? { allowSameProvider: options.allowSameProvider }
+            : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(options.modeId !== undefined ? { modeId: options.modeId } : {}),
+          ...(options.thinkingOptionId !== undefined
+            ? { thinkingOptionId: options.thinkingOptionId }
+            : {}),
+          ...(options.providerOptions !== undefined
+            ? { providerOptions: options.providerOptions }
+            : {}),
+          ...(options.text !== undefined ? { text: options.text } : {}),
+          ...(options.messageId !== undefined ? { messageId: options.messageId } : {}),
+          ...(options.images !== undefined ? { images: options.images } : {}),
+          ...(options.attachments !== undefined ? { attachments: options.attachments } : {}),
+        });
+        if (result.agent) {
+          current = result.agent;
+        }
+        return result.agent ?? current;
       },
       send: async (text, options) => {
         await daemonClient.sendAgentMessage(id, text, options);

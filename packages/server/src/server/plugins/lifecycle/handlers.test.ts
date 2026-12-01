@@ -681,3 +681,68 @@ test("agent.turn.finish.before validates decisions and stops at the first non-fi
   expect(calls).toEqual(["first", "second:0"]);
 });
 
+test("agent.handoff.before allows rewriting handoff fields and rejects mutating identity/routing fields", async () => {
+  const input = {
+    agentId: "agent-1",
+    workspaceId: "wks-1",
+    cwd: "/work/a",
+    title: "Session",
+    background: false,
+    labels: { env: "dev" },
+    metadata: { custom: true },
+    fromProvider: "codex",
+    toProvider: "codex",
+    fromModel: "gpt-5.4",
+    toModel: "gpt-5.4",
+    reason: "session_rollover" as const,
+    phase: "first_turn" as const,
+    segmentStartSeq: 42,
+    handoffText: "<chat-history-summary>raw</chat-history-summary>",
+    handoffTitle: "Chat history",
+    summary: {
+      includedItems: 10,
+      truncated: false,
+      charCount: 400,
+      budgetChars: 100_000,
+    },
+  };
+
+  const hooks = new PluginHookHandlers(() => {});
+  hooks.addHook("agent.handoff.before", async ({ request }) => ({
+    ...request,
+    handoffText: "<observational-memory>curated</observational-memory>",
+    handoffTitle: "Observational memory",
+    summary: {
+      ...request.summary,
+      includedItems: 1,
+      charCount: 52,
+    },
+  }));
+  const rewritten = await hooks.invoke("op-1", "agent.handoff.before", input, paseo);
+  expect(rewritten).toMatchObject({
+    handoffText: "<observational-memory>curated</observational-memory>",
+    handoffTitle: "Observational memory",
+    summary: {
+      includedItems: 1,
+      charCount: 52,
+    },
+  });
+
+  const mutating = new PluginHookHandlers(() => {});
+  mutating.addHook("agent.handoff.before", async ({ request }) => ({
+    ...request,
+    fromProvider: "claude",
+  }));
+  await expect(mutating.invoke("op-2", "agent.handoff.before", input, paseo)).rejects.toThrow(
+    "agent.handoff.before hooks can only change handoffText, handoffTitle, and summary",
+  );
+
+  await expect(
+    validateBeforeResult("agent.handoff.before", input, {
+      ...input,
+      reason: "provider_switch",
+    }),
+  ).rejects.toThrow(
+    "agent.handoff.before hooks can only change handoffText, handoffTitle, and summary",
+  );
+});

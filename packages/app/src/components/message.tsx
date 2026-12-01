@@ -1499,10 +1499,13 @@ export const ProviderSwitchMarker = memo(function ProviderSwitchMarker({
   const fromModelLabel = resolveProviderSwitchModelLabel(fromProvider, fromModel, providerEntries);
   const toModelLabel = resolveProviderSwitchModelLabel(toProvider, toModel, providerEntries);
 
-  const title = t("message.providerSwitch.switched", {
-    from: fromLabel,
-    to: toLabel,
-  });
+  const title =
+    fromProvider === toProvider
+      ? t("message.providerSwitch.refreshed", { provider: toLabel })
+      : t("message.providerSwitch.switched", {
+          from: fromLabel,
+          to: toLabel,
+        });
   const contextLine = context
     ? t("message.providerSwitch.contextSummary", {
         count: context.includedItems,

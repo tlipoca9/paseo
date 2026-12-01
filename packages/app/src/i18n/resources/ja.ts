@@ -454,6 +454,7 @@ export const ja: TranslationResources = {
     },
     providerSwitch: {
       switched: "{{from}} から {{to}} に切り替えました",
+      refreshed: "コンテキストを更新しました（{{provider}}）",
       contextSummary: "{{count}} 件を引き継ぎました ({{chars}} / {{budget}} 文字)",
       trimmed: "省略: {{reasons}}",
       reasonTailWindow: "ウィンドウ外の古い履歴",

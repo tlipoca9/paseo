@@ -9982,6 +9982,99 @@ export class Session {
     return requested ?? "queue";
   }
 
+  private async resolveProviderSwitchPrompt(
+    msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>,
+  ): Promise<{
+    prompt: Awaited<ReturnType<typeof resolveAgentPrompt>>["prompt"] | undefined;
+    uploadedImages: Awaited<ReturnType<typeof resolveAgentPrompt>>["uploadedImages"];
+  }> {
+    const hasPrompt =
+      msg.text !== undefined || (msg.images?.length ?? 0) > 0 || (msg.attachments?.length ?? 0) > 0;
+    if (!hasPrompt && msg.allowSameProvider !== true) {
+      throw new Error("Provider switch requires a prompt unless allowSameProvider is true");
+    }
+    if (!hasPrompt) {
+      return { prompt: undefined, uploadedImages: [] };
+    }
+    return await resolveAgentPrompt({
+      paseoHome: this.paseoHome,
+      text: msg.text ?? "",
+      images: msg.images,
+      attachments: msg.attachments,
+    });
+  }
+
+  private async dispatchProviderSwitch(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>,
+    prompt: Awaited<ReturnType<typeof resolveAgentPrompt>>["prompt"] | undefined,
+    uploadedImages: Awaited<ReturnType<typeof resolveAgentPrompt>>["uploadedImages"],
+    beforeDispatch: () => Promise<void>,
+  ): Promise<void> {
+    const admitted: {
+      dispatch: Awaited<ReturnType<typeof startAgentRun>> | null;
+    } = { dispatch: null };
+    const switched = await this.agentManager.switchAgentProvider(agentId, {
+      toProvider: msg.provider,
+      ...(msg.allowSameProvider !== undefined ? { allowSameProvider: msg.allowSameProvider } : {}),
+      model: msg.model,
+      modeId: msg.modeId,
+      thinkingOptionId: msg.thinkingOptionId,
+      providerOptions: msg.providerOptions,
+      ...(prompt !== undefined ? { prompt } : {}),
+      messageId: msg.messageId,
+      ...(prompt !== undefined
+        ? {
+            admitFirstTurn: async (result, switchReservationToken) => {
+              try {
+                await beforeDispatch();
+                admitted.dispatch = await startAgentRun(
+                  this.agentManager,
+                  agentId,
+                  result.handoffPrompt ?? prompt,
+                  this.sessionLogger,
+                  {
+                    idleOnly: true,
+                    skipPluginReload: true,
+                    switchReservationToken,
+                    runOptions: {
+                      clientMessageId: msg.messageId,
+                      ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
+                    },
+                  },
+                );
+              } catch (startError) {
+                const liveAgent = this.agentManager.getAgent(agentId) ?? result.agent;
+                throw new AgentProviderSwitchStartError(liveAgent, startError);
+              }
+            },
+          }
+        : {}),
+    });
+    if (prompt === undefined) {
+      await beforeDispatch();
+      return;
+    }
+    const stored = await this.agentStorage.get(agentId);
+    if (stored && !stored.title && !stored.lastUserMessageAt && msg.text) {
+      const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
+      if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
+    }
+    if (admitted.dispatch?.disposition === "turn_started") {
+      try {
+        await waitForAgentRunStartWithTimeout(
+          this.agentManager,
+          agentId,
+          admitted.dispatch.started,
+          this.delivery.requestSignal,
+        );
+      } catch (startError) {
+        const liveAgent = this.agentManager.getAgent(agentId) ?? switched.agent;
+        throw new AgentProviderSwitchStartError(liveAgent, startError);
+      }
+    }
+  }
+
   private async handleAgentProviderSwitchRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.provider.switch.request" }>,
     source?: object,
@@ -10005,67 +10098,9 @@ export class Session {
 
     const agentId = resolved.agentId;
     try {
-      const { prompt, uploadedImages } = await resolveAgentPrompt({
-        paseoHome: this.paseoHome,
-        text: msg.text,
-        images: msg.images,
-        attachments: msg.attachments,
-      });
-      const send = async (beforeDispatch: () => Promise<void>) => {
-        const admitted: {
-          dispatch: Awaited<ReturnType<typeof startAgentRun>> | null;
-        } = { dispatch: null };
-        const switched = await this.agentManager.switchAgentProvider(agentId, {
-          toProvider: msg.provider,
-          model: msg.model,
-          modeId: msg.modeId,
-          thinkingOptionId: msg.thinkingOptionId,
-          providerOptions: msg.providerOptions,
-          prompt,
-          messageId: msg.messageId,
-          admitFirstTurn: async (result, switchReservationToken) => {
-            try {
-              await beforeDispatch();
-              admitted.dispatch = await startAgentRun(
-                this.agentManager,
-                agentId,
-                result.handoffPrompt,
-                this.sessionLogger,
-                {
-                  idleOnly: true,
-                  skipPluginReload: true,
-                  switchReservationToken,
-                  runOptions: {
-                    clientMessageId: msg.messageId,
-                    ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
-                  },
-                },
-              );
-            } catch (startError) {
-              const liveAgent = this.agentManager.getAgent(agentId) ?? result.agent;
-              throw new AgentProviderSwitchStartError(liveAgent, startError);
-            }
-          },
-        });
-        const stored = await this.agentStorage.get(agentId);
-        if (stored && !stored.title && !stored.lastUserMessageAt) {
-          const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
-          if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
-        }
-        if (admitted.dispatch?.disposition === "turn_started") {
-          try {
-            await waitForAgentRunStartWithTimeout(
-              this.agentManager,
-              agentId,
-              admitted.dispatch.started,
-              this.delivery.requestSignal,
-            );
-          } catch (startError) {
-            const liveAgent = this.agentManager.getAgent(agentId) ?? switched.agent;
-            throw new AgentProviderSwitchStartError(liveAgent, startError);
-          }
-        }
-      };
+      const { prompt, uploadedImages } = await this.resolveProviderSwitchPrompt(msg);
+      const send = (beforeDispatch: () => Promise<void>) =>
+        this.dispatchProviderSwitch(agentId, msg, prompt, uploadedImages, beforeDispatch);
 
       await this.messageReceipts.send({
         agentId,
@@ -10073,11 +10108,12 @@ export class Session {
         request: {
           kind: "provider_switch",
           provider: msg.provider,
+          ...(msg.allowSameProvider === true ? { allowSameProvider: true } : {}),
           model: msg.model ?? null,
           modeId: msg.modeId ?? null,
           thinkingOptionId: msg.thinkingOptionId ?? null,
           providerOptions: msg.providerOptions ?? null,
-          prompt,
+          prompt: prompt ?? null,
           ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
         },
         send,

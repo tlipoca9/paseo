@@ -449,6 +449,7 @@ export const zhCN: TranslationResources = {
     },
     providerSwitch: {
       switched: "已从 {{from}} 切换到 {{to}}",
+      refreshed: "已刷新会话上下文（{{provider}}）",
       contextSummary: "已传递 {{count}} 项上下文（{{chars}} / {{budget}} 字符）",
       trimmed: "已裁剪：{{reasons}}",
       reasonTailWindow: "超出窗口的早期历史",

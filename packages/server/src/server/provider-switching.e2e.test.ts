@@ -843,4 +843,55 @@ describe("Provider switching WebSocket RPC, receipts, and capability gating", ()
     expect(finish.final?.provider).toBe("codex");
     expect(finish.lastMessage).toBe("codex reply 1");
   });
+
+  it("supports same-provider prompt-less rollover over WebSocket RPC and attaches handoff on next prompt", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "paseo-e2e-rollover-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+
+    const codex = new E2EFakeClient("codex");
+    daemon = await createTestPaseoDaemon({
+      agentClients: { codex },
+    });
+
+    const wsUrl = `ws://127.0.0.1:${daemon.port}/ws`;
+    const client = await connectClient(wsUrl);
+    const agent = await client.client.createAgent({ provider: "codex", cwd });
+    await client.client.sendMessage(agent.id, "Before rollover", undefined, {
+      messageId: "msg-roll-1",
+    });
+    const firstFinish = await client.client.waitForFinish(agent.id, 10_000);
+    expect(firstFinish.status).toBe("idle");
+
+    // Prompt-less switch without allowSameProvider is rejected.
+    await expect(
+      client.client.switchAgentProvider(agent.id, {
+        provider: "codex",
+      }),
+    ).rejects.toThrow("Provider switch requires a prompt unless allowSameProvider is true");
+
+    // Prompt-less same-provider rollover succeeds and opens a fresh session.
+    const rolled = await client.client.switchAgentProvider(agent.id, {
+      provider: "codex",
+      allowSameProvider: true,
+    });
+    expect(rolled.agent?.provider).toBe("codex");
+    expect(codex.sessions).toHaveLength(2);
+    expect(codex.sessions[1]!.receivedPrompts).toHaveLength(0);
+
+    // Next normal prompt receives the handoff attachment.
+    await client.client.sendMessage(agent.id, "After rollover", undefined, {
+      messageId: "msg-roll-2",
+    });
+    const secondFinish = await client.client.waitForFinish(agent.id, 10_000);
+    expect(secondFinish.status).toBe("idle");
+    expect(codex.sessions[1]!.receivedPrompts).toHaveLength(1);
+    const secondPrompt = codex.sessions[1]!.receivedPrompts[0]!;
+    const rendered =
+      typeof secondPrompt === "string"
+        ? secondPrompt
+        : secondPrompt.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+    expect(rendered).toContain("<chat-history-summary>");
+    expect(rendered).toContain("Before rollover");
+    expect(rendered).toContain("After rollover");
+  });
 });

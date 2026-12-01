@@ -449,6 +449,7 @@ export const ar: TranslationResources = {
     },
     providerSwitch: {
       switched: "تم التبديل من {{from}} إلى {{to}}",
+      refreshed: "تم تحديث السياق ({{provider}})",
       contextSummary: "تم نقل {{count}} عنصر ({{chars}} / {{budget}} حرف)",
       trimmed: "تم الاقتطاع: {{reasons}}",
       reasonTailWindow: "سجل أقدم خارج النطاق",

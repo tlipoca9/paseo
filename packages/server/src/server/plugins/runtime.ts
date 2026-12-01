@@ -77,6 +77,7 @@ import { evaluateBundle } from "./bundle-evaluator.js";
 import { PluginNotificationDispatcher, type ValidatedPluginNotification } from "./notifications.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const HANDOFF_HOOK_TIMEOUT_MS = 60_000;
 const WORKTREE_MANAGER_TIMEOUT_MS = 120_000;
 const TOOL_CALL_TIMEOUT_MS = 10 * 60_000;
 
@@ -375,6 +376,9 @@ function isWorktreeManagerRequest(message: PluginProcessRequest): boolean {
 
 function requestTimeoutMs(message: PluginProcessRequest): number | null {
   if (message.type === "tool.call") return TOOL_CALL_TIMEOUT_MS;
+  if (message.type === "hook" && message.name === "agent.handoff.before") {
+    return HANDOFF_HOOK_TIMEOUT_MS;
+  }
   if (isWorktreeManagerRequest(message)) return WORKTREE_MANAGER_TIMEOUT_MS;
   // An updater runs as long as it needs; daemon shutdown aborts it.
   if (message.type === "provider.installation.update") return null;

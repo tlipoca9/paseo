@@ -454,6 +454,7 @@ export const es: TranslationResources = {
     },
     providerSwitch: {
       switched: "Cambiado de {{from}} a {{to}}",
+      refreshed: "Contexto renovado ({{provider}})",
       contextSummary: "{{count}} elementos transferidos ({{chars}} / {{budget}} caracteres)",
       trimmed: "Recortado: {{reasons}}",
       reasonTailWindow: "historial anterior fuera de la ventana",

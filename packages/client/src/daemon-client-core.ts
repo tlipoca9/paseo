@@ -529,11 +529,12 @@ export interface SendMessageOptions {
 
 export interface SwitchAgentProviderOptions {
   provider: AgentProvider;
+  allowSameProvider?: boolean;
   model?: string | null;
   modeId?: string | null;
   thinkingOptionId?: string | null;
   providerOptions?: Record<string, unknown>;
-  text: string;
+  text?: string;
   messageId?: string;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: AgentProviderSwitchRequest["attachments"];
@@ -4430,6 +4431,9 @@ export class DaemonClientCore {
       requestId,
       agentId,
       provider: options.provider,
+      ...(options.allowSameProvider !== undefined
+        ? { allowSameProvider: options.allowSameProvider }
+        : {}),
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.modeId !== undefined ? { modeId: options.modeId } : {}),
       ...(options.thinkingOptionId !== undefined
@@ -4438,7 +4442,7 @@ export class DaemonClientCore {
       ...(options.providerOptions !== undefined
         ? { providerOptions: options.providerOptions }
         : {}),
-      text: options.text,
+      ...(options.text !== undefined ? { text: options.text } : {}),
       messageId,
       images: options.images,
       attachments: options.attachments,

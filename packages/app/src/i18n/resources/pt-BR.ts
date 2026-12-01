@@ -453,6 +453,7 @@ export const ptBR: TranslationResources = {
     },
     providerSwitch: {
       switched: "Trocado de {{from}} para {{to}}",
+      refreshed: "Contexto atualizado ({{provider}})",
       contextSummary: "{{count}} itens transferidos ({{chars}} / {{budget}} caracteres)",
       trimmed: "Cortado: {{reasons}}",
       reasonTailWindow: "histórico anterior além da janela",

@@ -25,6 +25,7 @@ import type {
   AgentStreamEvent,
   ConversationRewindResult,
 } from "../agent-sdk-types.js";
+import type { PluginLifecycle } from "../../plugins/lifecycle/index.js";
 import { renderProviderPromptText } from "./index.js";
 
 const BASE_CAPABILITIES = {
@@ -190,6 +191,7 @@ class FakeSession implements AgentSession {
 class FakeClient implements AgentClient {
   readonly capabilities = BASE_CAPABILITIES;
   readonly createdSessions: FakeSession[] = [];
+  readonly createdConfigs: AgentSessionConfig[] = [];
   resumeCalls = 0;
   available = true;
   failNextCreate: Error | null = null;
@@ -209,12 +211,13 @@ class FakeClient implements AgentClient {
     return this.available;
   }
 
-  async createSession(_config: AgentSessionConfig): Promise<AgentSession> {
+  async createSession(config: AgentSessionConfig): Promise<AgentSession> {
     if (this.failNextCreate) {
       const error = this.failNextCreate;
       this.failNextCreate = null;
       throw error;
     }
+    this.createdConfigs.push(config);
     const id = `${this.provider}-sess-${this.createdSessions.length + 1}`;
     const session = new FakeSession({
       id,
@@ -245,7 +248,7 @@ class FakeClient implements AgentClient {
   }
 }
 
-function createHarness() {
+function createHarness(options?: { pluginLifecycle?: PluginLifecycle }) {
   const dir = mkdtempSync(join(tmpdir(), "paseo-switch-test-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = mkdtempSync(join(tmpdir(), "paseo-switch-cwd-"));
@@ -261,6 +264,7 @@ function createHarness() {
     registry: storage,
     timeline,
     clients: { claude, codex },
+    ...(options?.pluginLifecycle ? { pluginLifecycle: options.pluginLifecycle } : {}),
   });
   onTestFinished(async () => {
     await manager.flush().catch(() => undefined);
@@ -705,6 +709,151 @@ describe("AgentManager provider switching", () => {
     }
     const done = await manager.waitForAgentEvent(created.id);
     expect(done.status).toBe("idle");
+  });
+
+  it("supports same-provider prompt-less rollover, inherits config, and attaches handoff on the next turn", async () => {
+    const { cwd, manager, codex } = createHarness();
+
+    const created = await manager.createAgent(
+      {
+        provider: "codex",
+        cwd,
+        model: "gpt-5.4",
+        modeId: "auto",
+        thinkingOptionId: "high",
+        providerOptions: { fast_mode: true },
+      },
+      randomUUID(),
+      {},
+    );
+    await runAndWaitIdle(manager, created.id, "First turn before rollover", "msg-c1");
+
+    // Without allowSameProvider, switching to the same provider is rejected.
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        prompt: "Should fail",
+      }),
+    ).rejects.toThrow("already using provider 'codex'");
+
+    // Same-provider prompt-less rollover opens a fresh session and inherits config.
+    const rolled = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      allowSameProvider: true,
+    });
+    expect(rolled.handoffPrompt).toBeNull();
+    expect(rolled.agent.provider).toBe("codex");
+    expect(codex.createdSessions).toHaveLength(2);
+    expect(codex.createdSessions[0]!.closed).toBe(true);
+    expect(codex.createdConfigs[1]).toMatchObject({
+      provider: "codex",
+      model: "codex-model",
+      modeId: "auto",
+      thinkingOptionId: "high",
+      providerOptions: { service_tier: "fast" },
+    });
+
+    // Next normal prompt on the rolled-over session automatically receives the handoff attachment.
+    await runAndWaitIdle(manager, created.id, "Follow-up after rollover", "msg-c2");
+    const secondSession = codex.createdSessions[1]!;
+    expect(secondSession.receivedPrompts).toHaveLength(1);
+    const rendered = renderProviderPromptText(secondSession.receivedPrompts[0]!.prompt);
+    expect(rendered).toContain("<chat-history-summary>");
+    expect(rendered).toContain("First turn before rollover");
+    expect(rendered).toContain("Follow-up after rollover");
+  });
+
+  it("invokes agent.handoff.before to replace handoff text and falls back fail-open on error", async () => {
+    const seenHooks: Array<{
+      reason: string;
+      phase: string;
+      fromProvider: string;
+      toProvider: string;
+    }> = [];
+    let failHook = false;
+    const pluginLifecycle: PluginLifecycle = {
+      wait: async () => undefined,
+      emit: () => undefined,
+      before: async (name, request) => {
+        if (name === "agent.handoff.before") {
+          const req = request as {
+            reason: string;
+            phase: string;
+            fromProvider: string;
+            toProvider: string;
+            summary: Record<string, unknown>;
+          };
+          seenHooks.push({
+            reason: req.reason,
+            phase: req.phase,
+            fromProvider: req.fromProvider,
+            toProvider: req.toProvider,
+          });
+          if (failHook) {
+            throw new Error("plugin hook boom");
+          }
+          return {
+            ...request,
+            handoffText: "<observational-memory>Custom OM brief</observational-memory>",
+            handoffTitle: "Observational memory",
+          } as typeof request;
+        }
+        return request;
+      },
+    };
+    const { cwd, manager, codex } = createHarness({ pluginLifecycle });
+
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    await runAndWaitIdle(manager, created.id, "Initial Claude work", "msg-1");
+
+    // 1. Cross-provider switch rewrites handoffText via agent.handoff.before.
+    const switched = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      prompt: "Continue on Codex",
+      messageId: "msg-2",
+    });
+    expect(switched.handoffPrompt).not.toBeNull();
+    expect(renderProviderPromptText(switched.handoffPrompt!)).toContain(
+      "<observational-memory>Custom OM brief</observational-memory>",
+    );
+    expect(renderProviderPromptText(switched.handoffPrompt!)).not.toContain(
+      "<chat-history-summary>",
+    );
+    await runAndWaitIdle(manager, created.id, switched.handoffPrompt!, "msg-2");
+
+    // 2. Same-provider prompt-less rollover invokes hook on first_turn when next user message arrives.
+    const rolled = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      allowSameProvider: true,
+    });
+    expect(rolled.handoffPrompt).toBeNull();
+    await runAndWaitIdle(manager, created.id, "Next turn after OM rollover", "msg-3");
+    const rolledPrompt = renderProviderPromptText(
+      codex.createdSessions[1]!.receivedPrompts[0]!.prompt,
+    );
+    expect(rolledPrompt).toContain("<observational-memory>Custom OM brief</observational-memory>");
+    expect(seenHooks).toEqual([
+      { reason: "provider_switch", phase: "switch", fromProvider: "claude", toProvider: "codex" },
+      { reason: "session_rollover", phase: "switch", fromProvider: "codex", toProvider: "codex" },
+      {
+        reason: "session_rollover",
+        phase: "first_turn",
+        fromProvider: "codex",
+        toProvider: "codex",
+      },
+    ]);
+
+    // 3. Fail-open fallback when plugin hook throws.
+    failHook = true;
+    const rolledFallback = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      allowSameProvider: true,
+      prompt: "Fallback turn",
+      messageId: "msg-4",
+    });
+    expect(renderProviderPromptText(rolledFallback.handoffPrompt!)).toContain(
+      "<chat-history-summary>",
+    );
   });
 });
 

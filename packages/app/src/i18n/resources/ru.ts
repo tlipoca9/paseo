@@ -453,6 +453,7 @@ export const ru: TranslationResources = {
     },
     providerSwitch: {
       switched: "Переключено с {{from}} на {{to}}",
+      refreshed: "Контекст обновлён ({{provider}})",
       contextSummary: "Передано элементов: {{count}} ({{chars}} / {{budget}} симв.)",
       trimmed: "Сокращено: {{reasons}}",
       reasonTailWindow: "более ранняя история вне окна",

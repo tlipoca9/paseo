@@ -109,6 +109,7 @@ import {
   prependHandoffAttachment,
   promptHasChatHistoryAttachment,
   renderProviderPromptText,
+  type ProviderSwitchHandoffResult,
 } from "./provider-switch/index.js";
 import type { AgentOwner } from "./agent-owner.js";
 import type {
@@ -244,11 +245,14 @@ export class AgentProviderSwitchStartError extends Error {
 
 export interface SwitchAgentProviderInput {
   toProvider: AgentProvider;
+  /** Allow opening a fresh session on the same provider (context rollover). */
+  allowSameProvider?: boolean;
   model?: string | null;
   modeId?: string | null;
   thinkingOptionId?: string | null;
   providerOptions?: ProviderOptions | null;
-  prompt: AgentPromptInput;
+  /** First prompt on the new session; omit for a prompt-less rollover. */
+  prompt?: AgentPromptInput;
   messageId: string;
   /**
    * Optional hook invoked while the switch still holds exclusive admission on `agentId`,
@@ -265,7 +269,7 @@ export interface SwitchAgentProviderInput {
 
 export interface SwitchAgentProviderResult {
   agent: ManagedAgent;
-  handoffPrompt: AgentPromptInput;
+  handoffPrompt: AgentPromptInput | null;
   markerSeq: number;
   context: ProviderSwitchContextSummary;
 }
@@ -1169,9 +1173,94 @@ function toResumeOptionsFromStored(storedRecord: StoredAgentRecord) {
   };
 }
 
+function buildSwitchAgentProviderResult(
+  agent: ManagedAgent,
+  prompt: AgentPromptInput | undefined,
+  handoff: ProviderSwitchHandoffResult,
+  markerSeq: number,
+): SwitchAgentProviderResult {
+  return {
+    agent,
+    handoffPrompt:
+      prompt !== undefined ? prependHandoffAttachment(prompt, handoff.attachment) : null,
+    markerSeq,
+    context: handoff.summary,
+  };
+}
+
+function resolveInheritedOption<T>(
+  explicit: T | null | undefined,
+  inherited: T | null | undefined,
+  inherit: boolean,
+): T | null {
+  if (explicit !== undefined) return explicit;
+  return inherit ? (inherited ?? null) : null;
+}
+
+function resolveSwitchMarkerMeta(
+  markerItem: AgentTimelineItem | undefined,
+  fallback: {
+    fromProvider: AgentProvider;
+    fromModel: string | null;
+    toModel: string | null;
+  },
+): {
+  fromProvider: AgentProvider;
+  fromModel: string | null;
+  toModel: string | null;
+} {
+  if (markerItem?.type !== "provider_switch") return fallback;
+  return {
+    fromProvider: markerItem.fromProvider,
+    fromModel: markerItem.fromModel ?? fallback.fromModel,
+    toModel: markerItem.toModel ?? fallback.toModel,
+  };
+}
+
+function resolveSwitchTargetOverrides(
+  input: SwitchAgentProviderInput,
+  source: {
+    fromProvider: AgentProvider;
+    fromModel: string | null;
+    fromModeId: string | null;
+    baseConfig: Partial<AgentSessionConfig> | StoredAgentRecord["config"] | undefined;
+  },
+): Pick<AgentSessionConfig, "model" | "modeId" | "thinkingOptionId" | "providerOptions"> {
+  const inheritSameProvider = input.toProvider === source.fromProvider;
+  const model = resolveInheritedOption(
+    input.model,
+    source.fromModel ?? source.baseConfig?.model,
+    inheritSameProvider,
+  );
+  const modeId = resolveInheritedOption(
+    input.modeId,
+    source.fromModeId ?? source.baseConfig?.modeId,
+    inheritSameProvider,
+  );
+  const thinkingOptionId = resolveInheritedOption(
+    input.thinkingOptionId,
+    source.baseConfig?.thinkingOptionId,
+    inheritSameProvider,
+  );
+  const providerOptions = resolveInheritedOption(
+    input.providerOptions,
+    source.baseConfig?.providerOptions,
+    inheritSameProvider,
+  );
+  return {
+    ...(model ? { model } : {}),
+    ...(modeId ? { modeId } : {}),
+    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    ...(providerOptions ? { providerOptions } : {}),
+  };
+}
+
 function buildSwitchTargetSessionConfig(
   input: SwitchAgentProviderInput,
   source: {
+    fromProvider: AgentProvider;
+    fromModel: string | null;
+    fromModeId: string | null;
     cwd: string;
     baseConfig: Partial<AgentSessionConfig> | StoredAgentRecord["config"] | undefined;
     internal: boolean;
@@ -1181,10 +1270,7 @@ function buildSwitchTargetSessionConfig(
   return stripInternalPaseoMcpServer({
     provider: input.toProvider,
     cwd: source.cwd,
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.modeId ? { modeId: input.modeId } : {}),
-    ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
-    ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+    ...resolveSwitchTargetOverrides(input, source),
     ...(source.baseConfig?.toolPolicy ? { toolPolicy: source.baseConfig.toolPolicy } : {}),
     ...(source.baseConfig?.systemPrompt ? { systemPrompt: source.baseConfig.systemPrompt } : {}),
     ...(source.baseConfig?.mcpServers ? { mcpServers: source.baseConfig.mcpServers } : {}),
@@ -1208,12 +1294,13 @@ function extractSwitchSourceFromLive(
     fromProvider: live.provider,
     fromPersistence: live.persistence ?? null,
     fromModel: live.runtimeInfo?.model ?? live.config.model ?? null,
+    fromModeId: live.currentModeId ?? live.config.modeId ?? null,
     cwd: live.cwd,
     workspaceId: live.workspaceId,
     labels: live.labels,
     metadata: live.metadata,
     owner: live.owner,
-    background: live.background,
+    background: Boolean(live.background),
     launchEnv: live.launchEnv,
     createdAt: live.createdAt,
     lastUserMessageAt: live.lastUserMessageAt,
@@ -1231,6 +1318,7 @@ function extractSwitchSourceFromStored(storedRecord: StoredAgentRecord) {
       ? toPersistenceHandle(storedRecord.persistence)
       : null,
     fromModel: storedRecord.runtimeInfo?.model ?? storedRecord.config?.model ?? null,
+    fromModeId: storedRecord.lastModeId ?? storedRecord.config?.modeId ?? null,
     cwd: storedRecord.cwd,
     workspaceId: storedRecord.workspaceId,
     labels: storedRecord.labels ?? {},
@@ -2761,13 +2849,95 @@ export class AgentManager {
     );
   }
 
+  private async resolveProviderSwitchHandoff(input: {
+    agentId: string;
+    workspaceId: string | null;
+    cwd: string;
+    agentTitle: string | null;
+    background: boolean;
+    internal: boolean;
+    labels: Record<string, string>;
+    metadata: Record<string, JsonValue>;
+    rows: Parameters<typeof buildProviderSwitchHandoff>[0]["rows"];
+    hasOlder: boolean;
+    fromProvider: AgentProvider;
+    toProvider: AgentProvider;
+    fromModel: string | null;
+    toModel: string | null;
+    phase: "switch" | "first_turn";
+    segmentStartSeq: number | null;
+  }): Promise<ProviderSwitchHandoffResult> {
+    const defaultHandoff = buildProviderSwitchHandoff({
+      rows: input.rows,
+      hasOlder: input.hasOlder,
+      fromProvider: input.fromProvider,
+      toProvider: input.toProvider,
+      agentTitle: input.agentTitle,
+      cwd: input.cwd,
+    });
+    if (!this.pluginLifecycle || input.internal) {
+      return defaultHandoff;
+    }
+    const reason = input.fromProvider === input.toProvider ? "session_rollover" : "provider_switch";
+    try {
+      const transformed = await this.pluginLifecycle.before("agent.handoff.before", {
+        agentId: input.agentId,
+        workspaceId: input.workspaceId,
+        cwd: input.cwd,
+        title: input.agentTitle,
+        background: input.background,
+        labels: input.labels,
+        metadata: input.metadata,
+        fromProvider: input.fromProvider,
+        toProvider: input.toProvider,
+        fromModel: input.fromModel,
+        toModel: input.toModel,
+        reason,
+        phase: input.phase,
+        segmentStartSeq: input.segmentStartSeq,
+        handoffText: defaultHandoff.attachment?.text ?? null,
+        handoffTitle: defaultHandoff.attachment?.title ?? "Chat history",
+        summary: defaultHandoff.summary,
+      });
+      return {
+        attachment:
+          transformed.handoffText !== null
+            ? {
+                type: "text",
+                mimeType: "text/plain",
+                contextKind: "chat_history",
+                title: transformed.handoffTitle,
+                text: transformed.handoffText,
+              }
+            : null,
+        summary: transformed.summary,
+      };
+    } catch (error) {
+      this.logger.warn(
+        { err: error, agentId: input.agentId, phase: input.phase, reason },
+        "agent.handoff.before hook failed; falling back to default handoff",
+      );
+      return defaultHandoff;
+    }
+  }
+
   private async tryResumeCommittedEmptySegmentSwitch(
     agentId: string,
     scope: TimelineScope,
     input: SwitchAgentProviderInput,
     existingLive: ActiveManagedAgent | null,
     storedRecord: StoredAgentRecord | null,
-    source: { fromProvider: AgentProvider; persistedTitle: string | null; cwd: string },
+    source: {
+      fromProvider: AgentProvider;
+      fromModel: string | null;
+      workspaceId: string | undefined;
+      persistedTitle: string | null;
+      cwd: string;
+      background: boolean;
+      internal: boolean;
+      labels: Record<string, string>;
+      metadata: Record<string, JsonValue>;
+    },
     markHandedOff: () => void,
   ): Promise<SwitchAgentProviderResult | null> {
     const activeHead = await this.timeline.describe(scope);
@@ -2789,25 +2959,39 @@ export class AgentManager {
     const markerRow = activeTail.rows.find(
       (row) => row.seq === activeHead.activeSegmentStartSeq && row.item.type === "provider_switch",
     );
-    const fromProvider =
-      markerRow?.item.type === "provider_switch"
-        ? markerRow.item.fromProvider
-        : source.fromProvider;
-    const handoff = buildProviderSwitchHandoff({
+    const { fromProvider, fromModel, toModel } = resolveSwitchMarkerMeta(markerRow?.item, {
+      fromProvider: source.fromProvider,
+      fromModel: source.fromModel,
+      toModel: agent.runtimeInfo?.model ?? agent.config.model ?? null,
+    });
+    const handoff = await this.resolveProviderSwitchHandoff({
+      agentId,
+      workspaceId: source.workspaceId ?? null,
+      cwd: source.cwd,
+      agentTitle: source.persistedTitle,
+      background: source.background,
+      internal: source.internal,
+      labels: source.labels,
+      metadata: source.metadata,
       rows: activeTail.rows.filter((row) => row.seq < activeHead.activeSegmentStartSeq),
       hasOlder: activeTail.hasOlder,
       fromProvider,
       toProvider: input.toProvider,
-      agentTitle: source.persistedTitle,
-      cwd: source.cwd,
+      fromModel,
+      toModel,
+      phase: "first_turn",
+      segmentStartSeq: activeHead.activeSegmentStartSeq,
     });
     const result: SwitchAgentProviderResult = {
       agent,
-      handoffPrompt: prependHandoffAttachment(input.prompt, handoff.attachment),
+      handoffPrompt:
+        input.prompt !== undefined
+          ? prependHandoffAttachment(input.prompt, handoff.attachment)
+          : null,
       markerSeq: activeHead.activeSegmentStartSeq,
       context: handoff.summary,
     };
-    if (input.admitFirstTurn) {
+    if (input.admitFirstTurn && input.prompt !== undefined) {
       await this.runWithSwitchAdmissionLock(
         agentId,
         (token) => input.admitFirstTurn!(result, token),
@@ -2860,10 +3044,22 @@ export class AgentManager {
   }
 
   private async buildActiveSwitchHandoff(
+    agentId: string,
     scope: TimelineScope,
     existingLive: ActiveManagedAgent | null,
-    source: { fromProvider: AgentProvider; persistedTitle: string | null; cwd: string },
+    source: {
+      fromProvider: AgentProvider;
+      fromModel: string | null;
+      workspaceId: string | undefined;
+      persistedTitle: string | null;
+      cwd: string;
+      background: boolean;
+      internal: boolean;
+      labels: Record<string, string>;
+      metadata: Record<string, JsonValue>;
+    },
     toProvider: AgentProvider,
+    toModel: string | null,
   ) {
     if (existingLive) {
       await this.settleOpenRewind(existingLive, { judge: false });
@@ -2873,14 +3069,54 @@ export class AgentManager {
       limit: HANDOFF_TAIL_LIMIT,
       wholeTurns: true,
     });
-    return buildProviderSwitchHandoff({
+    return this.resolveProviderSwitchHandoff({
+      agentId,
+      workspaceId: source.workspaceId ?? null,
+      cwd: source.cwd,
+      agentTitle: source.persistedTitle,
+      background: source.background,
+      internal: source.internal,
+      labels: source.labels,
+      metadata: source.metadata,
       rows: tail.rows,
       hasOlder: tail.hasOlder,
       fromProvider: source.fromProvider,
       toProvider,
-      agentTitle: source.persistedTitle,
-      cwd: source.cwd,
+      fromModel: source.fromModel,
+      toModel,
+      phase: "switch",
+      segmentStartSeq: null,
     });
+  }
+
+  private async resolveSameProviderSwitch(
+    agentId: string,
+    scope: TimelineScope,
+    input: SwitchAgentProviderInput,
+    existingLive: ActiveManagedAgent | null,
+    storedRecord: StoredAgentRecord | null,
+    source: Awaited<ReturnType<AgentManager["extractSwitchSourceContext"]>>,
+    markHandedOff: () => void,
+  ): Promise<SwitchAgentProviderResult | null> {
+    if (input.toProvider !== source.fromProvider) {
+      return null;
+    }
+    const resumed = await this.tryResumeCommittedEmptySegmentSwitch(
+      agentId,
+      scope,
+      input,
+      existingLive,
+      storedRecord,
+      source,
+      markHandedOff,
+    );
+    if (resumed) {
+      return resumed;
+    }
+    if (input.allowSameProvider !== true) {
+      throw new Error(`Agent ${agentId} is already using provider '${input.toProvider}'`);
+    }
+    return null;
   }
 
   private async switchAgentProviderUnlocked(
@@ -2895,20 +3131,17 @@ export class AgentManager {
     const storedRecord = this.registry ? await this.registry.get(agentId) : null;
     const existingLive = await this.ensureSourceAgentReadyForSwitch(agentId, scope, storedRecord);
     const source = await this.extractSwitchSourceContext(agentId, existingLive, storedRecord);
-    if (input.toProvider === source.fromProvider) {
-      const resumed = await this.tryResumeCommittedEmptySegmentSwitch(
-        agentId,
-        scope,
-        input,
-        existingLive,
-        storedRecord,
-        source,
-        markHandedOff,
-      );
-      if (resumed) {
-        return resumed;
-      }
-      throw new Error(`Agent ${agentId} is already using provider '${input.toProvider}'`);
+    const resumed = await this.resolveSameProviderSwitch(
+      agentId,
+      scope,
+      input,
+      existingLive,
+      storedRecord,
+      source,
+      markHandedOff,
+    );
+    if (resumed) {
+      return resumed;
     }
 
     this.requireEnabledProvider(input.toProvider);
@@ -2970,11 +3203,14 @@ export class AgentManager {
 
       // Read handoff AFTER reserving switch admission and settling any open rewind so
       // the marker context and first prompt reflect the exact active history.
+      const resolvedTargetModel = targetRuntimeInfo?.model ?? storedConfig.model ?? null;
       const handoff = await this.buildActiveSwitchHandoff(
+        agentId,
         scope,
         existingLive,
         source,
         input.toProvider,
+        resolvedTargetModel,
       );
 
       intent = await this.timeline.beginProviderSwitch(scope, {
@@ -2997,7 +3233,7 @@ export class AgentManager {
         fromProvider: source.fromProvider,
         toProvider: input.toProvider,
         fromModel: source.fromModel,
-        toModel: targetRuntimeInfo?.model ?? storedConfig.model ?? null,
+        toModel: resolvedTargetModel,
         fromSessionId: source.fromPersistence?.sessionId ?? null,
         toSessionId: targetPersistence?.sessionId ?? null,
         context: handoff.summary,
@@ -3034,14 +3270,14 @@ export class AgentManager {
 
       await this.timeline.completeProviderSwitch(scope, intent.id);
 
-      const result: SwitchAgentProviderResult = {
-        agent: switchedAgent,
-        handoffPrompt: prependHandoffAttachment(input.prompt, handoff.attachment),
+      const result = buildSwitchAgentProviderResult(
+        switchedAgent,
+        input.prompt,
+        handoff,
         markerSeq,
-        context: handoff.summary,
-      };
-      if (input.admitFirstTurn) {
-        await input.admitFirstTurn(result, switchReservation.token);
+      );
+      if (input.prompt !== undefined) {
+        await input.admitFirstTurn?.(result, switchReservation.token);
       }
       return result;
     } catch (error) {
@@ -4627,16 +4863,29 @@ export class AgentManager {
       limit: 1,
     });
     const markerRow = markerPage.rows.find((r) => r.seqStart === head.activeSegmentStartSeq);
-    const fromProvider =
-      markerRow?.item.type === "provider_switch" ? markerRow.item.fromProvider : agent.provider;
+    const { fromProvider, fromModel, toModel } = resolveSwitchMarkerMeta(markerRow?.item, {
+      fromProvider: agent.provider,
+      fromModel: null,
+      toModel: agent.runtimeInfo?.model ?? agent.config.model ?? null,
+    });
     const stored = this.registry ? await this.registry.get(agent.id) : null;
-    const handoff = buildProviderSwitchHandoff({
+    const handoff = await this.resolveProviderSwitchHandoff({
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? null,
+      cwd: agent.cwd,
+      agentTitle: stored?.title ?? agent.config.title ?? null,
+      background: Boolean(agent.background),
+      internal: Boolean(agent.internal || stored?.internal),
+      labels: agent.labels,
+      metadata: agent.metadata,
       rows: beforePage.rows,
       hasOlder: beforePage.hasOlder,
       fromProvider,
       toProvider: agent.provider,
-      agentTitle: stored?.title ?? agent.config.title ?? null,
-      cwd: agent.cwd,
+      fromModel,
+      toModel,
+      phase: "first_turn",
+      segmentStartSeq: head.activeSegmentStartSeq,
     });
     return prependHandoffAttachment(prompt, handoff.attachment);
   }

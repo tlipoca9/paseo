@@ -448,6 +448,7 @@ export const en = {
     },
     providerSwitch: {
       switched: "Switched from {{from}} to {{to}}",
+      refreshed: "Context refreshed ({{provider}})",
       contextSummary: "{{count}} items transferred ({{chars}} / {{budget}} chars)",
       trimmed: "Trimmed: {{reasons}}",
       reasonTailWindow: "older history beyond window",

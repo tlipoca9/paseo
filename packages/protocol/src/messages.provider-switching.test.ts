@@ -165,4 +165,18 @@ describe("provider switching protocol", () => {
     });
     expect(hello.capabilities?.[CLIENT_CAPS.timelineProviderSwitches]).toBe(true);
   });
+
+  it("allows same-provider prompt-less rollover requests when allowSameProvider is true", () => {
+    const request = SessionInboundMessageSchema.parse({
+      type: "agent.provider.switch.request",
+      requestId: "req-rollover-1",
+      agentId: "agent-1",
+      provider: "codex",
+      allowSameProvider: true,
+      messageId: "msg-rollover-1",
+    });
+    expect(request).toEqual(AgentProviderSwitchRequestSchema.parse(request));
+    expect(request.allowSameProvider).toBe(true);
+    expect(request.text).toBeUndefined();
+  });
 });

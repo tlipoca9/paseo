@@ -149,6 +149,38 @@ export interface PluginSessionOpenRequest {
   wrap?: PluginLaunchWrap;
 }
 
+export interface PluginAgentHandoffSummary {
+  includedItems: number;
+  truncated: boolean;
+  charCount: number;
+  budgetChars: number;
+  omittedReasons?: string[];
+}
+
+/** Context handoff prepared when switching providers or rolling over a session on the same provider. */
+export interface PluginAgentHandoffRequest {
+  readonly agentId: string;
+  readonly workspaceId: string | null;
+  readonly cwd: string;
+  readonly title: string | null;
+  readonly background: boolean;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly metadata: Readonly<Record<string, JsonValue>>;
+  readonly fromProvider: string;
+  readonly toProvider: string;
+  readonly fromModel: string | null;
+  readonly toModel: string | null;
+  readonly reason: "provider_switch" | "session_rollover";
+  readonly phase: "switch" | "first_turn";
+  /** Sequence of the committed switch marker when building handoff for `first_turn`, or `null` during `switch`. */
+  readonly segmentStartSeq: number | null;
+  /** Default handoff text attachment body, or `null` when omitted. Return a string to replace or `null` to omit. */
+  handoffText: string | null;
+  /** Display title for the `chat_history` text attachment. */
+  handoffTitle: string;
+  /** Summary metadata recorded on the `provider_switch` marker. */
+  summary: PluginAgentHandoffSummary;
+}
 
 export type PluginTurnOutcome =
   | { kind: "completed" }
@@ -225,6 +257,7 @@ export interface PluginHookRequests {
     readonly workspaceId: string | null;
   };
   "agent.open.before": PluginSessionOpenRequest;
+  "agent.handoff.before": PluginAgentHandoffRequest;
   "workspace.create.before": Omit<WorkspaceCreateRequest, "type" | "requestId">;
   "terminal.create.before": PluginTerminalCreateRequest;
   "command.run.before": PluginCommandRunRequest;
@@ -308,6 +341,7 @@ export const pluginHookRegistry = {
   "agent.create.before": { waits: true },
   "agent.create.after": { waits: false },
   "agent.open.before": { waits: true },
+  "agent.handoff.before": { waits: true },
   "agent.close.after": { waits: false },
   "agent.archive.after": { waits: false },
   "agent.turn.before": { waits: false },

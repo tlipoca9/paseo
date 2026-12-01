@@ -28,6 +28,8 @@ export type {
   PluginCommandRunRequest,
   PluginHookAgent,
   PluginSessionOpenRequest,
+  PluginAgentHandoffRequest,
+  PluginAgentHandoffSummary,
   PluginTurnOutcome,
   PluginTurnFinishOutcome,
   PluginTurnFinishEvent,

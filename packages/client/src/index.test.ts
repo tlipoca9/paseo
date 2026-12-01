@@ -2196,3 +2196,42 @@ test("background stop rejects when the host does not advertise the operation", a
   ).rejects.toThrow("Update the host");
   await client.close();
 });
+
+test("agent handle switchProvider forwards allowSameProvider and optional text", async () => {
+  const { client, ws } = await connectClient({
+    providerSwitching: true,
+    ownedSubscriptions: true,
+  });
+  const pending = client.agents.ref("agent-a").switchProvider({
+    provider: "codex",
+    allowSameProvider: true,
+  });
+  const request = parseSentSessionMessage(ws.sent.at(-1));
+  expect(request).toMatchObject({
+    type: "agent.provider.switch.request",
+    agentId: "agent-a",
+    provider: "codex",
+    allowSameProvider: true,
+  });
+  expect(request.text).toBeUndefined();
+
+  const updated = createAgent({ id: "agent-a", provider: "codex", model: "gpt-5.4" });
+  ws.message(
+    sessionMessage({
+      type: "agent.provider.switch.response",
+      payload: {
+        requestId: request.requestId,
+        agentId: "agent-a",
+        accepted: true,
+        agent: updated,
+        error: null,
+      },
+    }),
+  );
+  await expect(pending).resolves.toMatchObject({
+    id: "agent-a",
+    provider: "codex",
+    model: "gpt-5.4",
+  });
+  await client.close();
+});

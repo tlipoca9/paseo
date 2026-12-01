@@ -450,6 +450,7 @@ export const ko: TranslationResources = {
     },
     providerSwitch: {
       switched: "{{from}}에서 {{to}}(으)로 전환됨",
+      refreshed: "컨텍스트 새로 고침됨 ({{provider}})",
       contextSummary: "{{count}}개 항목 전달됨 ({{chars}} / {{budget}}자)",
       trimmed: "생략됨: {{reasons}}",
       reasonTailWindow: "창 범위를 벗어난 이전 기록",
