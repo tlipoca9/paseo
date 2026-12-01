@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { AgentMetric, AgentTimelineItem } from "../../agent-sdk-types.js";
+import { limitAgentTimelineItemContent } from "../../agent-timeline-content.js";
 import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
+  TimelineDeferredPayloadMeta,
 } from "../../agent-timeline-store-types.js";
 import { TimelineProjection, type ProjectedTimelineRow } from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
@@ -22,7 +24,9 @@ import type {
   TimelineSeed,
 } from "./backend.js";
 import { UnknownTimelineError } from "./backend.js";
+import { TIMELINE_BLOB_INLINE_THRESHOLD_BYTES } from "./blob-store.js";
 import { fetchTimelinePage } from "./fetch-page.js";
+import { projectRowToSkeleton, shouldHydrateStoredRow } from "./row-codec.js";
 import { buildSourceRow } from "./source-row.js";
 
 interface MemoryTimelineState {
@@ -133,12 +137,14 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     const rows = entries.map((entry, index) =>
       buildSourceRow(entry, state.nextSeq + index, timestamp),
     );
+    const anchors: number[] = [];
     for (const row of rows) {
-      state.projection.append(row);
+      const projected = state.projection.append(row);
+      anchors.push(projected.seqStart);
       state.nextSeq = row.seq + 1;
       if (state.minSeq === 0) state.minSeq = row.seq;
     }
-    return { rows: rows.map(cloneRow), head: this.describe(state) };
+    return { rows: rows.map(cloneRow), head: this.describe(state), anchors };
   }
 
   isRetired(scope: TimelineScope, entry: TimelineEntry): boolean {
@@ -251,6 +257,11 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
 
   fetch(scope: TimelineScope, options: AgentTimelineFetchOptions): AgentTimelineFetchResult {
     const state = this.requireState(scope);
+    const mode = options.payloadMode ?? "full";
+    const expandedSeqStarts =
+      options.expandedSeqStarts && options.expandedSeqStarts.length > 0
+        ? new Set(options.expandedSeqStarts)
+        : undefined;
     return fetchTimelinePage({
       history: {
         epoch: state.epoch,
@@ -260,8 +271,42 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
         activeSegmentStartSeq: state.projection.getActiveSegmentStartSeq(),
       },
       options,
-      selectPage: (page) => state.projection.selectPage(page),
+      selectPage: (page) => {
+        const selected = state.projection.selectPage(page);
+        if (mode === "full") return selected;
+        const deferredPayloads: TimelineDeferredPayloadMeta[] = [];
+        const entries = selected.entries.map((entry) => {
+          const row = Object.assign({ seq: entry.seqEnd }, entry);
+          const hasBlob =
+            Buffer.byteLength(JSON.stringify(row.item), "utf8") >
+            TIMELINE_BLOB_INLINE_THRESHOLD_BYTES;
+          const hydrate = shouldHydrateStoredRow({
+            itemType: row.item.type,
+            seqStart: row.seqStart,
+            mode,
+            hasBlob,
+            expandedSeqStarts,
+          });
+          if (hydrate) return row;
+          const skeleton = projectRowToSkeleton(row);
+          if (skeleton.deferred !== undefined) deferredPayloads.push(skeleton.deferred);
+          return skeleton.row;
+        });
+        return { ...selected, entries, deferredPayloads };
+      },
     });
+  }
+
+  hydrateRows(scope: TimelineScope, seqStarts: readonly number[]): ProjectedTimelineRow[] {
+    const state = this.requireState(scope);
+    if (seqStarts.length === 0) return [];
+    const wanted = new Set(seqStarts);
+    return state.projection
+      .getRows()
+      .filter((row) => wanted.has(row.seqStart))
+      .map((row) =>
+        Object.assign(cloneRow(row), { item: limitAgentTimelineItemContent(row.item) }),
+      );
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {
