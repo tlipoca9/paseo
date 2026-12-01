@@ -34,6 +34,19 @@ import type { SessionEventSubscription, WSOutboundMessage } from "@getpaseo/prot
 import type { WirePath } from "@getpaseo/protocol/validation/unknown-variants";
 import type { LocalSpeechModel } from "@getpaseo/protocol/speech/rpc-schemas";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
+import {
+  classifyConnectionTrust,
+  negotiateTransportCapabilities,
+  type ConnectionTrustKind,
+  type NegotiatedCapabilities,
+  type ProtocolCodecMode,
+} from "@getpaseo/protocol/transport-negotiation";
+import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
+export type {
+  ConnectionTrustKind,
+  NegotiatedCapabilities,
+  ProtocolCodecMode,
+} from "@getpaseo/protocol/transport-negotiation";
 import type { AgentAttentionNotificationPayload } from "@getpaseo/protocol/agent-attention-notification";
 import type { NotificationPreferences } from "@getpaseo/protocol/notification-preferences";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
@@ -50,6 +63,10 @@ import type {
 } from "@getpaseo/protocol/messages";
 import type { DaemonProtocolCodec, OutboundValidationResult } from "./daemon-protocol-codec.js";
 import { leanProtocolCodec } from "./daemon-protocol-codec-lean.js";
+import {
+  getLoadedStrictProtocolCodec,
+  loadStrictProtocolCodec,
+} from "./daemon-protocol-codec-loader.js";
 import type {
   AgentStreamEventPayload,
   AgentSnapshotPayload,
@@ -191,6 +208,12 @@ import {
   isPluginFrameOpcode,
   PluginFrameOpcode,
 } from "@getpaseo/protocol/binary-frames/plugin";
+import {
+  BinaryStreamCodecError,
+  decodeBinaryStreamFrame,
+  isBinaryStreamOpcode,
+  type BinaryStreamFrame,
+} from "@getpaseo/protocol/binary-frames/stream-mux";
 import {
   createRelayUpgradeTransportFactory,
   describeEndpointSecurityClose,
@@ -487,10 +510,16 @@ export interface DaemonClientConfig {
   trace?: DaemonClientTrace;
   capabilities?: Partial<Record<ClientCapability, unknown>>;
   /**
-   * Optional wire protocol codec. `DaemonClient` defaults to strict Zod/AOT validation;
-   * `DaemonClientCore` / `createLeanHostClient` defaults to zero-Zod envelope parsing.
+   * Optional wire protocol codec override. When omitted, connections default to zero-Zod
+   * `leanProtocolCodec` for local same-build daemons and dynamically load `strictProtocolCodec`
+   * for relay, SSH, remote, or protocol-hash-mismatched peers.
    */
   protocolCodec?: DaemonProtocolCodec;
+  /**
+   * Optional async strict codec loader used when trust policy escalates from `lean` to `strict`.
+   * Defaults to dynamically importing `./daemon-protocol-codec-strict.js`.
+   */
+  loadStrictProtocolCodec?: () => Promise<DaemonProtocolCodec>;
   /**
    * Ping the daemon every 10 s and reconnect after missed replies (default true). Turn it off
    * only where the transport reports its own loss (a plugin's IPC channel, an in-process
@@ -1480,7 +1509,16 @@ function buildFetchAgentsRequest(
 }
 
 export class DaemonClientCore {
-  private readonly codec: DaemonProtocolCodec;
+  private codec: DaemonProtocolCodec;
+  private readonly hasExplicitCodec: boolean;
+  private readonly connectionTrustKind: ConnectionTrustKind;
+  private activeCodecMode: ProtocolCodecMode;
+  private negotiatedCapabilities: NegotiatedCapabilities | null = null;
+  private pendingStrictUpgrade: {
+    readonly transport: DaemonTransport;
+    readonly bufferedFrames: unknown[];
+  } | null = null;
+  private inFlightStrictCodecPromise: Promise<DaemonProtocolCodec> | null = null;
   private readonly providerSnapshotUpdates = new ProviderSnapshotUpdates({
     active: (message) => this.owned.owns(message),
     fetch: (cwd) => this.requestProvidersSnapshot({ cwd }),
@@ -1596,7 +1634,13 @@ export class DaemonClientCore {
   private consecutiveLivenessFailures = 0;
 
   constructor(private config: DaemonClientConfig) {
+    this.hasExplicitCodec = config.protocolCodec !== undefined;
     this.codec = config.protocolCodec ?? leanProtocolCodec;
+    this.activeCodecMode = "lean";
+    this.connectionTrustKind = classifyConnectionTrust({
+      url: this.config.url,
+      e2eeEnabled: this.config.e2ee?.enabled === true,
+    });
     this.logger = config.logger ?? consoleLogger;
     this.relaySecurityFloorValue = config.e2ee?.minimumMode;
     this.logConnectionPath = isRelayClientWebSocketUrl(this.config.url) ? "relay" : "direct";
@@ -1684,6 +1728,23 @@ export class DaemonClientCore {
     void this.openConnectionAttempt("CONNECT_REQUEST");
   }
 
+  private resetConnectionCodecForAttempt(): void {
+    this.lastServerInfoMessage = null;
+    this.negotiatedCapabilities = null;
+    this.pendingStrictUpgrade = null;
+    this.inFlightStrictCodecPromise = null;
+    this.codec = this.config.protocolCodec ?? leanProtocolCodec;
+    this.activeCodecMode = "lean";
+    if (
+      !this.hasExplicitCodec &&
+      this.connectionTrustKind !== "local" &&
+      !this.config.loadStrictProtocolCodec &&
+      getLoadedStrictProtocolCodec() === null
+    ) {
+      void loadStrictProtocolCodec().catch(() => {});
+    }
+  }
+
   private async openConnectionAttempt(
     trigger: "CONNECT_REQUEST" | "STALE_CONNECT_ON_FOREGROUND",
   ): Promise<void> {
@@ -1699,7 +1760,7 @@ export class DaemonClientCore {
       1001,
       trigger === "STALE_CONNECT_ON_FOREGROUND" ? "Stale connection attempt" : "Reconnecting",
     );
-    this.lastServerInfoMessage = null;
+    this.resetConnectionCodecForAttempt();
     this.authFailureReasonValue = null;
     const attempt: ConnectionAttempt = { startedAt: Date.now(), timeout: null };
     this.connectionAttempt = attempt;
@@ -7753,6 +7814,10 @@ export class DaemonClientCore {
     return this.lastServerInfoMessage;
   }
 
+  getNegotiatedCapabilities(): NegotiatedCapabilities | null {
+    return this.negotiatedCapabilities;
+  }
+
   private requireHubRelationshipSupport(): void {
     // COMPAT(hubRelationship): added in v0.1.X, drop the gate when floor >= v0.1.X.
     if (this.lastServerInfoMessage?.features?.hubRelationship !== true) {
@@ -7793,6 +7858,7 @@ export class DaemonClientCore {
         clientId: this.config.clientId,
         clientType: this.config.clientType ?? "cli",
         protocolVersion: 1,
+        protocolHash: PROTOCOL_BUILD_HASH,
         ...(auth ? { auth } : {}),
         capabilities: {
           ...DEFAULT_CLIENT_CAPABILITIES,
@@ -7812,6 +7878,9 @@ export class DaemonClientCore {
   }
 
   private disposeTransport(code = 1001, reason = "Reconnecting"): void {
+    this.pendingStrictUpgrade = null;
+    this.negotiatedCapabilities = null;
+    this.inFlightStrictCodecPromise = null;
     this.chunkedTransport?.close();
     this.chunkedTransport = null;
     this.owned.disconnected();
@@ -7866,6 +7935,11 @@ export class DaemonClientCore {
   }
 
   private handleTransportMessage(data: unknown): void {
+    if (this.pendingStrictUpgrade && this.pendingStrictUpgrade.transport === this.transport) {
+      this.pendingStrictUpgrade.bufferedFrames.push(data);
+      return;
+    }
+
     const rawData =
       data && typeof data === "object" && "data" in data ? (data as { data: unknown }).data : data;
 
@@ -7935,22 +8009,30 @@ export class DaemonClientCore {
       this.endTraceSection(parseTraceOpen);
     }
 
+    this.processDecodedOutboundEnvelope(parsedJson, bytes, startMs);
+  }
+
+  private processDecodedOutboundEnvelope(
+    parsedEnvelope: unknown,
+    bytes: number,
+    startMs: number,
+  ): void {
     const validationTrace = this.beginTraceSection("paseo.ws.validate");
     let parsed: OutboundValidationResult;
     try {
-      parsed = this.codec.validateOutbound(parsedJson);
+      parsed = this.codec.validateOutbound(parsedEnvelope);
     } finally {
       this.endTraceSection(validationTrace);
     }
     if (!parsed.success) {
       this.traceInstant("paseo.ws.validation.failed");
-      const responseIdentity = extractCorrelatedResponseIdentity(parsedJson);
+      const responseIdentity = extractCorrelatedResponseIdentity(parsedEnvelope);
       const envelopeType =
-        parsedJson != null &&
-        typeof parsedJson === "object" &&
-        "type" in parsedJson &&
-        typeof parsedJson.type === "string"
-          ? parsedJson.type
+        parsedEnvelope != null &&
+        typeof parsedEnvelope === "object" &&
+        "type" in parsedEnvelope &&
+        typeof parsedEnvelope.type === "string"
+          ? parsedEnvelope.type
           : "unknown";
       const msgType = responseIdentity?.responseType ?? envelopeType;
       this.logger.warn({ msgType, error: parsed.error.message }, "Message validation failed");
@@ -8003,6 +8085,35 @@ export class DaemonClientCore {
     }
   }
 
+  private handleBinaryStreamFrame(rawBytes: Uint8Array): void {
+    const startMs = perfNow();
+    let decoded: BinaryStreamFrame;
+    try {
+      decoded = decodeBinaryStreamFrame(rawBytes);
+    } catch (error) {
+      if (error instanceof BinaryStreamCodecError) {
+        this.traceInstant("paseo.ws.binary_stream.invalid");
+        this.logger.warn(
+          {
+            opcode: rawBytes[0],
+            bytes: rawBytes.byteLength,
+            code: error.code,
+            error: error.message,
+          },
+          "Failed to decode binary stream frame",
+        );
+        return;
+      }
+      throw error;
+    }
+    this.runtimeMetrics?.recordBinaryFrame("stream", rawBytes.byteLength, 0);
+    this.processDecodedOutboundEnvelope(
+      { type: "session", message: decoded.message },
+      rawBytes.byteLength,
+      startMs,
+    );
+  }
+
   private handlePluginFrame(rawBytes: Uint8Array): void {
     const frame = decodePluginFrame(rawBytes);
     this.consecutiveLivenessFailures = 0;
@@ -8037,6 +8148,10 @@ export class DaemonClientCore {
     }
     if (isPluginFrameOpcode(rawBytes[0])) {
       this.handlePluginFrame(rawBytes);
+      return true;
+    }
+    if (isBinaryStreamOpcode(rawBytes[0])) {
+      this.handleBinaryStreamFrame(rawBytes);
       return true;
     }
     const fileFrame = decodeFileTransferFrame(rawBytes);
@@ -8402,33 +8517,155 @@ export class DaemonClientCore {
       this.config.providerSnapshots !== "wire",
     );
 
-    if (consumerMessage.type === "status") {
-      const serverInfo = this.codec.parseServerInfo(consumerMessage.payload);
-      if (serverInfo) {
-        if (this.chunkedTransport)
-          this.chunkedTransport.enabled =
-            serverInfo.features?.binaryChunkingV1 === true &&
-            this.config.capabilities?.[CLIENT_CAPS.binaryChunkingV1] !== false;
-        this.lastServerInfoMessage = serverInfo;
-        this.destinationServerId = serverInfo.serverId;
-        this.connectionFailure = undefined;
-        if (this.connectionState.status === "connecting") {
-          this.clearConnectionAttempt();
-          this.reconnectAttempt = 0;
-          this.updateConnectionState({ status: "connected" }, { event: "HELLO_SERVER_INFO" });
-          this.startLivenessHeartbeat();
-          this.diffStreams.connected(serverInfo.features?.diffSubscription === true);
-          this.owned.restore(serverInfo, {
-            ...DEFAULT_CLIENT_CAPABILITIES,
-            ...this.config.capabilities,
-          });
-          this.creations.reconnect();
-          this.flushPendingSendQueue();
-          this.resolveConnect();
-        }
-      }
+    if (consumerMessage.type === "status" && !this.handleServerInfoStatusMessage(consumerMessage)) {
+      return;
     }
 
+    this.dispatchSessionMessageListeners(consumerMessage);
+  }
+
+  private handleServerInfoStatusMessage(
+    statusMessage: Extract<SessionOutboundMessage, { type: "status" }>,
+  ): boolean {
+    const serverInfo = this.codec.parseServerInfo(statusMessage.payload);
+    if (!serverInfo) {
+      return true;
+    }
+    const effectiveCapabilities = {
+      ...DEFAULT_CLIENT_CAPABILITIES,
+      ...this.config.capabilities,
+    };
+    const negotiated = negotiateTransportCapabilities({
+      trustKind: this.connectionTrustKind,
+      clientCapabilities: effectiveCapabilities,
+      serverFeatures: serverInfo.features ?? null,
+      clientProtocolHash: PROTOCOL_BUILD_HASH,
+      serverProtocolHash: serverInfo.protocolHash ?? null,
+    });
+    const needsStrictEscalation =
+      !this.hasExplicitCodec &&
+      negotiated.codecMode === "strict" &&
+      this.activeCodecMode !== "strict";
+
+    if (!needsStrictEscalation) {
+      this.finalizeServerInfo(serverInfo, negotiated);
+      return true;
+    }
+
+    const preloadedStrict = !this.config.loadStrictProtocolCodec
+      ? getLoadedStrictProtocolCodec()
+      : null;
+    if (preloadedStrict) {
+      this.codec = preloadedStrict;
+      this.activeCodecMode = "strict";
+      const strictInfo = this.codec.parseServerInfo(statusMessage.payload);
+      if (!strictInfo) {
+        this.logger.warn({ status: "server_info" }, "Strict server_info validation failed");
+        return false;
+      }
+      this.finalizeServerInfo(strictInfo, negotiated);
+      return true;
+    }
+
+    if (this.transport) {
+      const activeTransport = this.transport;
+      this.pendingStrictUpgrade = { transport: activeTransport, bufferedFrames: [] };
+      void this.completeStrictCodecUpgrade(activeTransport, statusMessage, negotiated);
+      return false;
+    }
+    return true;
+  }
+
+  private resolveStrictCodec(): Promise<DaemonProtocolCodec> {
+    if (!this.inFlightStrictCodecPromise) {
+      const loader = this.config.loadStrictProtocolCodec ?? loadStrictProtocolCodec;
+      this.inFlightStrictCodecPromise = loader().finally(() => {
+        this.inFlightStrictCodecPromise = null;
+      });
+    }
+    return this.inFlightStrictCodecPromise;
+  }
+
+  private async completeStrictCodecUpgrade(
+    transport: DaemonTransport,
+    statusMessage: Extract<SessionOutboundMessage, { type: "status" }>,
+    negotiated: NegotiatedCapabilities,
+  ): Promise<void> {
+    try {
+      const strictCodec = await this.resolveStrictCodec();
+      if (this.transport !== transport) {
+        return;
+      }
+      this.codec = strictCodec;
+      this.activeCodecMode = "strict";
+      const strictInfo = this.codec.parseServerInfo(statusMessage.payload);
+      const bufferedFrames = this.pendingStrictUpgrade?.bufferedFrames ?? [];
+      this.pendingStrictUpgrade = null;
+      if (!strictInfo) {
+        this.logger.warn({ status: "server_info" }, "Strict server_info validation failed");
+        this.disposeTransport(1008, "Invalid server_info");
+        this.scheduleReconnect({
+          reason: "Invalid server_info",
+          event: "STRICT_SERVER_INFO_INVALID",
+          reasonCode: "connect_failed",
+        });
+        this.rejectConnect(new Error("Invalid server_info"));
+        return;
+      }
+      this.finalizeServerInfo(strictInfo, negotiated);
+      this.dispatchSessionMessageListeners(statusMessage);
+      for (const frame of bufferedFrames) {
+        if (this.transport !== transport) {
+          return;
+        }
+        this.handleTransportMessage(frame);
+      }
+    } catch (error) {
+      if (this.transport !== transport) {
+        return;
+      }
+      this.pendingStrictUpgrade = null;
+      const message = error instanceof Error ? error.message : "Failed to load strict codec";
+      this.lastErrorValue = message;
+      this.disposeTransport(1011, "Strict codec load failed");
+      this.scheduleReconnect({
+        reason: message,
+        event: "STRICT_CODEC_LOAD_FAILED",
+        reasonCode: "connect_failed",
+      });
+      this.rejectConnect(error instanceof Error ? error : new Error(message));
+    }
+  }
+
+  private finalizeServerInfo(
+    serverInfo: ServerInfoStatusPayload,
+    negotiated: NegotiatedCapabilities,
+  ): void {
+    if (this.chunkedTransport)
+      this.chunkedTransport.enabled =
+        serverInfo.features?.binaryChunkingV1 === true &&
+        this.config.capabilities?.[CLIENT_CAPS.binaryChunkingV1] !== false;
+    this.negotiatedCapabilities = negotiated;
+    this.lastServerInfoMessage = serverInfo;
+    this.destinationServerId = serverInfo.serverId;
+    this.connectionFailure = undefined;
+    if (this.connectionState.status === "connecting") {
+      this.clearConnectionAttempt();
+      this.reconnectAttempt = 0;
+      this.updateConnectionState({ status: "connected" }, { event: "HELLO_SERVER_INFO" });
+      this.startLivenessHeartbeat();
+      this.diffStreams.connected(serverInfo.features?.diffSubscription === true);
+      this.owned.restore(serverInfo, {
+        ...DEFAULT_CLIENT_CAPABILITIES,
+        ...this.config.capabilities,
+      });
+      this.creations.reconnect();
+      this.flushPendingSendQueue();
+      this.resolveConnect();
+    }
+  }
+
+  private dispatchSessionMessageListeners(consumerMessage: SessionOutboundMessage): void {
     if (this.rawMessageListeners.size > 0) {
       for (const handler of this.rawMessageListeners) {
         try {

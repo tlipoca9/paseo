@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+  getModifiedWorkspaceKeys,
   getPanelInstanceAttributes,
   setPanelInstanceAttributes,
   subscribePanelInstanceAttributes,
@@ -31,5 +32,20 @@ describe("panel instance attributes", () => {
 
     expect(notifications).toBe(2);
     unsubscribe();
+  });
+
+  test("tracks modified workspace keys while any tab in a workspace has unsaved edits", () => {
+    const tabA = { serverId: "server", workspaceId: "ws-dirty", tabId: "file-a" };
+    const tabB = { serverId: "server", workspaceId: "ws-dirty", tabId: "file-b" };
+
+    setPanelInstanceAttributes(tabA, { modified: true });
+    setPanelInstanceAttributes(tabB, { modified: true });
+    expect(getModifiedWorkspaceKeys().has("server:ws-dirty")).toBe(true);
+
+    setPanelInstanceAttributes(tabA, { modified: false });
+    expect(getModifiedWorkspaceKeys().has("server:ws-dirty")).toBe(true);
+
+    setPanelInstanceAttributes(tabB, { modified: false });
+    expect(getModifiedWorkspaceKeys().has("server:ws-dirty")).toBe(false);
   });
 });

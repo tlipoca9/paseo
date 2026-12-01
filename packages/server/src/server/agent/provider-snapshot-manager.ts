@@ -309,6 +309,7 @@ export class ProviderSnapshotManager {
   readonly installations: ProviderInstallations;
   private pluginProvidersSettled = false;
   private readonly catalogCache: ProviderCatalogCache | null;
+  private readonly providerBinaryFingerprints = new Map<string, string>();
   private readonly refreshSchedule: ProviderRefreshSchedule | null;
 
   constructor(options: ProviderSnapshotManagerOptions) {
@@ -863,8 +864,11 @@ export class ProviderSnapshotManager {
       // Clear persisted disk cache when a provider is removed. Config changes that affect
       // discovery (command/args/env/providerOptions) already alter the persisted cache key,
       // while static model overlays (`models`/`additionalModels`) are applied live on hydration.
+      this.providerBinaryFingerprints.delete(provider);
       if (before && !after) {
         this.catalogCache?.deleteProvider(provider);
+      } else {
+        this.catalogCache?.invalidateProviderSwr(provider);
       }
     }
     this.generation = generation;
@@ -893,6 +897,32 @@ export class ProviderSnapshotManager {
   setRefreshTimeoutMs(refreshTimeoutMs: number | undefined): void {
     this.refreshTimeoutMs = providerRefreshDeadline(refreshTimeoutMs);
     this.diagnosticTimeoutMs = resolveDiagnosticTimeoutMs(undefined, this.refreshTimeoutMs);
+  }
+
+  getCatalogCache(): ProviderCatalogCache | null {
+    return this.catalogCache;
+  }
+
+  getProviderCatalogIdentity(provider: AgentProvider): {
+    providerVersion?: string;
+    configFingerprint?: string;
+  } {
+    const providerVersion = this.providerBinaryFingerprints.get(provider);
+    const definition = this.generation.definitions[provider];
+    const configFingerprint = definition
+      ? createHash("sha256")
+          .update(
+            JSON.stringify({
+              enabled: definition.enabled,
+              configuration: definition.configuration,
+            }),
+          )
+          .digest("hex")
+      : undefined;
+    return {
+      ...(providerVersion ? { providerVersion } : {}),
+      ...(configFingerprint ? { configFingerprint } : {}),
+    };
   }
 
   on(event: "change", listener: ProviderSnapshotChangeListener): this {
@@ -1385,6 +1415,10 @@ export class ProviderSnapshotManager {
                 !currentFingerprint ||
                 persisted.binaryFingerprint === currentFingerprint;
               if (fingerprintMatches) {
+                const resolvedFingerprint = currentFingerprint ?? persisted.binaryFingerprint;
+                if (resolvedFingerprint) {
+                  this.providerBinaryFingerprints.set(provider, resolvedFingerprint);
+                }
                 return { kind: "hydrated" as const, persisted };
               }
             }
@@ -1411,6 +1445,9 @@ export class ProviderSnapshotManager {
                   )
                   .catch(() => undefined)
               : undefined;
+          if (binaryFingerprint) {
+            this.providerBinaryFingerprints.set(provider, binaryFingerprint);
+          }
           return {
             kind: "fetched" as const,
             rawCatalog: rawResult.catalog,

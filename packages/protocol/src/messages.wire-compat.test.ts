@@ -911,3 +911,53 @@ describe("daemon tools config wire compatibility", () => {
     });
   });
 });
+
+describe("transport capability and protocolHash wire compatibility", () => {
+  test("hello and server_info preserve optional protocolHash, multiplex, and encoding while remaining compatible with older peers", () => {
+    const hash = "f".repeat(64);
+    const parsedHello = WSHelloMessageSchema.parse({
+      type: "hello",
+      clientId: "desktop-client",
+      clientType: "browser",
+      protocolVersion: 1,
+      protocolHash: hash,
+      capabilities: {
+        multiplex: true,
+        encoding: "binary-v1",
+      },
+    });
+    expect(parsedHello.protocolHash).toBe(hash);
+    expect(parsedHello.capabilities?.multiplex).toBe(true);
+    expect(parsedHello.capabilities?.encoding).toBe("binary-v1");
+
+    const parsedServerInfo = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "srv_new",
+      protocolHash: hash,
+      features: {
+        multiplex: true,
+        encoding: "binary-v1",
+      },
+    });
+    expect(parsedServerInfo.protocolHash).toBe(hash);
+    expect(parsedServerInfo.features?.multiplex).toBe(true);
+    expect(parsedServerInfo.features?.encoding).toBe("binary-v1");
+
+    // Older peers omit protocolHash, multiplex, and encoding; future encoding values parse cleanly.
+    const olderServerInfo = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "srv_old",
+      features: {},
+    });
+    expect(olderServerInfo.protocolHash).toBeUndefined();
+    expect(olderServerInfo.features?.multiplex).toBeUndefined();
+    expect(olderServerInfo.features?.encoding).toBeUndefined();
+
+    const futureServerInfo = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "srv_future",
+      features: { encoding: "binary-v2" },
+    });
+    expect(futureServerInfo.features?.encoding).toBe("binary-v2");
+  });
+});

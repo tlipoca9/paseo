@@ -11,6 +11,7 @@ import {
   type ServerInfoStatusPayload,
 } from "@getpaseo/protocol/messages";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
+import { BINARY_STREAM_ENCODING_V1 } from "@getpaseo/protocol/transport-negotiation";
 import type { DaemonProtocolCodec } from "../daemon-protocol-codec.js";
 
 export class ConnectionSubscriptions extends OwnedSubscriptions {
@@ -128,8 +129,9 @@ export class ConnectionSubscriptions extends OwnedSubscriptions {
   }
 }
 
-// Protocol support belongs to the installed client. Only browser hosting needs
-// a resource supplied by the caller. Keep this exhaustive as the protocol evolves.
+// Protocol support belongs to the installed client. Only browser hosting and
+// physical transport multiplexing are supplied by the caller/transport.
+// Keep this exhaustive as the protocol evolves.
 export const DEFAULT_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.agentActiveTurnBehaviors]: true,
   [CLIENT_CAPS.terminalChunkedReplay]: true,
@@ -156,7 +158,14 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.pluginBinaryPayloads]: true,
   [CLIENT_CAPS.backgroundAgents]: true,
   [CLIENT_CAPS.explicitEventSubscriptions]: true,
-} satisfies Record<Exclude<ClientCapability, typeof CLIENT_CAPS.browserHost>, true>;
+  [CLIENT_CAPS.encoding]: BINARY_STREAM_ENCODING_V1,
+} satisfies Record<
+  Exclude<
+    ClientCapability,
+    typeof CLIENT_CAPS.browserHost | typeof CLIENT_CAPS.multiplex | typeof CLIENT_CAPS.encoding
+  >,
+  true
+> & { readonly [CLIENT_CAPS.encoding]: typeof BINARY_STREAM_ENCODING_V1 };
 
 /** Calling releases demand; ready waits for membership, or local attachment on broadcast hosts. */
 export type TimelineSubscription = (() => void) & {
