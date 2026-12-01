@@ -11,7 +11,11 @@ import {
 } from "./agent/idle-runtime-cleanup/index.js";
 import { createTestLogger } from "../test-utils/test-logger.js";
 
-import { fanOutReconciledWorkspaceUpdates, connectIdleRuntimeCleanupConfig } from "./bootstrap.js";
+import {
+  fanOutReconciledWorkspaceUpdates,
+  connectIdleRuntimeCleanupConfig,
+  connectWarmProviderPoolConfig,
+} from "./bootstrap.js";
 
 test("reconciliation emits workspace updates when observer sync fails", async () => {
   const emittedWorkspaceIds: string[][] = [];
@@ -77,6 +81,8 @@ function liveCleanupHost() {
       relay: { enabled: true },
       mcp: { injectIntoAgents: false },
       idleRuntimeCleanup: true,
+      idleRuntimeCleanupTimeoutMs: 600_000,
+      warmPool: { enabled: true, providers: ["cursor", "codex"] },
     }),
     undefined,
     {
@@ -86,6 +92,11 @@ function liveCleanupHost() {
             relay: { enabled: true },
             mcp: { injectIntoAgents: false },
             idleRuntimeCleanup: persisted.agents?.idleRuntimeCleanup ?? true,
+            idleRuntimeCleanupTimeoutMs: persisted.agents?.idleRuntimeCleanupTimeoutMs ?? 600_000,
+            warmPool: {
+              enabled: persisted.agents?.warmPool?.enabled !== false,
+              providers: persisted.agents?.warmPool?.providers ?? ["cursor", "codex"],
+            },
           }),
           overrideControlledPaths: [],
         }),
@@ -193,4 +204,56 @@ test("disposing bootstrap's binding stops configuration delivery", async () => {
   host.unsubscribe();
   await host.store.patch({ idleRuntimeCleanup: false });
   expect((await host.sweep()).collected).toHaveLength(1);
+});
+
+test("bootstrap's idle cleanup binding hot-reloads timeout via patch and config file reload", async () => {
+  const host = liveCleanupHost();
+  await host.store.patch({ idleRuntimeCleanupTimeoutMs: 30 * 60_000 });
+  expect(loadPersistedConfig(host.home).agents?.idleRuntimeCleanupTimeoutMs).toBe(30 * 60_000);
+  expect((await host.sweep(20)).collected).toEqual([]);
+
+  writeFileSync(
+    path.join(host.home, "config.json"),
+    JSON.stringify({ version: 1, agents: { idleRuntimeCleanupTimeoutMs: 15 * 60_000 } }),
+  );
+  expect(await host.store.reload()).toEqual({
+    appliedPaths: ["agents.idleRuntimeCleanupTimeoutMs"],
+    restartRequiredPaths: [],
+    overrideControlledPaths: [],
+  });
+  expect((await host.sweep(20)).collected).toHaveLength(1);
+});
+
+test("bootstrap's warmPool binding hot-reloads enabled and providers via patch and config file reload", async () => {
+  const host = liveCleanupHost();
+  const applied: Array<{ enabled?: boolean; providers?: readonly string[] }> = [];
+  const unsubscribe = connectWarmProviderPoolConfig(host.store, {
+    configure: async (config) => {
+      applied.push({
+        enabled: config.enabled,
+        providers: config.providers ? [...config.providers] : undefined,
+      });
+    },
+  });
+  onTestFinished(() => unsubscribe());
+
+  await host.store.patch({ warmPool: { enabled: true, providers: ["cursor"] } });
+  writeFileSync(
+    path.join(host.home, "config.json"),
+    JSON.stringify({
+      version: 1,
+      agents: { warmPool: { enabled: false, providers: ["codex"] } },
+    }),
+  );
+  expect(await host.store.reload()).toEqual({
+    appliedPaths: ["agents.warmPool.enabled", "agents.warmPool.providers"],
+    restartRequiredPaths: [],
+    overrideControlledPaths: [],
+  });
+
+  expect(applied).toEqual([
+    { enabled: true, providers: ["cursor", "codex"] },
+    { enabled: true, providers: ["cursor"] },
+    { enabled: false, providers: ["codex"] },
+  ]);
 });

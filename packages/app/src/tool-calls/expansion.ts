@@ -5,6 +5,12 @@ export interface ExpandedToolCallGroups {
   has(groupId: string): boolean;
 }
 
+export interface ToolCallExpansionSnapshot {
+  expandedToolCallIds: string[];
+  collapsedToolCallIds: string[];
+  expandedToolCallGroupIds: string[];
+}
+
 /**
  * Open state of one agent's tool calls and tool call groups.
  *
@@ -13,11 +19,21 @@ export interface ExpandedToolCallGroups {
  * that row again when the group forms and reads the open state then. A call toggle notifies only
  * that call's subscribers.
  */
-export function createToolCallExpansion() {
+export function createToolCallExpansion(initial?: ToolCallExpansionSnapshot) {
   const calls = new Map<string, boolean>();
   const callListeners = new Map<string, Set<Listener>>();
-  const groups = new Set<string>();
+  const groups = new Set<string>(initial?.expandedToolCallGroupIds ?? []);
   const groupListeners = new Set<Listener>();
+
+  if (initial) {
+    for (const callId of initial.expandedToolCallIds) {
+      calls.set(callId, true);
+    }
+    for (const callId of initial.collapsedToolCallIds) {
+      calls.set(callId, false);
+    }
+  }
+
   let expandedGroups = createExpandedGroups();
 
   function createExpandedGroups(): ExpandedToolCallGroups {
@@ -60,6 +76,22 @@ export function createToolCallExpansion() {
       writeGroup(groupId, expanded);
       expandedGroups = createExpandedGroups();
       for (const listener of groupListeners) listener();
+    },
+    exportSnapshot(): ToolCallExpansionSnapshot {
+      const expandedToolCallIds: string[] = [];
+      const collapsedToolCallIds: string[] = [];
+      for (const [callId, expanded] of calls.entries()) {
+        if (expanded) {
+          expandedToolCallIds.push(callId);
+        } else {
+          collapsedToolCallIds.push(callId);
+        }
+      }
+      return {
+        expandedToolCallIds,
+        collapsedToolCallIds,
+        expandedToolCallGroupIds: [...groups],
+      };
     },
   };
 }

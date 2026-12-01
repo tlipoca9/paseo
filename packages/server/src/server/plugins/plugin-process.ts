@@ -1,13 +1,11 @@
 import { PluginAgentTools } from "./agent-tools.js";
-import { PluginHookHandlers } from "./lifecycle/index.js";
+import { PluginHookHandlers } from "./lifecycle/worker-handlers.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
-import {
-  PluginProcessRequestSchema,
-  TunnelEventSchema,
-  TunnelProviderStatusSchema,
-  type PluginProcessMessage,
-  type PluginProcessRequest,
-  type PluginTunnelProviderMetadata,
+import { loadPluginProcessProtocol, loadProviderRuntime } from "./host-runtime-loaders.js";
+import type {
+  PluginProcessMessage,
+  PluginProcessRequest,
+  PluginTunnelProviderMetadata,
 } from "./plugin-process-protocol.js";
 import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
 import type {
@@ -29,34 +27,77 @@ import type {
   WorktreeManagerRegistration,
 } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
-import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/index";
+import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/plugin";
 import {
   PluginSubscriptionHandlers,
   type PluginSubscriptionHandler,
 } from "./subscription-handlers.js";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import type { ZodType } from "zod";
-import {
-  ProviderCatalogRefreshModeSchema,
-  parseProviderEvent,
-  type ProviderConnection,
-  type ProviderRegistration,
-  ProviderStatusSchema,
-  ProviderInspectionSchema,
-  ProviderUpdateCheckSchema,
-  ProviderUpdateReportSchema,
-  ProviderUpdateResultSchema,
-} from "@getpaseo/plugin/server/provider";
-import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { ProviderConnection, ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import { createPaseoApi, type PaseoApi } from "@getpaseo/client/internal/paseo-api";
+import { DaemonClientCore } from "@getpaseo/client/internal/daemon-client-core";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
 
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
-import { initializeEnvironmentProxy } from "../network/index.js";
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+const FAST_WORKER_REQUEST_VALIDATORS: Record<string, (record: Record<string, unknown>) => boolean> =
+  {
+    hook: (record) => typeof record.requestId === "string" && typeof record.name === "string",
+    "hook.cancel": (record) => typeof record.requestId === "string",
+    invoke: (record) => isNonEmptyString(record.requestId) && isNonEmptyString(record.method),
+    subscribe: (record) =>
+      isNonEmptyString(record.requestId) &&
+      isNonEmptyString(record.subscriptionId) &&
+      isNonEmptyString(record.method),
+    unsubscribe: (record) => isNonEmptyString(record.subscriptionId),
+    paseo_frame: (record) =>
+      typeof record.isBinary === "boolean" &&
+      (typeof record.data === "string" || record.data instanceof Uint8Array),
+    paseo_close: (record) => Object.keys(record).length === 1,
+    shutdown: (record) => Object.keys(record).length === 1,
+    initialize: (record) =>
+      isNonEmptyString(record.pluginId) &&
+      typeof record.bundle === "string" &&
+      typeof record.appVersion === "string" &&
+      typeof record.pluginDirectory === "string" &&
+      (record.settingsDirectory === undefined || typeof record.settingsDirectory === "string"),
+    "usage.fetch": (record) =>
+      typeof record.requestId === "string" && typeof record.sourceId === "string",
+    "tool.cancel": (record) => typeof record.requestId === "string",
+    "worktree.cancel": (record) => typeof record.requestId === "string",
+    "tunnel.status.cancel": (record) => typeof record.requestId === "string",
+    "tools.detach": (record) => typeof record.agentId === "string",
+    "worktree.create": (record) => isNonEmptyString(record.requestId),
+    "worktree.remove": (record) => isNonEmptyString(record.requestId),
+    "worktree.restore": (record) => isNonEmptyString(record.requestId),
+    "tunnel.status": (record) =>
+      isNonEmptyString(record.requestId) && isNonEmptyString(record.providerId),
+    "tunnel.close": (record) => isNonEmptyString(record.exposureId),
+    "notification.error": (record) =>
+      isNonEmptyString(record.requestId) && typeof record.error === "string",
+  };
+
+function tryParseFastWorkerRequest(raw: unknown): PluginProcessRequest | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const type = record.type;
+  if (typeof type !== "string" || !Object.hasOwn(FAST_WORKER_REQUEST_VALIDATORS, type)) {
+    return null;
+  }
+  const validator = FAST_WORKER_REQUEST_VALIDATORS[type];
+  return validator && validator(record) ? (raw as PluginProcessRequest) : null;
+}
+
 function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return error instanceof Error || types.isNativeError(error) ? error.message : String(error);
 }
 
 function isHttpUrl(value: string): boolean {
@@ -97,8 +138,10 @@ export interface PluginWorkerChannel {
 export function createPluginWorker(options: {
   channel: PluginWorkerChannel;
   contribute: PluginServerContribution;
+  onErrorLog?: (message: string, error: unknown) => void;
 }): { shutdown(): Promise<void> } {
   const { channel, contribute } = options;
+  const logError = options.onErrorLog ?? ((message, error) => console.error(message, error));
   let settingsStore: PluginSettingsStore | null = null;
   function registerSettings<Schema extends ZodType>(definition: SettingsDefinition<Schema>) {
     if (!settingsStore) throw new Error("Plugin settings storage is unavailable");
@@ -146,7 +189,10 @@ export function createPluginWorker(options: {
     string,
     { connection: ProviderConnection; unsubscribe: () => void; closing?: Promise<void> }
   >();
-  const pendingProviderConnections = new Map<string, { tombstoned: boolean }>();
+  const pendingProviderConnections = new Map<
+    string,
+    { tombstoned: boolean; settled: Promise<void>; markSettled: () => void }
+  >();
   const installationRequests = new Map<string, AbortController>();
   const notificationRequests = new Map<
     string,
@@ -156,7 +202,7 @@ export function createPluginWorker(options: {
     }
   >();
   let cleanup: (() => void | Promise<void>) | null = null;
-  let daemonClient: DaemonClient | null = null;
+  let daemonClient: DaemonClientCore | null = null;
   let paseo: PaseoApi | null = null;
   let stopping = false;
   function send(message: PluginProcessMessage): void {
@@ -229,7 +275,8 @@ export function createPluginWorker(options: {
     }
     if (
       provider.catalogRefresh !== undefined &&
-      !ProviderCatalogRefreshModeSchema.safeParse(provider.catalogRefresh).success
+      !loadProviderRuntime().ProviderCatalogRefreshModeSchema.safeParse(provider.catalogRefresh)
+        .success
     ) {
       throw new Error(`Invalid catalogRefresh mode for plugin provider ${id}`);
     }
@@ -441,9 +488,10 @@ export function createPluginWorker(options: {
       if (message.type === "provider.installation.update") {
         if (!installation?.update)
           throw new Error(`Provider has no update capability: ${message.providerId}`);
+        const providerRuntime = loadProviderRuntime();
         let settled = false;
         const report = (event: unknown) => {
-          const parsed = ProviderUpdateReportSchema.safeParse(event);
+          const parsed = providerRuntime.ProviderUpdateReportSchema.safeParse(event);
           if (settled || !parsed.success) return;
           send({
             type: "provider.installation.report",
@@ -452,7 +500,7 @@ export function createPluginWorker(options: {
           });
         };
         try {
-          return ProviderUpdateResultSchema.parse(
+          return providerRuntime.ProviderUpdateResultSchema.parse(
             await installation.update({ ...context, report }),
           );
         } finally {
@@ -462,11 +510,13 @@ export function createPluginWorker(options: {
       if (message.type === "provider.installation.inspect") {
         if (!installation?.inspect)
           throw new Error(`Provider has no inspect capability: ${message.providerId}`);
-        return ProviderInspectionSchema.parse(await installation.inspect(context));
+        return loadProviderRuntime().ProviderInspectionSchema.parse(
+          await installation.inspect(context),
+        );
       }
       if (!installation?.checkForUpdates)
         throw new Error(`Provider has no checkForUpdates capability: ${message.providerId}`);
-      return ProviderUpdateCheckSchema.parse(
+      return loadProviderRuntime().ProviderUpdateCheckSchema.parse(
         await installation.checkForUpdates({ ...context, installedVersion }),
       );
     })()
@@ -491,26 +541,34 @@ export function createPluginWorker(options: {
     ) {
       throw new Error(`Duplicate provider connection: ${message.connectionId}`);
     }
-    const pending = { tombstoned: false };
+    let markSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      markSettled = resolve;
+    });
+    const pending = { tombstoned: false, settled, markSettled };
     pendingProviderConnections.set(message.connectionId, pending);
     let connection: ProviderConnection;
     try {
       connection = await provider.connect(message.request);
     } catch (error) {
       pendingProviderConnections.delete(message.connectionId);
+      pending.markSettled();
       if (pending.tombstoned || stopping) return;
       throw error;
     }
     pendingProviderConnections.delete(message.connectionId);
     if (pending.tombstoned || stopping) {
       await connection.close().catch(() => undefined);
+      pending.markSettled();
       return;
     }
+    pending.markSettled();
+    const providerRuntime = loadProviderRuntime();
     let unsubscribe = () => {};
     unsubscribe = connection.onEvent((event) => {
       try {
         // An event kind this daemon does not know is dropped; a malformed event closes the connection.
-        const parsed = parseProviderEvent(jsonTransportValue(event));
+        const parsed = providerRuntime.parseProviderEvent(jsonTransportValue(event));
         if (!parsed) return;
         send({ type: "provider.event", connectionId: message.connectionId, event: parsed });
       } catch (error) {
@@ -577,7 +635,7 @@ export function createPluginWorker(options: {
   });
 
   async function initialize(message: Extract<PluginProcessRequest, { type: "initialize" }>) {
-    daemonClient = new DaemonClient({
+    daemonClient = new DaemonClientCore({
       url: `ipc://plugin/${encodeURIComponent(message.pluginId)}`,
       clientId: createPluginClientId(message.pluginId),
       clientType: "cli",
@@ -645,11 +703,15 @@ export function createPluginWorker(options: {
     stopping = true;
     const releaseApi = paseo
       ?.dispose()
-      .catch((error) => console.error("Plugin API cleanup failed", error));
+      .catch((error) => logError("Plugin API cleanup failed", error));
     hooks.close();
     agentTools.close();
     subscriptions.releaseAll();
-    for (const pending of pendingProviderConnections.values()) pending.tombstoned = true;
+    const pendingConnectClosures: Promise<void>[] = [];
+    for (const pending of pendingProviderConnections.values()) {
+      pending.tombstoned = true;
+      pendingConnectClosures.push(pending.settled);
+    }
     for (const request of installationRequests.values())
       request.abort(new Error("Plugin is stopping"));
     for (const request of worktreeRequests.values()) request.abort(new Error("Plugin is stopping"));
@@ -672,9 +734,10 @@ export function createPluginWorker(options: {
     try {
       await currentCleanup?.();
     } catch (error) {
-      console.error("Plugin cleanup failed", error);
+      logError("Plugin cleanup failed", error);
     }
     await Promise.all([...providerConnections.keys()].map(closeProviderConnection));
+    await Promise.allSettled(pendingConnectClosures);
     await releaseApi;
     await daemonClient?.close().catch(() => undefined);
     await sendAndWait({ type: "paseo_close" });
@@ -805,7 +868,9 @@ export function createPluginWorker(options: {
         const provider = providers.get(message.providerId);
         if (!provider || !provider.status)
           throw new Error(`Provider has no status capability: ${message.providerId}`);
-        const output = ProviderStatusSchema.parse(await provider.status(message.request));
+        const output = loadProviderRuntime().ProviderStatusSchema.parse(
+          await provider.status(message.request),
+        );
         send({ type: "result", requestId: message.requestId, output });
       })().catch((error) =>
         send({ type: "error", requestId: message.requestId, error: describeError(error) }),
@@ -881,7 +946,8 @@ export function createPluginWorker(options: {
     return false;
   }
 
-  function handleMessage(rawMessage: unknown): void {
+  async function handleSlowMessage(rawMessage: unknown): Promise<void> {
+    const { PluginProcessRequestSchema } = await loadPluginProcessProtocol();
     const parsed = PluginProcessRequestSchema.safeParse(rawMessage);
     if (!parsed.success) {
       const value = rawMessage as { connectionId?: unknown; acceptanceId?: unknown } | null;
@@ -903,13 +969,23 @@ export function createPluginWorker(options: {
       void shutdown();
       return;
     }
-    const message = parsed.data;
+    dispatchMessage(parsed.data);
+  }
+
+  function handleMessage(rawMessage: unknown): void {
+    const fast = tryParseFastWorkerRequest(rawMessage);
+    if (fast !== null) {
+      dispatchMessage(fast);
+      return;
+    }
+    void handleSlowMessage(rawMessage);
+  }
+
+  function dispatchMessage(message: PluginProcessRequest): void {
     if (message.type === "initialize") {
       void initialize(message).catch(async (error) => {
         send({ type: "fatal", error: describeError(error) });
-        await paseo
-          ?.dispose()
-          .catch((failure) => console.error("Plugin API cleanup failed", failure));
+        await paseo?.dispose().catch((failure) => logError("Plugin API cleanup failed", failure));
         await daemonClient?.close().catch(() => undefined);
       });
       return;
@@ -1162,8 +1238,9 @@ export function createPluginWorker(options: {
       const controller = new AbortController();
       tunnelStatusRequests.set(message.requestId, controller);
       void Promise.resolve()
-        .then(() => provider.status({ paseo: paseo!, signal: controller.signal }))
-        .then((raw) => {
+        .then(async () => {
+          const { TunnelProviderStatusSchema } = await loadPluginProcessProtocol();
+          const raw = await provider.status({ paseo: paseo!, signal: controller.signal });
           const parsed = TunnelProviderStatusSchema.parse(jsonTransportValue(raw));
           if (
             parsed.status === "unavailable" &&
@@ -1201,10 +1278,17 @@ export function createPluginWorker(options: {
       abortedByHost: false,
       done: Promise.resolve(),
     };
+    let tunnelEventValidator: ((value: unknown) => unknown) | null = null;
+    const protocolReady = loadPluginProcessProtocol().then(({ TunnelEventSchema }) => {
+      tunnelEventValidator = (value) => TunnelEventSchema.parse(value);
+      return undefined;
+    });
     const report = (rawEvent: unknown) => {
       if (settled) return;
       try {
-        const event = TunnelEventSchema.parse(jsonTransportValue(rawEvent));
+        const event = (
+          tunnelEventValidator ? tunnelEventValidator(jsonTransportValue(rawEvent)) : rawEvent
+        ) as Extract<PluginProcessMessage, { type: "tunnel.event" }>["event"];
         if (event.type === "ready" && !isHttpUrl(event.url)) {
           throw new Error(`Tunnel provider ${provider.id} reported invalid URL: ${event.url}`);
         }
@@ -1214,7 +1298,7 @@ export function createPluginWorker(options: {
         controller.abort(error);
       }
     };
-    const done = Promise.resolve()
+    const done = protocolReady
       .then(() =>
         provider.open(structuredClone(message.target), {
           paseo: paseo!,
@@ -1279,11 +1363,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (!closedByShutdown) process.exit(0);
   });
   process.on("message", (raw) => {
-    const parsed = PluginProcessRequestSchema.safeParse(raw);
-    if (!worker && parsed.success && parsed.data.type === "initialize") {
+    const parsed = tryParseFastWorkerRequest(raw);
+    if (!worker && parsed !== null && parsed.type === "initialize") {
       try {
-        initializeEnvironmentProxy();
-        worker = createPluginWorker({ channel, contribute: evaluateBundle(parsed.data.bundle) });
+        const hasProxy =
+          Boolean(process.env.http_proxy?.trim()) ||
+          Boolean(process.env.HTTP_PROXY?.trim()) ||
+          Boolean(process.env.https_proxy?.trim()) ||
+          Boolean(process.env.HTTPS_PROXY?.trim());
+        if (hasProxy) {
+          const networkUrl = new URL("../network/index.js", import.meta.url).href;
+          void (import(networkUrl) as Promise<{ initializeEnvironmentProxy?: () => void }>)
+            .then((network) => network.initializeEnvironmentProxy?.())
+            .catch(() => undefined);
+        }
+        worker = createPluginWorker({ channel, contribute: evaluateBundle(parsed.bundle) });
       } catch (error) {
         channel.send({ type: "fatal", error: describeError(error) });
         return;

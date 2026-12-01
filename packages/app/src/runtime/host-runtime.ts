@@ -621,6 +621,10 @@ function createDefaultDeps(
       if (connection.type === "directSocket" || connection.type === "directPipe") {
         return new DaemonClient({
           ...base,
+          capabilities: {
+            ...base.capabilities,
+            [CLIENT_CAPS.multiplex]: true,
+          },
           ...(desktopTransportFactory ? { transportFactory: desktopTransportFactory } : {}),
           url: buildDesktopDaemonTransportUrl({
             transportType: connection.type === "directSocket" ? "socket" : "pipe",

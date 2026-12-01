@@ -91,6 +91,7 @@ import {
   toAgentPersistenceHandle,
 } from "./persistence-hooks.js";
 import {
+  AgentNotFoundError,
   ensureAgentLoaded,
   ensureUnarchivedAgentLoaded,
   loadAgentHistory,
@@ -185,6 +186,7 @@ import {
   type AgentPermissionResponse,
   type AgentRunOptions,
   type AgentSessionConfig,
+  type AgentSlashCommand,
 } from "./agent/agent-sdk-types.js";
 import type { StoredAgentRecord } from "./agent/agent-storage.js";
 import type { AgentStorage } from "./agent/agent-storage.js";
@@ -6046,6 +6048,19 @@ export class Session {
     if (msg.appVisible && focusedTerminalId) {
       void this.clearFocusedTerminalAttention(focusedTerminalId);
     }
+    if (msg.appVisible) {
+      let focusedCwd: string | null = null;
+      if (msg.focusedAgentId) {
+        const focusedAgent = this.agentManager.getAgent(msg.focusedAgentId);
+        focusedCwd = focusedAgent?.cwd ?? null;
+      } else if (focusedTerminalId) {
+        const focusedTerminal = this.terminalManager?.getTerminal(focusedTerminalId);
+        focusedCwd = focusedTerminal?.cwd ?? null;
+      }
+      if (focusedCwd) {
+        void this.workspaceGitService.setFocusedWorkspace?.(focusedCwd);
+      }
+    }
     if (metadata.pushToken) {
       this.pushNotifications.renew(metadata.pushToken);
     }
@@ -6075,8 +6090,49 @@ export class Session {
     this.sessionLogger.info("Registered push token");
   }
 
+  private buildStoredCommandsConfig(stored: StoredAgentRecord): AgentSessionConfig {
+    const model = stored.config?.model ?? stored.runtimeInfo?.model ?? undefined;
+    const config: AgentSessionConfig = {
+      provider: stored.provider,
+      cwd: expandTilde(stored.cwd),
+    };
+    if (stored.config?.modeId) config.modeId = stored.config.modeId;
+    if (model) config.model = model;
+    if (stored.config?.thinkingOptionId) config.thinkingOptionId = stored.config.thinkingOptionId;
+    if (stored.config?.providerOptions) config.providerOptions = stored.config.providerOptions;
+    return config;
+  }
+
+  private buildDraftCommandsConfig(
+    draftConfig: NonNullable<
+      Extract<SessionInboundMessage, { type: "list_commands_request" }>["draftConfig"]
+    >,
+  ): AgentSessionConfig {
+    const config: AgentSessionConfig = {
+      provider: draftConfig.provider,
+      cwd: expandTilde(draftConfig.cwd),
+    };
+    if (draftConfig.modeId) config.modeId = draftConfig.modeId;
+    if (draftConfig.model) config.model = draftConfig.model;
+    if (draftConfig.thinkingOptionId) config.thinkingOptionId = draftConfig.thinkingOptionId;
+    if (draftConfig.providerOptions) config.providerOptions = draftConfig.providerOptions;
+    return config;
+  }
+
+  private emitListCommandsResponse(
+    agentId: string,
+    requestId: string,
+    commands: AgentSlashCommand[],
+    error: string | null,
+  ): void {
+    this.emit({
+      type: "list_commands_response",
+      payload: { agentId, commands, error, requestId },
+    });
+  }
+
   /**
-   * Handle list commands request for an agent
+   * Handle list commands request for an agent without loading closed provider sessions.
    */
   private async handleListCommandsRequest(
     msg: Extract<SessionInboundMessage, { type: "list_commands_request" }>,
@@ -6089,76 +6145,47 @@ export class Session {
 
     try {
       const existing = this.agentManager.getAgent(agentId);
-      const stored = existing ? null : await this.agentStorage.get(agentId);
-      const agent =
-        existing || (stored && !stored.archivedAt)
-          ? await ensureAgentLoaded(agentId, {
-              agentManager: this.agentManager,
-              agentStorage: this.agentStorage,
-              logger: this.sessionLogger,
-            })
-          : null;
-
-      if (agent?.session?.listCommands) {
-        const commands = dedupeSlashCommands(await agent.session.listCommands());
-        this.emit({
-          type: "list_commands_response",
-          payload: {
+      if (existing) {
+        if (!existing.session?.listCommands) {
+          this.emitListCommandsResponse(
             agentId,
-            commands,
-            error: null,
             requestId,
-          },
-        });
+            [],
+            "Agent does not support listing commands",
+          );
+          return;
+        }
+        const canUseSwrCache =
+          typeof this.agentManager.listLiveAgentCommands === "function" &&
+          Boolean(existing.provider && existing.cwd && existing.config);
+        const rawCommands = canUseSwrCache
+          ? await this.agentManager.listLiveAgentCommands(existing)
+          : await existing.session.listCommands();
+        this.emitListCommandsResponse(agentId, requestId, dedupeSlashCommands(rawCommands), null);
         return;
       }
 
-      if (!agent && draftConfig) {
-        const sessionConfig: AgentSessionConfig = {
-          provider: draftConfig.provider,
-          cwd: expandTilde(draftConfig.cwd),
-          ...(draftConfig.modeId ? { modeId: draftConfig.modeId } : {}),
-          ...(draftConfig.model ? { model: draftConfig.model } : {}),
-          ...(draftConfig.thinkingOptionId
-            ? { thinkingOptionId: draftConfig.thinkingOptionId }
-            : {}),
-        };
-
+      const stored = await this.agentStorage.get(agentId);
+      if (stored && !stored.archivedAt) {
         const commands = dedupeSlashCommands(
-          await this.agentManager.listDraftCommands(sessionConfig),
+          await this.agentManager.listDraftCommands(this.buildStoredCommandsConfig(stored)),
         );
-        this.emit({
-          type: "list_commands_response",
-          payload: {
-            agentId,
-            commands,
-            error: null,
-            requestId,
-          },
-        });
+        this.emitListCommandsResponse(agentId, requestId, commands, null);
         return;
       }
 
-      this.emit({
-        type: "list_commands_response",
-        payload: {
-          agentId,
-          commands: [],
-          error: agent ? `Agent does not support listing commands` : `Agent not found: ${agentId}`,
-          requestId,
-        },
-      });
+      if (draftConfig) {
+        const commands = dedupeSlashCommands(
+          await this.agentManager.listDraftCommands(this.buildDraftCommandsConfig(draftConfig)),
+        );
+        this.emitListCommandsResponse(agentId, requestId, commands, null);
+        return;
+      }
+
+      this.emitListCommandsResponse(agentId, requestId, [], `Agent not found: ${agentId}`);
     } catch (error) {
       this.sessionLogger.error({ err: error, agentId, draftConfig }, "Failed to list commands");
-      this.emit({
-        type: "list_commands_response",
-        payload: {
-          agentId,
-          commands: [],
-          error: getErrorMessage(error),
-          requestId,
-        },
-      });
+      this.emitListCommandsResponse(agentId, requestId, [], getErrorMessage(error));
     }
   }
 
@@ -9701,11 +9728,29 @@ export class Session {
     }
   }
 
+  private async requireReadableProviderSubagentParent(parentAgentId: string): Promise<void> {
+    const live = this.agentManager.getAgent(parentAgentId);
+    if (live) {
+      if (live.internal) {
+        throw new Error(`Unknown agent '${parentAgentId}'`);
+      }
+      return;
+    }
+    await this.agentManager.reconcilePendingProviderSwitch?.(parentAgentId);
+    const stored = await this.agentStorage.get(parentAgentId);
+    if (!stored) {
+      throw new AgentNotFoundError(parentAgentId);
+    }
+    if (stored.internal) {
+      throw new Error(`Unknown agent '${parentAgentId}'`);
+    }
+  }
+
   private async handleProviderSubagentListRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.provider_subagents.list.request" }>,
   ): Promise<void> {
     try {
-      await this.loadProviderSubagentParent(msg.parentAgentId);
+      await this.requireReadableProviderSubagentParent(msg.parentAgentId);
       this.emit({
         type: "agent.provider_subagents.list.response",
         payload: {

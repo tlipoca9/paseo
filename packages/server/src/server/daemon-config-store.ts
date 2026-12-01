@@ -22,6 +22,7 @@ import type { AgentSkillSelection } from "@getpaseo/protocol/messages";
 import type { SpeechSettingsPatch } from "@getpaseo/protocol/speech/rpc-schemas";
 import { mergeSpeechSettingsPatch, type SpeechSettingsOwner } from "./speech/speech-settings.js";
 import { resolveDaemonToolsFromMutableConfig } from "./tools-config.js";
+import { normalizeWarmPoolProviders } from "./agent/warm-pool/warm-provider-pool.js";
 
 export type { MutableDaemonConfig, MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 
@@ -51,6 +52,8 @@ interface SupportedMutableConfigPatch {
   autoArchiveAfterMerge?: boolean;
   enableTerminalAgentHooks?: boolean;
   idleRuntimeCleanup?: boolean;
+  idleRuntimeCleanupTimeoutMs?: number;
+  warmPool?: { enabled?: boolean; providers?: string[] };
   resumeOnStartup?: boolean;
   resumePrompt?: string;
   appendSystemPrompt?: string;
@@ -320,6 +323,9 @@ const RELOADABLE_PATHS = [
   "daemon.agentProfiles",
   "app.baseUrl",
   "agents.idleRuntimeCleanup",
+  "agents.idleRuntimeCleanupTimeoutMs",
+  "agents.warmPool.enabled",
+  "agents.warmPool.providers",
   "agents.resumeOnStartup",
   "agents.resumePrompt",
   "agents.providers",
@@ -353,6 +359,9 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["daemon.agentProfiles", "agentProfiles"],
   ["app.baseUrl", "app.baseUrl"],
   ["agents.idleRuntimeCleanup", "idleRuntimeCleanup"],
+  ["agents.idleRuntimeCleanupTimeoutMs", "idleRuntimeCleanupTimeoutMs"],
+  ["agents.warmPool.enabled", "warmPool.enabled"],
+  ["agents.warmPool.providers", "warmPool.providers"],
   ["agents.resumeOnStartup", "resumeOnStartup"],
   ["agents.resumePrompt", "resumePrompt"],
   ["agents.providers", "providers"],
@@ -519,10 +528,24 @@ function pickToolsPatch(
   return Object.keys(picked).length > 0 ? { tools: picked } : {};
 }
 
+function pickWarmPoolPatch(
+  warmPool: MutableDaemonConfigPatch["warmPool"],
+): Pick<SupportedMutableConfigPatch, "warmPool"> {
+  if (!warmPool) return {};
+  const picked: NonNullable<SupportedMutableConfigPatch["warmPool"]> = {
+    ...(warmPool.enabled !== undefined ? { enabled: warmPool.enabled } : {}),
+    ...(warmPool.providers !== undefined
+      ? { providers: normalizeWarmPoolProviders(warmPool.providers) }
+      : {}),
+  };
+  return Object.keys(picked).length > 0 ? { warmPool: picked } : {};
+}
+
 function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMutableConfigPatch {
   return {
     ...pickRelayPatch(patch.relay),
     ...pickToolsPatch(patch.tools),
+    ...pickWarmPoolPatch(patch.warmPool),
     usage: patch.usage,
     ...(patch.mcp?.injectIntoAgents !== undefined
       ? { mcp: { injectIntoAgents: patch.mcp.injectIntoAgents } }
@@ -543,6 +566,9 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...(patch.resumePrompt !== undefined ? { resumePrompt: patch.resumePrompt } : {}),
     ...(patch.idleRuntimeCleanup !== undefined
       ? { idleRuntimeCleanup: patch.idleRuntimeCleanup }
+      : {}),
+    ...(patch.idleRuntimeCleanupTimeoutMs !== undefined
+      ? { idleRuntimeCleanupTimeoutMs: patch.idleRuntimeCleanupTimeoutMs }
       : {}),
     ...(patch.appendSystemPrompt !== undefined
       ? { appendSystemPrompt: patch.appendSystemPrompt }
@@ -1071,19 +1097,42 @@ function applyChangedPluginEntries(params: {
   return next;
 }
 
+function hasAgentsConfigPatch(
+  patch: Omit<SupportedMutableConfigPatch, "removeProviders">,
+  removeProviders: readonly string[],
+): boolean {
+  return (
+    patch.providers !== undefined ||
+    patch.metadataGeneration !== undefined ||
+    patch.skills !== undefined ||
+    hasRestartRecoveryPatch(patch) ||
+    patch.idleRuntimeCleanup !== undefined ||
+    patch.idleRuntimeCleanupTimeoutMs !== undefined ||
+    patch.warmPool !== undefined ||
+    removeProviders.length > 0
+  );
+}
+
+function mergeWarmPoolPatch(
+  persisted: NonNullable<PersistedConfig["agents"]>["warmPool"],
+  patch: SupportedMutableConfigPatch["warmPool"],
+): NonNullable<PersistedConfig["agents"]>["warmPool"] {
+  if (patch === undefined) {
+    return persisted;
+  }
+  return {
+    ...persisted,
+    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    ...(patch.providers !== undefined ? { providers: patch.providers } : {}),
+  };
+}
+
 function mergeMutableAgentPatch(
   persistedAgents: PersistedConfig["agents"],
   patch: Omit<SupportedMutableConfigPatch, "removeProviders">,
   removeProviders: readonly string[],
 ): PersistedConfig["agents"] {
-  if (
-    patch.providers === undefined &&
-    patch.metadataGeneration === undefined &&
-    patch.skills === undefined &&
-    !hasRestartRecoveryPatch(patch) &&
-    patch.idleRuntimeCleanup === undefined &&
-    removeProviders.length === 0
-  ) {
+  if (!hasAgentsConfigPatch(patch, removeProviders)) {
     return persistedAgents;
   }
 
@@ -1114,6 +1163,13 @@ function mergeMutableAgentPatch(
   Object.assign(next, restartRecoveryPatch(patch));
   if (patch.idleRuntimeCleanup !== undefined) {
     next["idleRuntimeCleanup"] = patch.idleRuntimeCleanup;
+  }
+  if (patch.idleRuntimeCleanupTimeoutMs !== undefined) {
+    next["idleRuntimeCleanupTimeoutMs"] = patch.idleRuntimeCleanupTimeoutMs;
+  }
+  const nextWarmPool = mergeWarmPoolPatch(persistedAgents?.warmPool, patch.warmPool);
+  if (nextWarmPool !== undefined) {
+    next["warmPool"] = nextWarmPool;
   }
 
   return Object.keys(next).length > 0 ? (next as PersistedConfig["agents"]) : undefined;

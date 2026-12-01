@@ -207,6 +207,8 @@ async function main() {
     "packages/server/dist/server/builtin-plugins/**",
     // Shell integration scripts loaded by the terminal manager
     "packages/server/dist/server/terminal/shell-integration/**",
+    // Unpacked shared plugin host bundle launched by pure system Node
+    "packages/server/dist/server/plugin-shared-host/**",
     // Silero VAD ONNX model (sherpa speech provider)
     "packages/server/dist/server/server/speech/providers/local/sherpa/assets/silero_vad.onnx",
     // OpenCode loads these plugins from a content-addressed runtime copy, one
@@ -218,6 +220,8 @@ async function main() {
     // Resolve native speech packages from the same modules as the runtime.
     resolvedPackageFiles(repoRoot, sherpaModule, "sherpa-onnx-node"),
     resolvedPackageFiles(repoRoot, sherpaEnvModule, sherpaPlatformPackageName()),
+    // Native workspace engine .node binary loaded dynamically via createRequire.
+    "packages/native-engine/dist/native/*.node",
     ...(traceDesktop
       ? [
           // The unpackaged Nix launcher resolves these beside desktop/dist.

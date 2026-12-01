@@ -167,18 +167,24 @@ const sessionMessageValidators = [
   "",
 ].join("\n");
 
+const aotContent = `${content}\n${sessionMessageValidators}`;
 await mkdir(dirname(output), { recursive: true });
-await writeFile(output, `${content}\n${sessionMessageValidators}`);
+await writeFile(output, aotContent);
 
+const clientCapabilitiesSource = await readFile(
+  resolve(packageRoot, "src/client-capabilities.ts"),
+  "utf8",
+);
 const generatedDefaults = generateMessageDefaultsModule({
   sessionOutboundMessageOptions,
   sessionInboundMessageOptions,
   helloRejectedReasons,
   agentSnapshotPayloadSchema,
   legacySchemaTransformDefaults,
+  protocolSignature: `${aotContent}\0${clientCapabilitiesSource}`,
 });
 await writeFile(defaultsOutput, generatedDefaults.content);
 
 console.info(
-  `generated ${relative(packageRoot, output)}: envelope + ${sessionTags.length} session message validators; ${relative(packageRoot, defaultsOutput)}: ${generatedDefaults.outboundCount} outbound + ${generatedDefaults.inboundCount} inbound default tables`,
+  `generated ${relative(packageRoot, output)}: envelope + ${sessionTags.length} session message validators; ${relative(packageRoot, defaultsOutput)}: ${generatedDefaults.outboundCount} outbound + ${generatedDefaults.inboundCount} inbound default tables (hash ${generatedDefaults.protocolBuildHash.slice(0, 12)})`,
 );

@@ -21,6 +21,7 @@ import type {
   ProviderCatalog,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
+import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import { AgentTimeline } from "./timeline/index.js";
 import { DeferredTimelineBackend } from "./timeline/testing.js";
 
@@ -36,6 +37,7 @@ const CAPABILITIES: AgentCapabilityFlags = {
 };
 
 type TurnHandler = (params: {
+  sessionIndex: number;
   turnIndex: number;
   turnId: string;
   prompt: AgentPromptInput;
@@ -46,20 +48,30 @@ type TurnHandler = (params: {
 class ScriptedSession implements AgentSession {
   readonly provider: AgentProvider;
   readonly capabilities = CAPABILITIES;
+  readonly sessionIndex: number;
   readonly startedTurns: Array<{
     turnId: string;
     prompt: AgentPromptInput;
     options?: AgentRunOptions;
   }> = [];
   interruptCalls = 0;
+  closeCalls = 0;
+  stale = false;
+  private readonly persistenceHandle: AgentPersistenceHandle | null;
   private listeners = new Set<(event: AgentStreamEvent) => void>();
   private turnCount = 0;
   private activeTurnId: string | null = null;
   private readonly onTurn: TurnHandler;
 
-  constructor(provider: AgentProvider, onTurn: TurnHandler) {
+  constructor(
+    provider: AgentProvider,
+    onTurn: TurnHandler,
+    options?: { sessionIndex?: number; persistenceHandle?: AgentPersistenceHandle | null },
+  ) {
     this.provider = provider;
     this.onTurn = onTurn;
+    this.sessionIndex = options?.sessionIndex ?? 1;
+    this.persistenceHandle = options?.persistenceHandle ?? null;
   }
 
   emit(event: AgentStreamEvent): void {
@@ -92,11 +104,18 @@ class ScriptedSession implements AgentSession {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
+    if (this.stale) {
+      throw new StaleProviderSessionError(`session-${this.sessionIndex}`);
+    }
     this.turnCount += 1;
-    const turnId = `provider-turn-${this.turnCount}`;
+    const turnId =
+      this.sessionIndex === 1
+        ? `provider-turn-${this.turnCount}`
+        : `provider-turn-${this.sessionIndex}-${this.turnCount}`;
     this.activeTurnId = turnId;
     this.startedTurns.push({ turnId, prompt, options });
     this.onTurn({
+      sessionIndex: this.sessionIndex,
       turnIndex: this.turnCount,
       turnId,
       prompt,
@@ -119,17 +138,18 @@ class ScriptedSession implements AgentSession {
   }
 
   async close(): Promise<void> {
+    this.closeCalls += 1;
     this.listeners.clear();
   }
 
   describePersistence(): AgentPersistenceHandle | null {
-    return null;
+    return this.persistenceHandle;
   }
 
   async getRuntimeInfo() {
     return {
       provider: this.provider,
-      sessionId: "scripted-session",
+      sessionId: this.persistenceHandle?.sessionId ?? "scripted-session",
       model: null,
       modeId: null,
     };
@@ -146,24 +166,49 @@ class ScriptedClient implements AgentClient {
   readonly provider: AgentProvider;
   readonly capabilities = CAPABILITIES;
   readonly sessions: ScriptedSession[] = [];
+  readonly resumeCalls: AgentPersistenceHandle[] = [];
   private readonly onTurn: TurnHandler;
+  private readonly persistent: boolean;
+  private readonly beforeResume?: () => Promise<void>;
 
-  constructor(provider: AgentProvider, onTurn: TurnHandler) {
+  constructor(
+    provider: AgentProvider,
+    onTurn: TurnHandler,
+    options?: { persistent?: boolean; beforeResume?: () => Promise<void> },
+  ) {
     this.provider = provider;
     this.onTurn = onTurn;
+    this.persistent = options?.persistent ?? false;
+    this.beforeResume = options?.beforeResume;
   }
 
   async createSession(
     _config: AgentSessionConfig,
     _launch?: AgentLaunchContext,
   ): Promise<AgentSession> {
-    const session = new ScriptedSession(this.provider, this.onTurn);
+    const sessionIndex = this.sessions.length + 1;
+    const session = new ScriptedSession(this.provider, this.onTurn, {
+      sessionIndex,
+      persistenceHandle: this.persistent
+        ? { provider: this.provider, sessionId: `persisted-${this.provider}-1` }
+        : null,
+    });
     this.sessions.push(session);
     return session;
   }
 
-  async resumeSession(): Promise<AgentSession> {
-    throw new Error("resumeSession not implemented");
+  async resumeSession(handle: AgentPersistenceHandle): Promise<AgentSession> {
+    this.resumeCalls.push(handle);
+    if (this.beforeResume) {
+      await this.beforeResume();
+    }
+    const sessionIndex = this.sessions.length + 1;
+    const session = new ScriptedSession(this.provider, this.onTurn, {
+      sessionIndex,
+      persistenceHandle: handle,
+    });
+    this.sessions.push(session);
+    return session;
   }
 
   async listModels(): Promise<ProviderCatalog> {
@@ -191,6 +236,8 @@ async function collectTurnEvents(
 
 function createHarness(params: {
   provider?: AgentProvider;
+  persistent?: boolean;
+  beforeResume?: () => Promise<void>;
   onTurn: TurnHandler;
   beforeTurnFinish: (
     payload: PluginTurnFinishEvent,
@@ -199,7 +246,10 @@ function createHarness(params: {
 }) {
   const provider = params.provider ?? "cursor";
   const workdir = mkdtempSync(join(tmpdir(), "agent-turn-finish-hook-"));
-  const client = new ScriptedClient(provider, params.onTurn);
+  const client = new ScriptedClient(provider, params.onTurn, {
+    persistent: params.persistent,
+    beforeResume: params.beforeResume,
+  });
   const emittedHooks: Array<{ name: string; event: unknown }> = [];
   const manager = new AgentManager({
     clients: { [provider]: client } as Record<AgentProvider, AgentClient>,
@@ -657,5 +707,181 @@ describe("AgentManager agent.turn.finish.before", () => {
     const streamEvents = await streamPromise;
     expect(streamEvents.at(-1)).toMatchObject({ type: "turn_canceled", turnId: "provider-turn-1" });
     expect(client.sessions[0]!.startedTurns).toHaveLength(1);
+  });
+
+  test("reopens provider session in place when continue returns reloadSession: true without canceling outer turn", async () => {
+    const { workdir, client, manager } = createHarness({
+      provider: "antigravity",
+      persistent: true,
+      onTurn: ({ sessionIndex, turnId, emit }) => {
+        emit({ type: "turn_started", provider: "antigravity", turnId });
+        if (sessionIndex === 1) {
+          emit({
+            type: "timeline",
+            provider: "antigravity",
+            turnId,
+            item: {
+              type: "assistant_message",
+              text: "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n",
+            },
+          });
+          emit({ type: "turn_completed", provider: "antigravity", turnId });
+          return;
+        }
+        emit({
+          type: "timeline",
+          provider: "antigravity",
+          turnId,
+          item: { type: "assistant_message", text: "Recovered cleanly on fresh process." },
+        });
+        emit({ type: "turn_completed", provider: "antigravity", turnId });
+      },
+      beforeTurnFinish: async (payload) => {
+        if (payload.lastAssistantText?.includes("unknown model key MODEL_PLACEHOLDER_M535")) {
+          return {
+            action: "continue",
+            prompt: "Resume on fresh session.",
+            reloadSession: true,
+            statusLabel: "Reloading poisoned process (1/2)",
+          };
+        }
+        return { action: "finish" };
+      },
+    });
+
+    const agent = await manager.createAgent({ provider: "antigravity", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const streamEvents = await collectTurnEvents(manager.streamAgent(agent.id, "Do work"));
+
+    expect(streamEvents.at(-1)).toMatchObject({
+      type: "turn_completed",
+      turnId: "provider-turn-1",
+    });
+    expect(client.sessions).toHaveLength(2);
+    expect(client.sessions[0]!.closeCalls).toBe(1);
+    expect(client.sessions[0]!.startedTurns).toHaveLength(1);
+    expect(client.resumeCalls).toHaveLength(1);
+    expect(client.sessions[1]!.startedTurns).toHaveLength(1);
+    expect(client.sessions[1]!.startedTurns[0]!.prompt).toBe("Resume on fresh session.");
+
+    const page = await manager.fetchTimeline(agent.id, { direction: "tail", limit: 20 });
+    expect(
+      page.rows.some(
+        (row) =>
+          row.item.type === "assistant_message" &&
+          row.item.text === "Recovered cleanly on fresh process.",
+      ),
+    ).toBe(true);
+    const statusRow = page.rows.find(isTurnRetryStatusRow);
+    expect(statusRow?.item).toMatchObject({
+      type: "tool_call",
+      status: "completed",
+    });
+  });
+
+  test("reopens provider session in place when continuation startTurn throws StaleProviderSessionError", async () => {
+    let firstSession!: ScriptedSession;
+    const { workdir, client, manager } = createHarness({
+      provider: "antigravity",
+      persistent: true,
+      onTurn: ({ sessionIndex, turnId, emit }) => {
+        emit({ type: "turn_started", provider: "antigravity", turnId });
+        if (sessionIndex === 1) {
+          // Simulate provider retiring the poisoned child process right after ending the turn.
+          firstSession.stale = true;
+          emit({
+            type: "timeline",
+            provider: "antigravity",
+            turnId,
+            item: { type: "assistant_message", text: "Poisoned process ended turn." },
+          });
+          emit({ type: "turn_completed", provider: "antigravity", turnId });
+          return;
+        }
+        emit({
+          type: "timeline",
+          provider: "antigravity",
+          turnId,
+          item: { type: "assistant_message", text: "Recovered after stale session reopen." },
+        });
+        emit({ type: "turn_completed", provider: "antigravity", turnId });
+      },
+      beforeTurnFinish: async (payload) => {
+        if (payload.attempt === 0) {
+          return { action: "continue", prompt: "Continue after provider retired process." };
+        }
+        return { action: "finish" };
+      },
+    });
+
+    const agent = await manager.createAgent({ provider: "antigravity", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    firstSession = client.sessions[0]!;
+    const streamEvents = await collectTurnEvents(manager.streamAgent(agent.id, "Do work"));
+
+    expect(streamEvents.at(-1)).toMatchObject({
+      type: "turn_completed",
+      turnId: "provider-turn-1",
+    });
+    expect(client.sessions).toHaveLength(2);
+    expect(client.resumeCalls).toHaveLength(1);
+    expect(client.sessions[1]!.startedTurns).toHaveLength(1);
+  });
+
+  test("closes resumed session cleanly if turn is canceled while reloadSession is in flight", async () => {
+    let resumeEnteredResolve!: () => void;
+    const resumeEntered = new Promise<void>((resolve) => {
+      resumeEnteredResolve = resolve;
+    });
+    let releaseResume!: () => void;
+    const resumeGate = new Promise<void>((resolve) => {
+      releaseResume = resolve;
+    });
+
+    const { workdir, client, manager } = createHarness({
+      provider: "antigravity",
+      persistent: true,
+      beforeResume: async () => {
+        resumeEnteredResolve();
+        await resumeGate;
+      },
+      onTurn: ({ turnId, emit }) => {
+        emit({ type: "turn_started", provider: "antigravity", turnId });
+        emit({
+          type: "timeline",
+          provider: "antigravity",
+          turnId,
+          item: {
+            type: "assistant_message",
+            text: "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+          },
+        });
+        emit({ type: "turn_completed", provider: "antigravity", turnId });
+      },
+      beforeTurnFinish: async () => ({
+        action: "continue",
+        prompt: "Continue on fresh session.",
+        reloadSession: true,
+      }),
+    });
+
+    const agent = await manager.createAgent({ provider: "antigravity", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const streamPromise = collectTurnEvents(manager.streamAgent(agent.id, "Run task"));
+    await resumeEntered;
+
+    const cancelPromise = manager.cancelRun(agent.id);
+    releaseResume();
+    const cancelResult = await cancelPromise;
+    expect(cancelResult.status).toBe("settled");
+
+    const streamEvents = await streamPromise;
+    expect(streamEvents.at(-1)).toMatchObject({ type: "turn_canceled", turnId: "provider-turn-1" });
+    expect(client.sessions).toHaveLength(2);
+    expect(client.sessions[1]!.closeCalls).toBe(1);
+    expect(client.sessions[1]!.startedTurns).toHaveLength(0);
   });
 });

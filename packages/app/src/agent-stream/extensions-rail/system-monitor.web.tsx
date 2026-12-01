@@ -15,122 +15,14 @@ import type {
   DesktopSystemServiceStatus,
 } from "@/desktop/host";
 import { formatBytesCompact } from "./use-system-health";
-
-const STYLE_ELEMENT_ID = "paseo-extensions-rail-motion";
-
-const MOTION_CSS = `
-@keyframes paseo-rail-breathe {
-  0%, 100% { opacity: 0.92; transform: scale(1); }
-  50% { opacity: 0.52; transform: scale(0.88); }
-}
-@keyframes paseo-rail-ping {
-  0% { transform: scale(1); opacity: 0.72; }
-  75%, 100% { transform: scale(2.4); opacity: 0; }
-}
-@keyframes paseo-rail-shimmer {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(220%); }
-}
-@keyframes paseo-rail-fade-in {
-  from { opacity: 0; transform: translateY(3px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-.paseo-rail-panel {
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  animation: paseo-rail-fade-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  transition: border-color 180ms ease, box-shadow 180ms ease;
-}
-.paseo-rail-pill {
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  animation: paseo-rail-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, opacity 160ms ease;
-}
-.paseo-rail-pill:hover {
-  transform: translateY(-1px);
-  opacity: 1 !important;
-}
-.paseo-rail-meter-fill {
-  transition: width 600ms cubic-bezier(0.22, 1, 0.36, 1), background-color 320ms ease;
-  position: relative;
-  overflow: hidden;
-}
-.paseo-rail-meter-fill--hot::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: 45%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
-  animation: paseo-rail-shimmer 2.2s ease-in-out infinite;
-}
-.paseo-rail-dot-ok {
-  animation: paseo-rail-breathe 3.2s ease-in-out infinite;
-}
-.paseo-rail-dot-warn {
-  animation: paseo-rail-breathe 1.9s ease-in-out infinite;
-}
-.paseo-rail-dot-ring {
-  animation: paseo-rail-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
-}
-.paseo-rail-accordion {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition: grid-template-rows 210ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
-}
-.paseo-rail-accordion[data-open="true"] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-}
-.paseo-rail-accordion-inner {
-  overflow: hidden;
-  min-height: 0;
-}
-.paseo-rail-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.paseo-rail-chevron[data-open="true"] {
-  transform: rotate(90deg);
-}
-.paseo-rail-row-hover {
-  width: 100%;
-  box-sizing: border-box;
-  border-radius: 5px;
-  transition: background-color 140ms ease;
-}
-.paseo-rail-row-hover:hover {
-  background-color: rgba(128, 128, 128, 0.09);
-}
-.paseo-rail-tabular {
-  font-variant-numeric: tabular-nums;
-}
-@media (prefers-reduced-motion: reduce) {
-  .paseo-rail-panel,
-  .paseo-rail-pill,
-  .paseo-rail-dot-ok,
-  .paseo-rail-dot-warn,
-  .paseo-rail-dot-ring,
-  .paseo-rail-meter-fill--hot::after {
-    animation: none !important;
-  }
-  .paseo-rail-meter-fill,
-  .paseo-rail-accordion,
-  .paseo-rail-chevron {
-    transition: none !important;
-  }
-}
-`;
+import { RAIL_MOTION_CSS, RAIL_MOTION_STYLE_ELEMENT_ID } from "./rail-motion-styles";
 
 export function ensureRailMotionStyles(): void {
   if (typeof document === "undefined") return;
-  if (document.getElementById(STYLE_ELEMENT_ID)) return;
+  if (document.getElementById(RAIL_MOTION_STYLE_ELEMENT_ID)) return;
   const style = document.createElement("style");
-  style.id = STYLE_ELEMENT_ID;
-  style.textContent = MOTION_CSS;
+  style.id = RAIL_MOTION_STYLE_ELEMENT_ID;
+  style.textContent = RAIL_MOTION_CSS;
   document.head.appendChild(style);
 }
 
@@ -149,23 +41,25 @@ function getDiskTone(freeBytes: number, percent: number): MeterTone {
   return "calm";
 }
 
+function resolveStatusColor(
+  status: DesktopSystemServiceStatus,
+  colors: ReturnType<typeof useUnistyles>["theme"]["colors"],
+): string {
+  switch (status) {
+    case "ok":
+      return colors.statusSuccess;
+    case "warn":
+      return colors.statusWarning;
+    case "error":
+      return colors.statusDanger;
+    default:
+      return colors.borderAccent;
+  }
+}
+
 export function StatusDot({ status }: { status: DesktopSystemServiceStatus }) {
   const { theme } = useUnistyles();
-  const color =
-    status === "ok"
-      ? theme.colors.statusSuccess
-      : status === "warn"
-        ? theme.colors.statusWarning
-        : status === "error"
-          ? theme.colors.statusDanger
-          : theme.colors.borderAccent;
-
-  const dotClass =
-    status === "ok"
-      ? "paseo-rail-dot-ok"
-      : status === "warn"
-        ? "paseo-rail-dot-warn"
-        : undefined;
+  const color = resolveStatusColor(status, theme.colors);
 
   return (
     <span
@@ -181,18 +75,19 @@ export function StatusDot({ status }: { status: DesktopSystemServiceStatus }) {
     >
       {status === "error" ? (
         <span
-          className="paseo-rail-dot-ring"
+          aria-hidden="true"
           style={{
             position: "absolute",
-            width: 6,
-            height: 6,
+            width: 8,
+            height: 8,
             borderRadius: "9999px",
             backgroundColor: color,
+            opacity: 0.25,
           }}
         />
       ) : null}
       <span
-        className={dotClass}
+        className="paseo-rail-dot"
         style={{
           width: 5.5,
           height: 5.5,
@@ -296,11 +191,9 @@ const CpuSparkline = memo(function CpuSparkline({
 const AnimatedBar = memo(function AnimatedBar({
   percent,
   color,
-  hot,
 }: {
   percent: number;
   color: string;
-  hot: boolean;
 }) {
   const { theme } = useUnistyles();
   const clamped = Math.max(2, Math.min(100, percent));
@@ -316,7 +209,7 @@ const AnimatedBar = memo(function AnimatedBar({
       }}
     >
       <div
-        className={`paseo-rail-meter-fill${hot ? " paseo-rail-meter-fill--hot" : ""}`}
+        className="paseo-rail-meter-fill"
         style={{
           width: `${clamped}%`,
           height: "100%",
@@ -367,10 +260,7 @@ const ServiceTreeItem = memo(function ServiceTreeItem({
           </View>
           <View style={styles.serviceRight}>
             {node.summary ? (
-              <Text
-                style={[styles.serviceSummary, { color: summaryColor }]}
-                numberOfLines={1}
-              >
+              <Text style={[styles.serviceSummary, { color: summaryColor }]} numberOfLines={1}>
                 <span className="paseo-rail-tabular">{node.summary}</span>
               </Text>
             ) : node.status === "ok" ? (
@@ -429,10 +319,7 @@ const ServiceTreeItem = memo(function ServiceTreeItem({
                         backgroundColor: theme.colors.border,
                       }}
                     />
-                    <View
-                      style={styles.serviceChildRow}
-                      testID={`system-service-${child.id}`}
-                    >
+                    <View style={styles.serviceChildRow} testID={`system-service-${child.id}`}>
                       <View style={styles.serviceLeft}>
                         <StatusDot status={child.status} />
                         <Text style={styles.serviceChildName} numberOfLines={1}>
@@ -507,12 +394,7 @@ export const SystemMonitorSection = memo(function SystemMonitorSection({
             <View style={styles.sparklineSlot}>
               <CpuSparkline values={cpuHistory} color={toneColor(cpuTone)} />
             </View>
-            <Text
-              style={[
-                styles.metricValue,
-                cpuTone !== "calm" && { color: toneColor(cpuTone) },
-              ]}
-            >
+            <Text style={[styles.metricValue, cpuTone !== "calm" && { color: toneColor(cpuTone) }]}>
               <span className="paseo-rail-tabular">{snapshot.cpu.percent}%</span>
             </Text>
           </View>
@@ -525,17 +407,8 @@ export const SystemMonitorSection = memo(function SystemMonitorSection({
         >
           <View style={styles.metricRow} testID="system-metric-mem">
             <Text style={styles.metricLabel}>Mem</Text>
-            <AnimatedBar
-              percent={snapshot.memory.percent}
-              color={toneColor(memTone)}
-              hot={memTone !== "calm"}
-            />
-            <Text
-              style={[
-                styles.metricValue,
-                memTone !== "calm" && { color: toneColor(memTone) },
-              ]}
-            >
+            <AnimatedBar percent={snapshot.memory.percent} color={toneColor(memTone)} />
+            <Text style={[styles.metricValue, memTone !== "calm" && { color: toneColor(memTone) }]}>
               <span className="paseo-rail-tabular">{snapshot.memory.percent}%</span>
             </Text>
           </View>
@@ -549,16 +422,9 @@ export const SystemMonitorSection = memo(function SystemMonitorSection({
           >
             <View style={styles.metricRow} testID="system-metric-disk">
               <Text style={styles.metricLabel}>Disk</Text>
-              <AnimatedBar
-                percent={snapshot.disk.percent}
-                color={toneColor(diskTone)}
-                hot={diskTone !== "calm"}
-              />
+              <AnimatedBar percent={snapshot.disk.percent} color={toneColor(diskTone)} />
               <Text
-                style={[
-                  styles.metricValue,
-                  diskTone !== "calm" && { color: toneColor(diskTone) },
-                ]}
+                style={[styles.metricValue, diskTone !== "calm" && { color: toneColor(diskTone) }]}
               >
                 <span className="paseo-rail-tabular">
                   {formatBytesCompact(snapshot.disk.freeBytes)}

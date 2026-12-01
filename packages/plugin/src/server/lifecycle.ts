@@ -211,6 +211,11 @@ export type PluginTurnFinishDecision =
       delayMs?: number;
       /** Optional status text shown in the timeline while retrying/continuing. */
       statusLabel?: string;
+      /**
+       * Optional: close the current provider session and resume it in a fresh provider process
+       * from persistence before sending the continuation prompt, preserving the outer turn.
+       */
+      reloadSession?: boolean;
     }
   | {
       action: "fail";

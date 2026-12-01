@@ -32,17 +32,17 @@ import {
   installCli,
   uninstallCli,
 } from "../integrations/cli-install/index.js";
-import {
-  openLocalTransportSession,
-  sendLocalTransportMessage,
-  closeLocalTransportSession,
-} from "./local-transport.js";
 import { createNodeEntrypointInvocation, resolveDaemonRunnerEntrypoint } from "./runtime-paths.js";
 import {
   ExternalCliCommandError,
   runExternalCliJsonCommand,
   runExternalCliTextCommand,
 } from "./cli/external.js";
+import {
+  createPerfSlowTraceWriter,
+  parsePerfTraceRecord,
+  type PerfSlowTraceWriter,
+} from "../diagnostics/perf-trace-log.js";
 import {
   createDesktopSettingsCommandHandlers,
   type DesktopCommandHandler,
@@ -498,9 +498,25 @@ async function resolveRequestedReleaseChannel(
 // IPC registration
 // ---------------------------------------------------------------------------
 
+let perfSlowTraceWriter: PerfSlowTraceWriter | null = null;
+
+function getPerfSlowTraceWriter(): PerfSlowTraceWriter {
+  const logPath = path.join(getPaseoHome(), "logs", "perf-slow-traces.jsonl");
+  if (!perfSlowTraceWriter || perfSlowTraceWriter.logPath !== logPath) {
+    perfSlowTraceWriter = createPerfSlowTraceWriter({ logPath });
+  }
+  return perfSlowTraceWriter;
+}
+
 export function createDaemonCommandHandlers(): Record<string, DesktopCommandHandler> {
   return {
     ...createDesktopSettingsCommandHandlers({ settingsStore: getDesktopSettingsStore() }),
+    perf_record_slow_trace: async (args) => {
+      const record = parsePerfTraceRecord(args?.record);
+      if (!record) return { recorded: false };
+      const recorded = await getPerfSlowTraceWriter().writeIfSlow(record);
+      return { recorded };
+    },
     desktop_get_runtime_info: () => ({
       appVersion: resolveDesktopAppVersion(),
       runningUnderARM64Translation: isRunningUnderARM64Translation(),
@@ -536,19 +552,6 @@ export function createDaemonCommandHandlers(): Record<string, DesktopCommandHand
     read_file_base64: (args) => readManagedFileBase64(args ?? {}),
     delete_attachment_file: (args) => deleteManagedAttachmentFile(args ?? {}),
     garbage_collect_attachment_files: (args) => garbageCollectManagedAttachmentFiles(args ?? {}),
-    open_local_daemon_transport: async (args) => await openLocalTransportSession(args),
-    send_local_daemon_transport_message: async (args) => {
-      await sendLocalTransportMessage(
-        args as { sessionId: string; text?: string; binaryBase64?: string },
-      );
-    },
-    close_local_daemon_transport: (args) => {
-      const sessionId =
-        typeof args === "object" && args !== null && "sessionId" in args
-          ? (args as { sessionId: string }).sessionId
-          : "";
-      if (sessionId) closeLocalTransportSession(sessionId);
-    },
     check_app_update: async (args) => {
       const currentVersion = resolveDesktopAppVersion();
       const releaseChannel = await resolveRequestedReleaseChannel(args);

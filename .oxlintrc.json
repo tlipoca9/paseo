@@ -126,6 +126,8 @@
               ],
               // Provider child process: Pi loads this extension outside the daemon; it reads child-agent status there.
               "server/agent/providers/pi/extensions/pi-subagents/index.ts": ["readFileSync"],
+              // Startup dictionary load: reads the bundled 64 KiB Zstd dictionary asset once and memoizes it.
+              "server/agent/timeline/internal/blob-dictionary.ts": ["readFileSync"],
               // Startup/shutdown only: remove stale Unix listening sockets before bind and during disposal.
               "server/bootstrap.ts": ["existsSync", "unlinkSync"],
               // Startup configuration resolution: detect the bundled app distribution before the daemon listens.

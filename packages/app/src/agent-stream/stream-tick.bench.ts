@@ -1,4 +1,8 @@
 import { bench, describe } from "vitest";
+import {
+  BinaryStreamMuxOpcode,
+  encodeBinaryStreamFrame,
+} from "@getpaseo/protocol/binary-frames/stream-mux";
 import type { StreamItem, ToolCallItem } from "@/types/stream";
 import {
   prepareToolCallHistory,
@@ -8,13 +12,16 @@ import { findMountedWindowStart, getMountedRecentStreamItems } from "./history-w
 import { layoutStream } from "./layout";
 import { buildAgentStreamRenderModel } from "./model";
 import { resolveStreamRenderStrategy } from "./strategy-resolver";
+import { createStreamWorkerPipeline } from "./worker/stream-worker-core";
 
 // One coalesced delta replaces the stream head. This is the pure work AgentStreamView
 // does per delta on a long timeline, without React:
 //   npx vitest bench --project unit src/agent-stream/stream-tick.bench.ts
 
 const TIMELINE_ITEMS = 2_000;
+const EXTENDED_TIMELINE_ITEMS = 10_000;
 const TICKS = 200;
+const HIGH_THROUGHPUT_FRAMES = 120; // 1s at 120Hz (~8-9 tokens/frame -> 1,000 token/s)
 
 function timestamp(seed: number): Date {
   return new Date(1_700_000_000_000 + seed * 1000);
@@ -115,6 +122,41 @@ function runTicks(input: { tail: StreamItem[]; historyStart: number; heads: Stre
   }
 }
 
+function buildBinaryStreamFrames(frames: number, tokensPerFrame: number): Uint8Array[][] {
+  const batches: Uint8Array[][] = [];
+  let seq = 1;
+  for (let frame = 0; frame < frames; frame += 1) {
+    const batch: Uint8Array[] = [];
+    for (let t = 0; t < tokensPerFrame; t += 1) {
+      const text = t === tokensPerFrame - 1 && frame % 4 === 3 ? "token.\n\n" : "token ";
+      batch.push(
+        encodeBinaryStreamFrame({
+          opcode: BinaryStreamMuxOpcode.AgentStream,
+          channelId: 1,
+          seq,
+          message: {
+            type: "agent_stream",
+            payload: {
+              agentId: "bench-agent",
+              seq,
+              epoch: "bench-epoch",
+              timestamp: new Date(1_700_000_000_000 + seq * 10).toISOString(),
+              event: {
+                type: "timeline",
+                provider: "claude",
+                item: { type: "assistant_message", text },
+              },
+            },
+          },
+        }),
+      );
+      seq += 1;
+    }
+    batches.push(batch);
+  }
+  return batches;
+}
+
 const tail = buildTimeline(TIMELINE_ITEMS);
 const heads = buildHeads(tail, TICKS);
 const defaultWindowStart = findMountedWindowStart({
@@ -122,11 +164,71 @@ const defaultWindowStart = findMountedWindowStart({
   minMountedCount: getMountedRecentStreamItems(),
 });
 
+const extendedTail = buildTimeline(EXTENDED_TIMELINE_ITEMS);
+const extendedDefaultWindowStart = findMountedWindowStart({
+  items: extendedTail,
+  minMountedCount: getMountedRecentStreamItems(),
+});
+const binaryFrameBatches = buildBinaryStreamFrames(HIGH_THROUGHPUT_FRAMES, 9);
+
 describe(`${TICKS} streamed deltas over a ${TIMELINE_ITEMS}-item timeline`, () => {
   bench("default mounted window (recent items only)", () => {
     runTicks({ tail, historyStart: defaultWindowStart, heads });
   });
   bench("history fully revealed (scrolled to top)", () => {
     runTicks({ tail, historyStart: 0, heads });
+  });
+});
+
+describe(`10,000-item timeline + 1,000 token/s StreamWorkerPipeline (${HIGH_THROUGHPUT_FRAMES} frames)`, () => {
+  bench("worker binary unpack + incremental Markdown AST + 10k timeline layout", () => {
+    const pipeline = createStreamWorkerPipeline();
+    pipeline.syncAgentBaseline("bench-agent", {
+      currentTail: extendedTail,
+      currentHead: [],
+      currentCursor: undefined,
+      hasAuthoritativeBaseline: true,
+      isDetached: false,
+    });
+    const strategy = resolveStreamRenderStrategy({ platform: "web", isMobileBreakpoint: false });
+    const prepared = prepareToolCallHistory("overview", extendedTail);
+    const boundaryId = extendedTail[extendedDefaultWindowStart]?.id ?? null;
+    const activeTurnStartedAt = extendedTail.at(-1)?.timestamp ?? null;
+
+    for (const batch of binaryFrameBatches) {
+      for (const frame of batch) {
+        pipeline.ingestWireFrame(frame);
+      }
+      const drained = pipeline.drainFrame();
+      const patch = drained.patches[0];
+      if (!patch) continue;
+      const projected = projectToolCallDetailLevel({
+        level: "overview",
+        tail: patch.result.tail,
+        head: patch.result.head,
+        preparedHistory: prepared,
+        isTurnActive: true,
+      });
+      const boundaryIndex = boundaryId
+        ? projected.tail.findIndex((item) => item.id === boundaryId)
+        : -1;
+      const model = buildAgentStreamRenderModel({
+        isTurnActive: true,
+        activeTurnStartedAt,
+        tail: projected.tail,
+        head: projected.head,
+        platform: "web",
+        isMobileBreakpoint: false,
+        historyStart: boundaryIndex >= 0 ? boundaryIndex : extendedDefaultWindowStart,
+      });
+      layoutStream({
+        strategy,
+        isTurnActive: true,
+        history: model.history,
+        liveHead: model.segments.liveHead,
+        timingByItemId: model.turnTiming.byItemId,
+      });
+    }
+    pipeline.dispose();
   });
 });

@@ -1,0 +1,58 @@
+{
+  "name": "@getpaseo/native-engine",
+  "version": "0.18.2",
+  "description": "Native Rust N-API workspace engine for Paseo (FSEvents, gix/imara-diff, syntect)",
+  "license": "Apache-2.0",
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "type": "module",
+  "main": "./dist/workspace-engine.js",
+  "types": "./dist/workspace-engine.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/workspace-engine.d.ts",
+      "source": "./src/workspace-engine.ts",
+      "default": "./dist/workspace-engine.js"
+    },
+    "./loader": {
+      "types": "./dist/loader.d.ts",
+      "source": "./src/loader.ts",
+      "default": "./dist/loader.js"
+    },
+    "./errors": {
+      "types": "./dist/errors.d.ts",
+      "source": "./src/errors.ts",
+      "default": "./dist/errors.js"
+    },
+    "./highlight": {
+      "types": "./dist/highlight.d.ts",
+      "source": "./src/highlight.ts",
+      "default": "./dist/highlight.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "source": "./src/types.ts",
+      "default": "./dist/types.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "clean": "node ../../scripts/clean-package-dist.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "build": "npm run build:native && tsc -p tsconfig.json --incremental false",
+    "build:clean": "npm run clean && npm run build",
+    "prepack": "npm run build:clean",
+    "test": "vitest run",
+    "test:rust": "cargo test --manifest-path rust/Cargo.toml",
+    "typecheck": "tsgo --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.16.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.6"
+  }
+}

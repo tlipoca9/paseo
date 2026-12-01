@@ -1,7 +1,8 @@
+import { types } from "node:util";
 import type { PluginSubscriptionContract } from "@getpaseo/plugin";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/index";
+import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/plugin";
 import type { PluginProcessMessage, PluginProcessRequest } from "./plugin-process-protocol.js";
 
 export type PluginSubscriptionHandler = (
@@ -97,7 +98,7 @@ export class PluginSubscriptionHandlers {
     }
     this.channel.send({ type: "result", requestId, output: null });
     acknowledge();
-    if (result instanceof Promise)
+    if (isPromiseLike(result))
       result.then(
         () => this.close(subscriptionId),
         (error: unknown) => this.close(subscriptionId, describeError(error)),
@@ -127,6 +128,14 @@ export class PluginSubscriptionHandlers {
   }
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof Reflect.get(value, "then") === "function"
+  );
+}
+
 function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return error instanceof Error || types.isNativeError(error) ? error.message : String(error);
 }

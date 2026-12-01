@@ -169,6 +169,50 @@ function describeSignIn(env: Readonly<Record<string, string>>): string {
     : "SSH session: no\nSign-in: can differ from agy over SSH";
 }
 
+const ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN =
+  /\b(?:failed to construct executor|generating and executing)\b[\s\S]{0,160}\bunknown model key\s+MODEL_PLACEHOLDER_[A-Z0-9_]+\s*:\s*model not found\b/i;
+const ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX =
+  /^(?:⚠\s*)?(?:failed to construct executor\b|generating and executing\b)/i;
+const ANTIGRAVITY_TRAILING_WARNING_PREFIX = /^⚠\s*/;
+
+/**
+ * Matches long-lived `agy acp` processes whose in-memory model catalog lost a placeholder key
+ * (`MODEL_PLACEHOLDER_...`). Only standalone notices or trailing `⚠` warning lines match on
+ * completed turns so prose and fenced code blocks quoting the message do not retire a healthy process.
+ */
+export function isAntigravityModelNotFoundTurn(turn: {
+  state: "completed" | "failed";
+  lastAssistantText: string | null;
+  error?: { message: string };
+}): boolean {
+  if (turn.state === "failed") {
+    return (
+      typeof turn.error?.message === "string" &&
+      ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(turn.error.message)
+    );
+  }
+  const text = turn.lastAssistantText?.trim();
+  if (!text) return false;
+  if (
+    text.length <= 400 &&
+    ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX.test(text) &&
+    ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(text)
+  ) {
+    return true;
+  }
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lastLine = lines[lines.length - 1];
+  return Boolean(
+    lastLine &&
+    lastLine.length <= 400 &&
+    ANTIGRAVITY_TRAILING_WARNING_PREFIX.test(lastLine) &&
+    ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(lastLine),
+  );
+}
+
 export function createAntigravityProvider(): ProviderRegistration {
   const provider = runAcpProvider({
     id: "antigravity",
@@ -207,6 +251,7 @@ export function createAntigravityProvider(): ProviderRegistration {
         nativeMode: "default",
         default: true,
       },
+      retireProcessAfterTurn: isAntigravityModelNotFoundTurn,
     },
     transformers: [antigravity],
   });

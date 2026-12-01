@@ -101,6 +101,25 @@ describe("desktop packaging", () => {
     );
   });
 
+  it("unpacks native-engine .node binaries and excludes Rust build directories from app.asar", () => {
+    const config = readFileSync(join(packageRoot, "electron-builder.yml"), "utf8");
+    const asarUnpackSection = config.match(/^asarUnpack:\n(?:[ \t].*\n|\n)*/m)?.[0] ?? "";
+
+    expect(asarUnpackSection).toContain(
+      "node_modules/@getpaseo/native-engine/dist/native/**/*.node",
+    );
+    expect(config).toContain("!node_modules/@getpaseo/native-engine/rust/**");
+  });
+
+  it("unpacks the shared plugin host bundle outside app.asar for pure system Node execution", () => {
+    const config = readFileSync(join(packageRoot, "electron-builder.yml"), "utf8");
+    const asarUnpackSection = config.match(/^asarUnpack:\n(?:[ \t].*\n|\n)*/m)?.[0] ?? "";
+
+    expect(asarUnpackSection).toContain(
+      "node_modules/@getpaseo/server/dist/server/plugin-shared-host/**/*",
+    );
+  });
+
   it("excludes package debug/source files from the packaged app", () => {
     const config = readFileSync(join(packageRoot, "electron-builder.yml"), "utf8");
 

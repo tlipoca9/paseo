@@ -12,7 +12,6 @@ import { inheritLoginShellEnv } from "./login-shell-env.js";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { pathToFileURL } from "node:url";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
@@ -24,16 +23,17 @@ import {
   Menu,
   ipcMain,
   nativeImage,
-  net,
   protocol,
   screen,
   session,
   shell,
   webContents,
 } from "electron";
+import { createAppProtocolHandler } from "./protocol/app-protocol.js";
 import { registerDaemonManager } from "./daemon/daemon-manager.js";
 import { parsePassthroughCliArgsFromArgv, runPassthroughCli } from "./daemon/cli/passthrough.js";
-import { closeAllTransportSessions } from "./daemon/local-transport.js";
+import { closeAllTransportSessions, detachLocalTransportWindow } from "./daemon/local-transport.js";
+import { registerLocalTransportPortIpc } from "./daemon/local-transport-ipc.js";
 import {
   applyDesktopWindowChromeMode,
   registerWindowManager,
@@ -48,6 +48,7 @@ import {
   buildStandardContextMenuItems,
 } from "./window/window-manager.js";
 import { setupDarwinCompositorWatchdog } from "./window/compositor-watchdog/index.js";
+import { setupWindowLifecycleEvents } from "./window/lifecycle.js";
 import { reloadWhenRendererExits } from "./window/renderer-recovery.js";
 import { showWindowWhenReady } from "./window/show-when-ready.js";
 import { resolveDesktopWindowChromeMode, windowChromeModeArgument } from "./window/chrome.js";
@@ -151,6 +152,15 @@ const bootstrapComplete = new Promise<void>((resolve) => {
 let bootstrapIsComplete = false;
 
 app.setName(APP_NAME);
+{
+  const existingJsFlags = app.commandLine.getSwitchValue("js-flags").trim();
+  if (!existingJsFlags.includes("--optimize-for-size")) {
+    app.commandLine.appendSwitch(
+      "js-flags",
+      existingJsFlags ? `${existingJsFlags} --optimize-for-size` : "--optimize-for-size",
+    );
+  }
+}
 log.info("[desktop] app startup", {
   version: app.getVersion(),
   platform: process.platform,
@@ -623,7 +633,13 @@ ipcMain.handle("paseo:system:get-health", async () => {
 protocol.registerSchemesAsPrivileged([
   {
     scheme: APP_SCHEME,
-    privileges: { standard: true, secure: true, supportFetchAPI: true },
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      codeCache: true,
+    },
   },
 ]);
 
@@ -792,11 +808,19 @@ async function createWindow(
   mainWindow.webContents.on("did-start-navigation", (_event, _url, isSameDocument, isMainFrame) => {
     if (isMainFrame && !isSameDocument) {
       agentNavigationInbox.windowLoading(webContentsId);
+      detachLocalTransportWindow(webContentsId, "window_reloaded");
     }
+  });
+  mainWindow.webContents.on("render-process-gone", () => {
+    detachLocalTransportWindow(webContentsId, "window_closed");
+  });
+  mainWindow.webContents.once("destroyed", () => {
+    detachLocalTransportWindow(webContentsId, "window_closed");
   });
   mainWindow.on("closed", () => {
     options.onClosed?.(webContentsId);
     agentNavigationInbox.removeWindow(webContentsId);
+    detachLocalTransportWindow(webContentsId, "window_closed");
     unregisterPaseoBrowserHost(webContentsId);
     browserKeyboard.detachHost(webContentsId);
   });
@@ -812,6 +836,7 @@ async function createWindow(
   setupDarwinCompositorWatchdog(mainWindow);
   reloadWhenRendererExits(mainWindow);
   setupWindowResizeEvents(mainWindow);
+  setupWindowLifecycleEvents(mainWindow);
   if (windowStateStore) {
     setupWindowStatePersistence(mainWindow, windowStateStore);
   }
@@ -1016,31 +1041,13 @@ async function bootstrap(): Promise<void> {
   void startAppUpdatePacing();
 
   const appDistDir = getAppDistDir();
-  protocol.handle(APP_SCHEME, (request) => {
-    const { pathname, search, hash } = new URL(request.url);
-    const decodedPath = decodeURIComponent(pathname);
-
-    // Chromium can occasionally request the exported entrypoint directly.
-    // Canonicalize it back to the route URL so Expo Router sees `/`, not `/index.html`.
-    if (decodedPath.endsWith("/index.html")) {
-      const normalizedPath = decodedPath.slice(0, -"/index.html".length) || "/";
-      return Response.redirect(`${APP_SCHEME}://app${normalizedPath}${search}${hash}`, 307);
-    }
-
-    const filePath = path.join(appDistDir, decodedPath);
-    const relativePath = path.relative(appDistDir, filePath);
-
-    if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
-      return new Response("Not found", { status: 404 });
-    }
-
-    // SPA fallback: serve index.html for routes without a file extension
-    if (!relativePath || !path.extname(relativePath)) {
-      return net.fetch(pathToFileURL(path.join(appDistDir, "index.html")).toString());
-    }
-
-    return net.fetch(pathToFileURL(filePath).toString());
-  });
+  protocol.handle(
+    APP_SCHEME,
+    createAppProtocolHandler({
+      scheme: APP_SCHEME,
+      appDistDir,
+    }),
+  );
 
   await applyAppIcon();
   setupApplicationMenu({
@@ -1052,6 +1059,7 @@ async function bootstrap(): Promise<void> {
   });
   ensureNotificationCenterRegistration();
   registerDaemonManager();
+  registerLocalTransportPortIpc();
   registerWindowManager({ mode: DESKTOP_WINDOW_CHROME_MODE });
   registerDialogHandlers();
   registerNotificationHandlers();

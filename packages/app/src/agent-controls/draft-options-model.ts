@@ -51,6 +51,19 @@ export interface DraftOptionsModel {
   applyResolved: (resolved: ResolvedDraftOptions) => void;
 }
 
+function areShallowOptionsEqual(left: ProviderOptions, right: ProviderOptions): boolean {
+  if (left === right) return true;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key) || !Object.is(left[key], right[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function openDraftOptions(input: {
   provider: string | null;
   seed?: ProviderOptions;
@@ -104,7 +117,12 @@ export function openDraftOptions(input: {
         resolved: current.provider === profile.provider ? current.resolved : null,
         drawn: current.provider === profile.provider ? current.drawn : new Set(),
       })),
-    setRemembered: (remembered) => publish((current) => ({ ...current, remembered })),
+    setRemembered: (remembered) =>
+      publish((current) =>
+        areShallowOptionsEqual(current.remembered, remembered)
+          ? current
+          : { ...current, remembered },
+      ),
     setOption: (key, value) => {
       if (input.currentProvider) observeProvider(input.currentProvider());
       publish((current) =>

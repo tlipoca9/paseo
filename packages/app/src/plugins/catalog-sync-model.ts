@@ -13,7 +13,8 @@ interface CatalogSyncInput {
   registry: Pick<
     PluginRegistry,
     "installCatalog" | "getSnapshot" | "removeHost" | "setCatalogStatus"
-  >;
+  > &
+    Partial<Pick<PluginRegistry, "prepareEvaluator">>;
   onCatalogChanged?: () => void;
 }
 
@@ -48,7 +49,18 @@ export function syncPluginCatalog({
       registry.setCatalogStatus(serverId, "loading");
       return client
         .getPluginCatalog()
-        .then((catalog) => {
+        .then(async (catalog) => {
+          if (cancelled) {
+            return undefined;
+          }
+          if (
+            registry.prepareEvaluator &&
+            catalog.some(
+              (entry) => typeof entry.clientBundle === "string" && entry.clientBundle.length > 0,
+            )
+          ) {
+            await registry.prepareEvaluator();
+          }
           if (!cancelled) {
             registry.installCatalog(serverId, catalog, { ...installationOptions, replacePluginId });
             registry.setCatalogStatus(serverId, "ready");

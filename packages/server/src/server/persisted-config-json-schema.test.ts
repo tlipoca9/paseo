@@ -24,6 +24,11 @@ test("editors accept the daemon's browser, profile, plugin and metadata configur
     pluginsEnabled: true,
     plugins: {},
     agents: {
+      idleRuntimeCleanupTimeoutMs: 600_000,
+      warmPool: {
+        enabled: true,
+        providers: ["cursor", "codex"],
+      },
       metadataGeneration: {
         providers: [{ provider: "claude", model: "claude-opus-5" }],
         instructions: "Write in Simplified Chinese. Do not use em dashes.",
@@ -74,6 +79,9 @@ test.each([
   { plugins: [] },
   { agents: { metadataGeneration: { providers: [{ provider: "" }] } } },
   { agents: { metadataGeneration: { instructions: 42 } } },
+  { agents: { idleRuntimeCleanupTimeoutMs: 0 } },
+  { agents: { warmPool: { enabled: "yes" } } },
+  { agents: { warmPool: { providers: [""] } } },
   { unknownSetting: true },
 ])("editors still reject invalid configuration: %j", (config) => {
   expect(PersistedConfigSchema.safeParse(config).success).toBe(false);

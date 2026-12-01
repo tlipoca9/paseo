@@ -8,10 +8,43 @@ const nodeRequire = createRequire(import.meta.url);
 
 export type PluginImportKind = ImportKind | "type-reference";
 
-interface ModuleImport {
+export interface ModuleImport {
   specifier: string;
   kind: PluginImportKind;
   typeOnly: boolean;
+}
+
+export interface ModuleImportAnalysis {
+  imports: ModuleImport[];
+  hasNativeAddonCall: boolean;
+}
+
+function isProcessExpression(ts: typeof import("typescript"), node: Node): boolean {
+  if (ts.isIdentifier(node) && node.text === "process") return true;
+  if (ts.isPropertyAccessExpression(node) && node.name.text === "process") {
+    return (
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "globalThis" || node.expression.text === "global")
+    );
+  }
+  return false;
+}
+
+function isProcessDlopenAccess(ts: typeof import("typescript"), node: Node): boolean {
+  return (
+    ts.isPropertyAccessExpression(node) &&
+    node.name.text === "dlopen" &&
+    isProcessExpression(ts, node.expression)
+  );
+}
+
+function endsWithNativeAddonTemplate(
+  ts: typeof import("typescript"),
+  node: Node | undefined,
+): boolean {
+  if (!node || !ts.isTemplateExpression(node)) return false;
+  const tail = node.templateSpans.at(-1)?.literal.text ?? "";
+  return /\.node$/i.test(tail);
 }
 
 // Keep the TypeScript compiler off daemon startup. esbuild erases these edges, so
@@ -19,6 +52,7 @@ interface ModuleImport {
 export function createPluginImportReader(directory: string) {
   const ts = nodeRequire("typescript") as typeof import("typescript");
   const configFile = ts.findConfigFile(directory, ts.sys.fileExists);
+  const canonicalConfigFile = configFile ? realpathSync.native(configFile) : null;
   const config = configFile
     ? ts.getParsedCommandLineOfConfigFile(
         configFile,
@@ -39,6 +73,7 @@ export function createPluginImportReader(directory: string) {
   };
   const cache = ts.createModuleResolutionCache(directory, (file) => file, options);
   return {
+    configFile: canonicalConfigFile,
     resolve(specifier: string, importer: string, kind: PluginImportKind): string | undefined {
       const resolved =
         kind === "type-reference"
@@ -55,7 +90,7 @@ export function createPluginImportReader(directory: string) {
             ).resolvedModule?.resolvedFileName;
       return resolved ? realpathSync.native(resolved) : undefined;
     },
-    read(file: string): ModuleImport[] {
+    read(file: string): ModuleImportAnalysis {
       const source = ts.createSourceFile(
         file,
         readFileSync(file, "utf8"),
@@ -63,6 +98,7 @@ export function createPluginImportReader(directory: string) {
         true,
       );
       const imports: ModuleImport[] = [];
+      let hasNativeAddonCall = false;
       function add(
         node: Node | undefined,
         typeOnly: boolean,
@@ -74,6 +110,12 @@ export function createPluginImportReader(directory: string) {
             kind,
             typeOnly: source.isDeclarationFile || typeOnly,
           });
+        } else if (
+          !source.isDeclarationFile &&
+          !typeOnly &&
+          endsWithNativeAddonTemplate(ts, node)
+        ) {
+          hasNativeAddonCall = true;
         }
       }
       function onlyTypeBindings(
@@ -102,10 +144,13 @@ export function createPluginImportReader(directory: string) {
         ) {
           add(node.moduleReference.expression, node.isTypeOnly, "require-call");
         } else if (ts.isCallExpression(node)) {
-          if (node.expression.kind === ts.SyntaxKind.ImportKeyword)
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
             add(node.arguments[0], false, "dynamic-import");
-          else if (ts.isIdentifier(node.expression) && node.expression.text === "require")
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
             add(node.arguments[0], false, "require-call");
+          }
+        } else if (!source.isDeclarationFile && isProcessDlopenAccess(ts, node)) {
+          hasNativeAddonCall = true;
         }
         ts.forEachChild(node, visit);
       }
@@ -120,7 +165,7 @@ export function createPluginImportReader(directory: string) {
       for (const reference of source.typeReferenceDirectives) {
         imports.push({ specifier: reference.fileName, kind: "type-reference", typeOnly: true });
       }
-      return imports;
+      return { imports, hasNativeAddonCall };
     },
   };
 }

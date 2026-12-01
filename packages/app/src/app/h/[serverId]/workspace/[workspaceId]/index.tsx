@@ -12,7 +12,9 @@ import { useHasHydratedWorkspaces, useWorkspaceExists } from "@/stores/session-s
 import { useDirectoryDemand } from "@/hooks/use-directory-demand";
 import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { WorkspaceScreen } from "@/screens/workspace/workspace-screen";
-import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { useModifiedWorkspaceKeys } from "@/panels/panel-instance-attributes";
+import { findPaneById, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { workspaceUiSnapshotStore } from "@/screens/workspace/workspace-ui-snapshot-store";
 import {
   areRetainedWorkspaceSelectionListsEqual,
   areWorkspaceSelectionsEqual,
@@ -146,12 +148,40 @@ function HostWorkspaceRouteContent() {
   return <WorkspaceDeck />;
 }
 
+function saveEvictedWorkspaceFocusSnapshot(selection: ActiveWorkspaceSelection): void {
+  const selectionKey = getWorkspaceSelectionKey(selection);
+  const layout = useWorkspaceLayoutStore.getState().layoutByWorkspace[selectionKey];
+  if (!layout) {
+    return;
+  }
+  const focusedPane = findPaneById(layout.root, layout.focusedPaneId);
+  workspaceUiSnapshotStore.update(selectionKey, (current) => ({
+    ...current,
+    focusedPaneId: layout.focusedPaneId,
+    focusedTabId: focusedPane?.focusedTabId ?? current.focusedTabId,
+  }));
+}
+
+function captureEvictedWorkspaceSnapshots(
+  previousEntries: RetainedWorkspaceSelection[],
+  nextEntries: RetainedWorkspaceSelection[],
+): void {
+  const nextKeys = new Set(nextEntries.map((entry) => getWorkspaceSelectionKey(entry.selection)));
+  for (const entry of previousEntries) {
+    if (!nextKeys.has(getWorkspaceSelectionKey(entry.selection))) {
+      saveEvictedWorkspaceFocusSnapshot(entry.selection);
+    }
+  }
+}
+
 function WorkspaceDeck() {
   const activeSelection = useActiveWorkspaceSelection();
+  const modifiedWorkspaceKeys = useModifiedWorkspaceKeys();
   const [retainedSelections, setRetainedSelections] = useState<RetainedWorkspaceSelection[]>(() =>
     activeSelection ? [{ selection: activeSelection, inactiveSince: null }] : [],
   );
   const unmountWorkspaceSelection = useCallback((selection: ActiveWorkspaceSelection) => {
+    workspaceUiSnapshotStore.delete(getWorkspaceSelectionKey(selection));
     setRetainedSelections((current) =>
       current.filter((entry) => !areWorkspaceSelectionsEqual(entry.selection, selection)),
     );
@@ -165,8 +195,9 @@ function WorkspaceDeck() {
         activeSelection,
         now: reconciliationNow,
         maxMountedWorkspaces: resolveWorkspaceDeckRetentionLimit({ isNative }),
+        protectedWorkspaceKeys: modifiedWorkspaceKeys,
       }),
-    [activeSelection, reconciliationNow, retainedSelections],
+    [activeSelection, modifiedWorkspaceKeys, reconciliationNow, retainedSelections],
   );
   const renderedSelections = useMemo(
     () =>
@@ -182,6 +213,7 @@ function WorkspaceDeck() {
 
   useLayoutEffect(() => {
     if (!areRetainedWorkspaceSelectionListsEqual(retainedSelections, nextRetainedSelections)) {
+      captureEvictedWorkspaceSnapshots(retainedSelections, nextRetainedSelections);
       setRetainedSelections(nextRetainedSelections);
     }
   }, [nextRetainedSelections, retainedSelections]);
@@ -191,22 +223,26 @@ function WorkspaceDeck() {
       entries: nextRetainedSelections,
       activeSelection,
       now: reconciliationNow,
+      protectedWorkspaceKeys: modifiedWorkspaceKeys,
     });
     if (expirationDelay === null) {
       return;
     }
     const timeout = setTimeout(() => {
-      setRetainedSelections((current) =>
-        reconcileRetainedWorkspaceSelections({
+      setRetainedSelections((current) => {
+        const reconciled = reconcileRetainedWorkspaceSelections({
           currentEntries: current,
           activeSelection,
           now: Date.now(),
           maxMountedWorkspaces: resolveWorkspaceDeckRetentionLimit({ isNative }),
-        }),
-      );
+          protectedWorkspaceKeys: modifiedWorkspaceKeys,
+        });
+        captureEvictedWorkspaceSnapshots(current, reconciled);
+        return reconciled;
+      });
     }, expirationDelay + 1);
     return () => clearTimeout(timeout);
-  }, [activeSelection, nextRetainedSelections, reconciliationNow]);
+  }, [activeSelection, modifiedWorkspaceKeys, nextRetainedSelections, reconciliationNow]);
 
   return (
     <RenderProfile id="WorkspaceDeck">

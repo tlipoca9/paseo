@@ -235,7 +235,7 @@ export class CodexAppServerClient {
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly logger: Logger,
-    private readonly getTraceContext: () => CodexAppServerTraceContext = () => ({}),
+    private getTraceContext: () => CodexAppServerTraceContext = () => ({}),
   ) {
     // Split only on LF: U+2028/U+2029 are valid raw characters inside Codex JSON.
     const reader = new ProviderLineReader(
@@ -288,7 +288,20 @@ export class CodexAppServerClient {
     child.on("close", reportExit);
   }
 
-  setUnexpectedTerminationHandler(handler: UnexpectedTerminationHandler): void {
+  setTraceContextProvider(provider: () => CodexAppServerTraceContext): void {
+    this.getTraceContext = provider;
+  }
+
+  isAlive(): boolean {
+    return (
+      !this.disposed &&
+      this.child.exitCode === null &&
+      this.child.signalCode === null &&
+      !this.child.killed
+    );
+  }
+
+  setUnexpectedTerminationHandler(handler: UnexpectedTerminationHandler | null): void {
     this.unexpectedTerminationHandler = handler;
   }
 

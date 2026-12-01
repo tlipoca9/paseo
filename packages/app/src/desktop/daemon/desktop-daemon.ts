@@ -79,15 +79,8 @@ export interface OpenLocalTransportSessionInput {
   target: DesktopDaemonTransportTarget;
 }
 
-interface LocalTransportEventPayload {
-  sessionId: string;
-  kind: "open" | "message" | "close" | "error";
-  text?: string | null;
-  binaryBase64?: string | null;
-  code?: number | null;
-  reason?: string | null;
-  error?: string | null;
-}
+const LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE = "paseo:local-transport:port";
+const LOCAL_TRANSPORT_PORT_REQUEST_TIMEOUT_MS = 10_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -254,53 +247,62 @@ export async function getCliDaemonStatus(): Promise<string> {
   return raw;
 }
 
-export type LocalTransportEventUnlisten = () => void;
-export type LocalTransportEventHandler = (payload: LocalTransportEventPayload) => void;
+export interface RequestDesktopLocalTransportPortOptions {
+  readonly portId?: string;
+  readonly timeoutMs?: number;
+}
 
-export async function listenToLocalTransportEvents(
-  handler: LocalTransportEventHandler,
-): Promise<LocalTransportEventUnlisten> {
-  const listen = getDesktopHost()?.events?.on;
-  if (typeof listen !== "function") {
-    throw new Error("Desktop events API is unavailable.");
+export function requestDesktopLocalTransportPort(
+  options?: RequestDesktopLocalTransportPortOptions,
+): Promise<MessagePort> {
+  const requestPort = getDesktopHost()?.localTransport?.requestPort;
+  if (typeof requestPort !== "function") {
+    return Promise.reject(new Error("Desktop local transport MessagePort API is unavailable."));
   }
-  const unlisten = await listen("local-daemon-transport-event", (payload: unknown) => {
-    if (!isRecord(payload)) {
-      return;
-    }
-    handler({
-      sessionId: toStringOrNull(payload.sessionId) ?? "",
-      kind: (toStringOrNull(payload.kind) ?? "error") as LocalTransportEventPayload["kind"],
-      text: toStringOrNull(payload.text),
-      binaryBase64: toStringOrNull(payload.binaryBase64),
-      code: toNumberOrNull(payload.code),
-      reason: toStringOrNull(payload.reason),
-      error: toStringOrNull(payload.error),
-    });
+  if (typeof window === "undefined") {
+    return Promise.reject(
+      new Error("Window MessagePort handoff is unavailable outside a browser."),
+    );
+  }
+
+  const requestId = globalThis.crypto.randomUUID();
+  const portId = options?.portId ?? "primary";
+  const timeoutMs = options?.timeoutMs ?? LOCAL_TRANSPORT_PORT_REQUEST_TIMEOUT_MS;
+
+  return new Promise<MessagePort>((resolve, reject) => {
+    const cleanup = () => {
+      window.removeEventListener("message", handleMessage);
+      clearTimeout(timer);
+    };
+
+    const handleMessage = (event: MessageEvent<unknown>) => {
+      if (event.source !== window || !isRecord(event.data)) {
+        return;
+      }
+      if (
+        event.data.type !== LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE ||
+        event.data.requestId !== requestId
+      ) {
+        return;
+      }
+      const port = event.ports[0];
+      if (!port) {
+        cleanup();
+        reject(new Error("Desktop local transport did not transfer a MessagePort."));
+        return;
+      }
+      cleanup();
+      resolve(port);
+    };
+
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for desktop local transport MessagePort."));
+    }, timeoutMs);
+
+    window.addEventListener("message", handleMessage);
+    requestPort({ requestId, portId });
   });
-  return typeof unlisten === "function" ? unlisten : () => {};
-}
-
-export async function openLocalTransportSession(
-  input: OpenLocalTransportSessionInput,
-): Promise<void> {
-  await invokeDesktopCommand("open_local_daemon_transport", input);
-}
-
-export async function sendLocalTransportMessage(input: {
-  sessionId: string;
-  text?: string;
-  binaryBase64?: string;
-}): Promise<void> {
-  await invokeDesktopCommand("send_local_daemon_transport_message", {
-    sessionId: input.sessionId,
-    ...(input.text ? { text: input.text } : {}),
-    ...(input.binaryBase64 ? { binaryBase64: input.binaryBase64 } : {}),
-  });
-}
-
-export async function closeLocalTransportSession(sessionId: string): Promise<void> {
-  await invokeDesktopCommand("close_local_daemon_transport", { sessionId });
 }
 
 // ---------------------------------------------------------------------------

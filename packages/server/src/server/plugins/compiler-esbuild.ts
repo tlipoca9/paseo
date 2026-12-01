@@ -4,6 +4,14 @@ import path from "node:path";
 import { PLUGIN_SDK_SPECIFIERS } from "./plugin-sdk-specifiers.js";
 const nodeRequire = createRequire(import.meta.url);
 export const SERVER_HOST_MODULES = [...PLUGIN_SDK_SPECIFIERS, "zod"];
+export const CLIENT_HOST_MODULES = [
+  ...PLUGIN_SDK_SPECIFIERS,
+  "@tanstack/react-query",
+  "react",
+  "react/jsx-runtime",
+  "react-native",
+  "zod",
+];
 const ESBUILD_BINARY_PATH = "ESBUILD_BINARY_PATH";
 
 // esbuild resolves its own platform binary via require.resolve() the first time its

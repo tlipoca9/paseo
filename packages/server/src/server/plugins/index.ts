@@ -22,6 +22,8 @@ import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
 import type { DaemonConfigStore } from "../daemon-config-store.js";
 import { type ManagedPluginCandidate, ManagedPluginSources } from "./managed-source.js";
 import { readPluginManifest } from "./manifest.js";
+import type { ContentAddressedCompileCache } from "./compile-cache.js";
+import type { CircuitBreakerStore } from "./execution-tier.js";
 import { expandTilde } from "../../utils/path.js";
 import { runPluginBuild } from "./preparation.js";
 import { PluginRuntime, type PluginWorktreeManagerRuntime } from "./runtime.js";
@@ -41,6 +43,11 @@ import {
   type UsageObservation,
   UsageSourceRegistry,
 } from "./usage-sources/index.js";
+import {
+  UsageCacheDaemon,
+  createFileUsageCacheStore,
+  createInMemoryUsageCacheStore,
+} from "./usage-sources/cache-daemon.js";
 import type { UsageReportEntry } from "@getpaseo/protocol/messages";
 
 const BUILTIN_PROVIDER_ID_SET: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
@@ -82,14 +89,20 @@ interface PluginRuntimePort {
   startBuiltinPlugin?(plugin: BuiltinPlugin): Promise<void>;
   stopPluginById(pluginId: string): Promise<boolean>;
   stopAll(): Promise<void>;
+  resetPluginCircuitBreaker?(pluginId: string): boolean;
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void;
 }
 
 interface PluginServiceDependencies {
   usageAgents?: AgentUsageLookup;
+  usageCachePath?: string;
   tunnelManager?: TunnelManager;
   settingsDirectory?: string;
+  compileCacheDirectory?: string;
+  compileCache?: ContentAddressedCompileCache;
+  circuitBreakerPath?: string;
+  circuitBreakerStore?: CircuitBreakerStore;
   runtime?: PluginRuntimePort;
   managedSources?: ManagedPluginSources;
   builtinPlugins?: BuiltinPluginLoader;
@@ -119,6 +132,9 @@ export class PluginService {
   private readonly listeners = new Set<(pluginId: string) => void>();
   private readonly providers = new Map<string, ProviderRegistration>();
   private readonly usageSources: UsageSourceRegistry;
+  private readonly usageCacheDaemon: UsageCacheDaemon;
+  private unsubscribeUsageConfig: (() => void) | null = null;
+  private unsubscribeUsageProviders: (() => void) | null = null;
   private readonly usageSourceIdsByPlugin = new Map<string, string[]>();
   private readonly tunnelManager: TunnelManager | null;
   private readonly tunnelProviderIdsByPlugin = new Map<string, string[]>();
@@ -146,11 +162,24 @@ export class PluginService {
       this.logger,
       dependencies.usageAgents,
     );
+    this.usageCacheDaemon = new UsageCacheDaemon({
+      registry: this.usageSources,
+      agents: dependencies.usageAgents,
+      store: dependencies.usageCachePath
+        ? createFileUsageCacheStore(dependencies.usageCachePath, this.logger)
+        : createInMemoryUsageCacheStore(),
+      isEnabled: () => this.configStore.get().usage?.enabled !== false,
+      logger: this.logger,
+    });
     this.tunnelManager = dependencies.tunnelManager ?? null;
     this.runtime =
       dependencies.runtime ??
       new PluginRuntime(logger, daemonVersion, {
         settingsDirectory: dependencies.settingsDirectory,
+        compileCacheDirectory: dependencies.compileCacheDirectory,
+        compileCache: dependencies.compileCache,
+        circuitBreakerPath: dependencies.circuitBreakerPath,
+        circuitBreakerStore: dependencies.circuitBreakerStore,
         onSettingsChanged: (pluginId, settingsId) => {
           for (const listener of this.settingsListeners) listener(pluginId, settingsId);
         },
@@ -159,6 +188,14 @@ export class PluginService {
             this.logger.warn(
               { err: error, pluginId },
               "Failed to synchronize plugin tunnel providers",
+            );
+          });
+        },
+        onRegistrationsChanged: (pluginId) => {
+          void this.syncActivatedRegistrations(pluginId).catch((error) => {
+            this.logger.warn(
+              { err: error, pluginId },
+              "Failed to synchronize activated plugin registrations",
             );
           });
         },
@@ -292,15 +329,19 @@ export class PluginService {
   }
 
   listUsageReports(options?: ListUsageReportsOptions) {
-    return this.usageSources.listReports(options);
+    return this.usageCacheDaemon.listReports(options);
   }
 
   listLegacyUsage() {
-    return this.usageSources.listLegacyUsage();
+    return this.usageCacheDaemon.listLegacyUsage();
   }
 
   subscribeUsageReports(listener: (entry: UsageReportEntry) => void): () => void {
-    return this.usageSources.subscribe(listener);
+    return this.usageCacheDaemon.subscribe(listener);
+  }
+
+  invalidateUsageCache(): void {
+    this.usageCacheDaemon.invalidate();
   }
 
   /** Merges usage an agent observed into its account's report; see UsageSourceRegistry. */
@@ -346,6 +387,13 @@ export class PluginService {
     }
     this.configStore.onFieldChange("pluginsEnabled", (value) => {
       this.handleGlobalSwitch(value === true);
+    });
+    this.usageCacheDaemon.start();
+    this.unsubscribeUsageConfig = this.configStore.onFieldChange("usage.enabled", () => {
+      this.usageCacheDaemon.setEnabled(this.configStore.get().usage?.enabled !== false);
+    });
+    this.unsubscribeUsageProviders = this.configStore.onFieldChange("providers", () => {
+      this.usageCacheDaemon.invalidate();
     });
   }
 
@@ -581,6 +629,7 @@ export class PluginService {
         throw new Error("Plugins are globally disabled");
       }
       this.errors.delete(pluginId);
+      this.runtime.resetPluginCircuitBreaker?.(pluginId);
       await this.restart(async () => {
         await this.stopPlugin(pluginId);
         await this.startExplicit(pluginId, source.path);
@@ -640,6 +689,7 @@ export class PluginService {
     await this.enqueue(async () => {
       await stopping;
       this.runtime.clearLogs(pluginId);
+      this.runtime.resetPluginCircuitBreaker?.(pluginId);
       this.errors.delete(pluginId);
       this.notify(pluginId);
       await this.managedSources?.remove(pluginId);
@@ -759,6 +809,11 @@ export class PluginService {
   }
 
   private async stopAll(): Promise<void> {
+    this.unsubscribeUsageConfig?.();
+    this.unsubscribeUsageConfig = null;
+    this.unsubscribeUsageProviders?.();
+    this.unsubscribeUsageProviders = null;
+    await this.usageCacheDaemon.close();
     for (const pluginId of this.providerIdsByPlugin.keys()) {
       this.removeProviderRegistrations(pluginId);
     }
@@ -815,6 +870,16 @@ export class PluginService {
     if (registered.length > 0) {
       this.tunnelProviderIdsByPlugin.set(pluginId, registered);
     }
+  }
+
+  private async syncActivatedRegistrations(pluginId: string): Promise<void> {
+    const source = this.configStore.get().plugins?.[pluginId];
+    if (!source) return;
+    this.removeProviderRegistrations(pluginId);
+    this.removeUsageSources(pluginId);
+    await this.publishProviderRegistrations(pluginId, source.path);
+    this.publishUsageSources(pluginId);
+    await this.syncTunnelProviders(pluginId);
   }
 
   private async syncTunnelProviders(pluginId: string): Promise<void> {
@@ -894,11 +959,16 @@ export class PluginService {
       throw error;
     }
     this.usageSourceIdsByPlugin.set(pluginId, registered);
+    if (registered.length > 0) {
+      this.usageCacheDaemon.onSourceRegistered();
+    }
   }
 
   private removeUsageSources(pluginId: string): void {
-    for (const id of this.usageSourceIdsByPlugin.get(pluginId) ?? [])
+    for (const id of this.usageSourceIdsByPlugin.get(pluginId) ?? []) {
       this.usageSources.unregister(id);
+      this.usageCacheDaemon.onSourceUnregistered(id);
+    }
     this.usageSourceIdsByPlugin.delete(pluginId);
   }
 
@@ -1056,6 +1126,7 @@ export class PluginService {
     const isRunning = this.runtime.catalog().some((plugin) => plugin.id === pluginId);
     const shouldActivate =
       current.enabled !== false && this.configStore.get().pluginsEnabled === true;
+    this.runtime.resetPluginCircuitBreaker?.(pluginId);
     if (shouldActivate) {
       await this.restart(async () => {
         if (isRunning) await this.stopPlugin(pluginId);

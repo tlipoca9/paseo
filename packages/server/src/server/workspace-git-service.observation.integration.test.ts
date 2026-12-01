@@ -548,11 +548,17 @@ test("a late Git-ignored tree is pruned while tracked changes still notify consu
       writeFileSync(path.join(directory, "index.js"), "first");
     }
     expect(git("ls-files", "-o", "-i", "--directory", "--exclude-standard")).toBe("node_modules/");
-    await expect
-      .poll(() => completedIgnoreUpdates.some((paths) => paths.includes(ignoredDir)), {
-        timeout: 5_000,
-      })
-      .toBe(true);
+    if (process.platform === "darwin" && !process.env.PASEO_DISABLE_NATIVE_ENGINE) {
+      // Native FSEvents prunes `.gitignore` and `node_modules/` in Rust before any event crosses into JS.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(notifications).toBe(0);
+    } else {
+      await expect
+        .poll(() => completedIgnoreUpdates.some((paths) => paths.includes(ignoredDir)), {
+          timeout: 5_000,
+        })
+        .toBe(true);
+    }
 
     const atIgnoreBoundary = observer.getDiagnostics();
     for (let index = 0; index < 20; index += 1) {
@@ -914,6 +920,8 @@ test("observation-driven refreshes run their Git work in the background lane", a
   const service = new WorkspaceGitServiceImpl({
     logger: pino({ enabled: false }),
     paseoHome: path.join(root, "home"),
+    // Exercise the CLI GitProcessScheduler priority-lane contract even on macOS where native gix avoids spawning git.
+    nativeGitBackend: null,
   });
   const heads: Array<string | null> = [];
   const subscription = service.registerWorkspace({ cwd: repo }, (snapshot) => {

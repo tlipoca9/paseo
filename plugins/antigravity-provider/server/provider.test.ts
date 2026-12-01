@@ -3,7 +3,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
-import { createAntigravityProvider } from "./provider.js";
+import { createAntigravityProvider, isAntigravityModelNotFoundTurn } from "./provider.js";
 
 const directories: string[] = [];
 
@@ -1225,4 +1225,177 @@ it("advertises form elicitation and bridges Antigravity ask_question into a ques
   } finally {
     await connection.close();
   }
+});
+
+describe("antigravity stale model catalog retirement", () => {
+  it("matches standalone/trailing warning lines and failed turns, while ignoring quoted prose", () => {
+    expect(
+      isAntigravityModelNotFoundTurn({
+        state: "completed",
+        lastAssistantText:
+          "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n",
+      }),
+    ).toBe(true);
+    expect(
+      isAntigravityModelNotFoundTurn({
+        state: "completed",
+        lastAssistantText:
+          "Investigated step 1.\n\n⚠ generating and executing failed: unknown model key MODEL_PLACEHOLDER_M999: model not found",
+      }),
+    ).toBe(true);
+    expect(
+      isAntigravityModelNotFoundTurn({
+        state: "failed",
+        lastAssistantText: null,
+        error: {
+          message:
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isAntigravityModelNotFoundTurn({
+        state: "completed",
+        lastAssistantText:
+          "The log printed `⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found` earlier.",
+      }),
+    ).toBe(false);
+    expect(
+      isAntigravityModelNotFoundTurn({
+        state: "completed",
+        lastAssistantText: [
+          "Snippet:",
+          "```",
+          "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+          "```",
+        ].join("\n"),
+      }),
+    ).toBe(false);
+  });
+
+  it("silently retires the poisoned agy acp process after completing a model-not-found turn", async () => {
+    const { directory, launch } = await launchAgent(`
+      const { appendFileSync } = require("node:fs");
+      const readline = require("node:readline");
+      const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+      process.on("SIGTERM", () => {
+        appendFileSync(process.env.CAPTURE, JSON.stringify({ event: "sigterm" }) + "\\n");
+        process.exit(0);
+      });
+      readline.createInterface({ input: process.stdin }).on("line", (line) => {
+        if (!line.trim()) return;
+        const message = JSON.parse(line);
+        if (message.method === "initialize") {
+          send({
+            id: message.id,
+            result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+          });
+          return;
+        }
+        if (message.method === "session/new") {
+          send({
+            id: message.id,
+            result: {
+              sessionId: "agy-poisoned-1",
+              modes: {
+                currentModeId: "default",
+                availableModes: [{ id: "default", name: "Default" }],
+              },
+              configOptions: [],
+            },
+          });
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "agy-poisoned-1",
+              update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+            },
+          });
+          return;
+        }
+        if (message.method === "session/prompt") {
+          const text = message.params?.prompt?.[0]?.text ?? "";
+          const reply = text.includes("poison")
+            ? "\\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\\n"
+            : "Healthy response.";
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "agy-poisoned-1",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: reply },
+              },
+            },
+          });
+          send({ id: message.id, result: { stopReason: "end_turn" } });
+          return;
+        }
+        if (message.method === "session/close") send({ id: message.id, result: {} });
+      });
+    `);
+
+    const connection = await createAntigravityProvider().connect({
+      launch,
+      versions: [1],
+      capabilities: ["prompt.message", "permission", "session.configure"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    const findEvent = (type: ProviderEvent["type"]) => events.find((event) => event.type === type);
+    const findCompletedTurn = (turnId: string) =>
+      events.find(
+        (event) =>
+          event.type === "session.turn" && event.turnId === turnId && event.state === "completed",
+      );
+    try {
+      await connection.send({
+        type: "session.open",
+        requestId: "open",
+        sessionId: "test",
+        history: "skip",
+        config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: true },
+      });
+      await expect.poll(() => findEvent("session.ready")).toBeDefined();
+      // Healthy turn keeps the session open.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "test",
+        prompt: {
+          clientMessageId: "healthy-turn",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Hello" }] },
+        },
+      });
+      await expect.poll(() => findCompletedTurn("acp:healthy-turn")).toBeDefined();
+      expect(findEvent("session.closed")).toBeUndefined();
+
+      // Poisoned model-not-found turn emits session.turn(completed) then silent session.closed.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "test",
+        prompt: {
+          clientMessageId: "poisoned-turn",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "trigger poison" }] },
+        },
+      });
+      await expect
+        .poll(() => findEvent("session.closed"))
+        .toEqual({ type: "session.closed", sessionId: "test" });
+
+      const turnIndex = events.findIndex(
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:poisoned-turn" &&
+          event.state === "completed",
+      );
+      const closedIndex = events.findIndex((event) => event.type === "session.closed");
+      expect(turnIndex).toBeGreaterThan(-1);
+      expect(closedIndex).toBeGreaterThan(turnIndex);
+      expect(events.some((event) => event.type === "session.runtime_failed")).toBe(false);
+    } finally {
+      await connection.close();
+    }
+  });
 });

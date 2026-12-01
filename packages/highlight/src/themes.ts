@@ -1,6 +1,8 @@
 import { darkHighlightColors, lightHighlightColors } from "./colors.js";
 import type { HighlightStyle } from "./types.js";
 
+export { darkHighlightColors, lightHighlightColors };
+
 // Syntax-highlighting themes are chosen independently of the app's light/dark
 // theme. The ONLY coupling is the light/dark axis: a theme that ships both
 // variants uses its light palette on a light app and its dark palette on a dark

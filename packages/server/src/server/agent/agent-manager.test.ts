@@ -43,6 +43,7 @@ import { createAgentMessageDelivery } from "./agent-messages/index.js";
 import { AgentTurnBusyError, sendPreparedPromptToAgent, startAgentRun } from "./agent-prompt.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import { ensureAgentLoaded, ensureUnarchivedAgentLoaded } from "./agent-loading.js";
+import { ProviderCatalogCache } from "./provider-catalog-cache.js";
 import type { StoredAgentRecord } from "./agent-storage.js";
 import type {
   AgentClient,
@@ -3272,6 +3273,100 @@ test("listDraftControls reports the Fast selection a fresh Cursor draft opens wi
   ).resolves.toEqual({ controls, options: { fast: "false" } });
 });
 
+test("listDraftCommands and listDraftControls serve cached snapshots under 1ms, cap cold probes, and invalidate on registry change", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-swr-catalog-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const catalogCache = new ProviderCatalogCache(
+    join(workdir, "cache", "provider-catalogs.json"),
+    logger,
+    { coldProbeTimeoutMs: 25 },
+  );
+  const sampleCommand: AgentSlashCommand = {
+    name: "plan",
+    description: "Plan work",
+    argumentHint: "",
+    kind: "command",
+  };
+  const sampleControl = createControl({ key: "fast", label: "Fast" });
+  let commandCalls = 0;
+  let controlCalls = 0;
+  let hangCommands = false;
+  let releaseHungCommands: (() => void) | null = null;
+
+  class SwrCatalogClient extends TestAgentClient {
+    async listCommands(): Promise<AgentSlashCommand[]> {
+      commandCalls += 1;
+      if (hangCommands) {
+        await new Promise<void>((resolve) => {
+          releaseHungCommands = resolve;
+        });
+      }
+      return [sampleCommand];
+    }
+
+    async listControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
+      controlCalls += 1;
+      return { controls: [sampleControl], options: config.providerOptions ?? {} };
+    }
+  }
+
+  const client = new SwrCatalogClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    catalogCache,
+    logger,
+  });
+
+  try {
+    const config: AgentSessionConfig = { provider: "codex", cwd: workdir, model: "gpt-5.4" };
+    expect(await manager.listDraftCommands(config)).toEqual([sampleCommand]);
+    expect(await manager.listDraftControls(config)).toEqual({
+      controls: [sampleControl],
+      options: {},
+    });
+    expect(commandCalls).toBe(1);
+    expect(controlCalls).toBe(1);
+
+    // Warm reads return in < 1ms without probing again.
+    const startCmd = performance.now();
+    expect(await manager.listDraftCommands(config)).toEqual([sampleCommand]);
+    expect(performance.now() - startCmd).toBeLessThan(1);
+
+    const startCtrl = performance.now();
+    expect(await manager.listDraftControls(config)).toEqual({
+      controls: [sampleControl],
+      options: {},
+    });
+    expect(performance.now() - startCtrl).toBeLessThan(1);
+    expect(commandCalls).toBe(1);
+    expect(controlCalls).toBe(1);
+
+    // Provider registry update invalidates cached commands/controls for the provider.
+    manager.updateProviderRegistry({
+      providerDefinitions: {},
+      clients: { codex: client },
+    });
+
+    // Cold probe capped at coldProbeTimeoutMs returns [] without blocking, then warms cache once done.
+    hangCommands = true;
+    const coldTimedOut = await manager.listDraftCommands(config);
+    expect(coldTimedOut).toEqual([]);
+    expect(commandCalls).toBe(2);
+
+    releaseHungCommands?.();
+    await catalogCache.waitForRevalidations();
+    expect(await manager.listDraftCommands(config)).toEqual([sampleCommand]);
+    expect(commandCalls).toBe(2);
+  } finally {
+    releaseHungCommands?.();
+    await catalogCache.waitForRevalidations();
+    await catalogCache.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("createAgent injects daemon append system prompt at runtime only", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
   const storagePath = join(workdir, "agents");
@@ -3538,7 +3633,7 @@ test("opening during reload waits for the replacement", async () => {
   }
 });
 
-test("clearing attention during reload waits for the replacement", async () => {
+test("clearing attention during reload completes immediately and preserves cleared state after reload", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-reload-clear-attention-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
   const client = new HeldReloadCloseClient();
@@ -3548,22 +3643,192 @@ test("clearing attention during reload waits for the replacement", async () => {
       workspaceId: undefined,
     });
     await manager.markAgentUnread(created.id);
+    const updatedAtBeforeClear = (await storage.get(created.id))?.updatedAt;
+    expect(updatedAtBeforeClear).toEqual(expect.any(String));
+
     const reloading = manager.reloadAgentSession(created.id);
     await client.waitForCloseToStart();
+
     let cleared = false;
     const clearing = manager.clearAgentAttention(created.id).then(() => {
       cleared = true;
       return true;
     });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(cleared).toBe(false);
-    client.finishClosing();
-    await Promise.all([reloading, clearing]);
+    await clearing;
+    expect(cleared).toBe(true);
     expect(manager.getAgent(created.id)?.attention.requiresAttention).toBe(false);
     expect((await storage.get(created.id))?.requiresAttention).toBe(false);
+    expect((await storage.get(created.id))?.updatedAt).toBe(updatedAtBeforeClear);
+
+    client.finishClosing();
+    const replacement = await reloading;
+    expect(replacement.attention.requiresAttention).toBe(false);
+    expect(manager.getAgent(created.id)?.attention.requiresAttention).toBe(false);
+    expect((await storage.get(created.id))?.requiresAttention).toBe(false);
+    expect((await storage.get(created.id))?.updatedAt).toBe(updatedAtBeforeClear);
     await manager.closeAgent(created.id);
   } finally {
     client.finishClosing();
+    await manager.flush().catch(() => undefined);
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("clearing attention during a slow resume completes immediately and survives resume completion", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-resume-concurrent-clear-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  let resumeStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    resumeStarted = resolve;
+  });
+  let releaseResume!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseResume = resolve;
+  });
+  class HeldResumeClient extends TestAgentClient {
+    override async resumeSession(
+      handle: AgentPersistenceHandle,
+      overrides?: Partial<AgentSessionConfig>,
+    ): Promise<AgentSession> {
+      resumeStarted();
+      await gate;
+      return await super.resumeSession(handle, overrides);
+    }
+  }
+  const client = new HeldResumeClient();
+  const manager = new AgentManager({ clients: { codex: client }, registry: storage, logger });
+  try {
+    const created = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const handle = manager.getAgent(created.id)!.persistence!;
+    await manager.closeAgent(created.id);
+    await manager.markAgentUnread(created.id);
+    const updatedAtBeforeClear = (await storage.get(created.id))?.updatedAt;
+    expect(updatedAtBeforeClear).toEqual(expect.any(String));
+
+    const resuming = manager.resumeAgentFromPersistence(handle, { cwd: workdir }, created.id);
+    await started;
+
+    const clearStart = performance.now();
+    await manager.clearAgentAttention(created.id);
+    const clearElapsedMs = performance.now() - clearStart;
+    expect(clearElapsedMs).toBeLessThan(50);
+    expect((await storage.get(created.id))?.requiresAttention).toBe(false);
+    expect((await storage.get(created.id))?.updatedAt).toBe(updatedAtBeforeClear);
+
+    releaseResume();
+    const resumed = await resuming;
+    expect(resumed.attention.requiresAttention).toBe(false);
+    expect(manager.getAgent(created.id)?.attention.requiresAttention).toBe(false);
+    expect((await storage.get(created.id))?.requiresAttention).toBe(false);
+    expect((await storage.get(created.id))?.updatedAt).toBe(updatedAtBeforeClear);
+    await manager.closeAgent(created.id);
+  } finally {
+    releaseResume?.();
+    await manager.flush().catch(() => undefined);
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("clearAgentAttention on stored agents preserves updatedAt, is idempotent on archived agents, and finishes under 1ms p95", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-stored-clear-attention-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+  });
+  try {
+    const agentIds: string[] = [];
+    const expectedUpdatedAt = new Map<string, string>();
+    for (let i = 0; i < 20; i++) {
+      const created = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+      });
+      await manager.closeAgent(created.id);
+      await manager.markAgentUnread(created.id);
+      const record = await storage.get(created.id);
+      if (!record) throw new Error("expected stored record");
+      agentIds.push(created.id);
+      expectedUpdatedAt.set(created.id, record.updatedAt);
+    }
+
+    const archived = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    await manager.archiveAgent(archived.id);
+    const archivedRecord = await storage.get(archived.id);
+    if (!archivedRecord) throw new Error("expected archived record");
+    await storage.upsert({
+      ...archivedRecord,
+      requiresAttention: true,
+      attentionReason: "finished",
+      attentionTimestamp: archivedRecord.updatedAt,
+    });
+
+    const emitted: Array<{ id: string; requiresAttention: boolean; updatedAt: string }> = [];
+    const unsubscribe = manager.subscribe(
+      (event) => {
+        if (event.type === "agent_state") {
+          emitted.push({
+            id: event.agent.id,
+            requiresAttention: event.agent.attention.requiresAttention,
+            updatedAt: event.agent.updatedAt.toISOString(),
+          });
+        }
+      },
+      { replayState: false },
+    );
+
+    const durationsMs: number[] = [];
+    try {
+      for (const id of agentIds) {
+        const start = performance.now();
+        await manager.clearAgentAttention(id);
+        durationsMs.push(performance.now() - start);
+      }
+      // Second clear on an already-read agent and clear on archived agent are idempotent no-ops.
+      await manager.clearAgentAttention(agentIds[0]!);
+      await manager.clearAgentAttention(archived.id);
+    } finally {
+      unsubscribe();
+    }
+
+    expect(emitted).toHaveLength(agentIds.length);
+    for (const id of agentIds) {
+      const expected = expectedUpdatedAt.get(id)!;
+      const stored = await storage.get(id);
+      expect(stored?.requiresAttention).toBe(false);
+      expect(stored?.attentionReason).toBeNull();
+      expect(stored?.attentionTimestamp).toBeNull();
+      expect(stored?.updatedAt).toBe(expected);
+      expect(emitted.find((item) => item.id === id)).toEqual({
+        id,
+        requiresAttention: false,
+        updatedAt: expected,
+      });
+    }
+    expect((await storage.get(archived.id))?.requiresAttention).toBe(true);
+    expect((await storage.get(archived.id))?.updatedAt).toBe(archivedRecord.updatedAt);
+
+    // Disk durability after flush.
+    await manager.flush();
+    await storage.flush();
+    const reloadedStorage = new AgentStorage(join(workdir, "agents"), logger);
+    for (const id of agentIds) {
+      const persisted = await reloadedStorage.get(id);
+      expect(persisted?.requiresAttention).toBe(false);
+      expect(persisted?.updatedAt).toBe(expectedUpdatedAt.get(id));
+    }
+
+    const sorted = [...durationsMs].sort((a, b) => a - b);
+    const p95 = sorted[Math.floor(sorted.length * 0.95)]!;
+    expect(p95).toBeLessThan(1);
+  } finally {
+    await manager.flush().catch(() => undefined);
     await storage.flush();
     rmSync(workdir, { recursive: true, force: true });
   }
@@ -16007,6 +16272,55 @@ test("an out-of-band command racing idle cleanup waits for the resumed runtime",
   expect(await command).toEqual({ disposition: "out_of_band" });
   expect(h.commands).toEqual(["/maintenance"]);
   expect(h.prompts).toEqual([]);
+});
+
+test("idle cleanup after 10 minutes preserves persistence, attention, and updatedAt across dehydration and reload", async () => {
+  const h = idleCleanupHarness();
+  const agent = await h.create();
+  h.probes[0] = async () => true;
+  await h.manager.runAgent(agent.id, "finish work");
+  await h.manager.flush();
+  await h.storage.flush();
+
+  const beforeDehydration = h.manager.getAgent(agent.id);
+  if (!beforeDehydration) throw new Error("expected live agent before dehydration");
+  const expectedPersistence = beforeDehydration.persistence;
+  const expectedUpdatedAt = beforeDehydration.updatedAt.toISOString();
+  const expectedAttention = { ...beforeDehydration.attention };
+  expect(expectedPersistence?.sessionId).toBeTruthy();
+  expect(expectedAttention.requiresAttention).toBe(true);
+  expect(expectedAttention.attentionReason).toBe("finished");
+
+  const baseTime = Math.max(beforeDehydration.updatedAt.getTime(), Date.now());
+  expect((await h.sweep({ now: new Date(baseTime + 9 * 60_000) })).collected).toEqual([]);
+  expect(h.manager.getAgent(agent.id)).not.toBeNull();
+
+  // Re-read candidate clock (openedAt is stamped on first getRuntimeCleanupCandidates call).
+  const candidateClock = Math.max(
+    beforeDehydration.updatedAt.getTime(),
+    h.manager.getRuntimeCleanupCandidates()[0]?.lastActivityAt ?? baseTime,
+  );
+  const swept = await h.sweep({ now: new Date(candidateClock + 10 * 60_000) });
+  expect(swept.collected).toHaveLength(1);
+  expect(h.manager.getAgent(agent.id)).toBeNull();
+  await h.manager.flush();
+  await h.storage.flush();
+
+  const stored = await h.storage.get(agent.id);
+  expect(stored?.persistence).toEqual(expectedPersistence);
+  expect(stored?.requiresAttention).toBe(true);
+  expect(stored?.attentionReason).toBe("finished");
+  expect(stored?.updatedAt).toBe(expectedUpdatedAt);
+
+  const resumed = await ensureAgentLoaded(agent.id, {
+    agentManager: h.manager,
+    agentStorage: h.storage,
+    logger,
+  });
+  expect(resumed.persistence).toEqual(expectedPersistence);
+  expect(resumed.attention.requiresAttention).toBe(true);
+  expect(resumed.attention.attentionReason).toBe("finished");
+  expect(resumed.updatedAt.toISOString()).toBe(expectedUpdatedAt);
 });
 
 describe("agent options", () => {
