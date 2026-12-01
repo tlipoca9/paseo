@@ -9,6 +9,7 @@ import "./styles/unistyles";
 import { startTransition } from "react";
 import { createRoot } from "react-dom/client";
 import { desktopRouterContext } from "./desktop/desktop-router-context";
+import { recordColdBootInteractive } from "./performance/perf-tracer";
 import { RootRouter } from "./root-router";
 import { RenderProfile } from "./utils/render-profiler";
 import { startWatchdog } from "./watchdog";
@@ -28,3 +29,9 @@ startTransition(() => {
     </RenderProfile>,
   );
 });
+
+if (typeof requestAnimationFrame === "function") {
+  requestAnimationFrame(() => {
+    recordColdBootInteractive({ entry: "desktop-esm" });
+  });
+}

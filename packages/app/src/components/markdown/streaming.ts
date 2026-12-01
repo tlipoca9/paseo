@@ -6,7 +6,7 @@ import type { Nodes } from "mdast";
 // A later definition can resolve even a currently plain-text shortcut reference.
 // Keep its entire containing block, and all definitions, in the shared tail.
 // HTML normalization likewise needs the complete enclosing source.
-function needsDocumentContext(node: Nodes): boolean {
+export function needsDocumentContext(node: Nodes): boolean {
   if (node.type === "html" || node.type === "definition") return true;
   if (node.type === "linkReference" || node.type === "imageReference") return true;
   if (node.type === "text" && node.value.includes("[")) return true;
