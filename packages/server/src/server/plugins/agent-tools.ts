@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { types } from "node:util";
 import type {
   AgentToolDefinition,
   AgentToolResult,
@@ -6,7 +7,7 @@ import type {
   PluginSessionOpenRequest,
   PluginHookAgent,
 } from "@getpaseo/plugin/server";
-import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
+import { loadZodJsonSchemaCompat } from "./host-runtime-loaders.js";
 
 export const agentToolMetadataSchema = z
   .object({
@@ -78,6 +79,7 @@ export interface PluginSessionsRuntime {
 }
 
 export function serializeAgentTool(tool: AgentToolDefinition): AgentToolMetadata {
+  const { toJsonSchemaCompat } = loadZodJsonSchemaCompat();
   return agentToolMetadataSchema.parse({
     name: tool.name,
     title: tool.title,
@@ -137,7 +139,9 @@ export class PluginAgentTools {
       controller.signal.throwIfAborted();
       return result;
     } catch (error) {
-      return { isError: true, text: error instanceof Error ? error.message : String(error) };
+      const text =
+        error instanceof Error || types.isNativeError(error) ? error.message : String(error);
+      return { isError: true, text };
     } finally {
       this.calls.delete(requestId);
     }

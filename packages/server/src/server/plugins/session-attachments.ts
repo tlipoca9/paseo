@@ -19,6 +19,8 @@ export interface SessionOpenPlugin {
 }
 
 export interface SessionAttachmentPlugins {
+  /** Ensures lazy plugins declaring `agent.open.before` are activated before opening. */
+  activateSessionOpenPlugins?(): Promise<void>;
   /** The running plugins that declare `agent.open.before`, in the order a session open runs them. */
   sessionOpenPlugins(): SessionOpenPlugin[];
   /** Every running plugin process, so a closed session leaves no tool definitions behind. */
@@ -70,6 +72,7 @@ export class SessionAttachments {
 
   async open(request: SessionOpenWireRequest): Promise<PluginSessionOpenResult> {
     return this.serialize(request.agentId, async () => {
+      await this.plugins.activateSessionOpenPlugins?.();
       // Each plugin attaches its tools again below, and a plugin that left the chain keeps none. Until the launch
       // takes over, the running session's record stays, and its plugins attach again on its next refresh if the
       // launch fails.
@@ -167,6 +170,20 @@ export class SessionAttachments {
       .flatMap((contribution) => contribution.tools);
   }
 
+  hasAttachedPlugin(pluginId: string): boolean {
+    for (const attachment of this.attachments.values()) {
+      if (attachment.contributions.some((item) => item.pluginId === pluginId && item.synced)) {
+        return true;
+      }
+    }
+    for (const attachment of this.pending.values()) {
+      if (attachment.contributions.some((item) => item.pluginId === pluginId && item.synced)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   close(agentId: string): void {
     this.pending.delete(agentId);
     this.attachments.delete(agentId);
@@ -192,6 +209,7 @@ export class SessionAttachments {
     agentId: string,
     options: PluginSessionRefreshOptions,
   ): Promise<{ stale: boolean }> {
+    await this.plugins.activateSessionOpenPlugins?.();
     const attachment = this.attachments.get(agentId);
     if (!attachment || this.pending.has(agentId)) return { stale: false };
     if (this.isCurrent(attachment)) return { stale: attachment.stale };

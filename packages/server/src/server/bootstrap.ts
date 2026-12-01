@@ -740,6 +740,7 @@ async function assemblePaseoDaemon({
     builtinPlugins: resolveBuiltinPluginLoader(dependencies),
     settingsDirectory: path.join(config.paseoHome, "plugin-settings"),
     compileCacheDirectory: path.join(config.paseoHome, "cache", "plugins"),
+    circuitBreakerPath: path.join(config.paseoHome, "runtime", "plugin-circuit-breaker.json"),
   });
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
