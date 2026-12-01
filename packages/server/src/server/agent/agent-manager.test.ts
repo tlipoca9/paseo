@@ -16274,6 +16274,55 @@ test("an out-of-band command racing idle cleanup waits for the resumed runtime",
   expect(h.prompts).toEqual([]);
 });
 
+test("idle cleanup after 10 minutes preserves persistence, attention, and updatedAt across dehydration and reload", async () => {
+  const h = idleCleanupHarness();
+  const agent = await h.create();
+  h.probes[0] = async () => true;
+  await h.manager.runAgent(agent.id, "finish work");
+  await h.manager.flush();
+  await h.storage.flush();
+
+  const beforeDehydration = h.manager.getAgent(agent.id);
+  if (!beforeDehydration) throw new Error("expected live agent before dehydration");
+  const expectedPersistence = beforeDehydration.persistence;
+  const expectedUpdatedAt = beforeDehydration.updatedAt.toISOString();
+  const expectedAttention = { ...beforeDehydration.attention };
+  expect(expectedPersistence?.sessionId).toBeTruthy();
+  expect(expectedAttention.requiresAttention).toBe(true);
+  expect(expectedAttention.attentionReason).toBe("finished");
+
+  const baseTime = Math.max(beforeDehydration.updatedAt.getTime(), Date.now());
+  expect((await h.sweep({ now: new Date(baseTime + 9 * 60_000) })).collected).toEqual([]);
+  expect(h.manager.getAgent(agent.id)).not.toBeNull();
+
+  // Re-read candidate clock (openedAt is stamped on first getRuntimeCleanupCandidates call).
+  const candidateClock = Math.max(
+    beforeDehydration.updatedAt.getTime(),
+    h.manager.getRuntimeCleanupCandidates()[0]?.lastActivityAt ?? baseTime,
+  );
+  const swept = await h.sweep({ now: new Date(candidateClock + 10 * 60_000) });
+  expect(swept.collected).toHaveLength(1);
+  expect(h.manager.getAgent(agent.id)).toBeNull();
+  await h.manager.flush();
+  await h.storage.flush();
+
+  const stored = await h.storage.get(agent.id);
+  expect(stored?.persistence).toEqual(expectedPersistence);
+  expect(stored?.requiresAttention).toBe(true);
+  expect(stored?.attentionReason).toBe("finished");
+  expect(stored?.updatedAt).toBe(expectedUpdatedAt);
+
+  const resumed = await ensureAgentLoaded(agent.id, {
+    agentManager: h.manager,
+    agentStorage: h.storage,
+    logger,
+  });
+  expect(resumed.persistence).toEqual(expectedPersistence);
+  expect(resumed.attention.requiresAttention).toBe(true);
+  expect(resumed.attention.attentionReason).toBe("finished");
+  expect(resumed.updatedAt.toISOString()).toBe(expectedUpdatedAt);
+});
+
 describe("agent options", () => {
   class OptionsSession extends TestAgentSession {
     readonly applied: ProviderOptions[] = [];

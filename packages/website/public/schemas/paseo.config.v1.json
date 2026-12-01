@@ -564,6 +564,27 @@
         "idleRuntimeCleanup": {
           "type": "boolean"
         },
+        "idleRuntimeCleanupTimeoutMs": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647
+        },
+        "warmPool": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "providers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "resumeOnStartup": {
           "type": "boolean"
         },

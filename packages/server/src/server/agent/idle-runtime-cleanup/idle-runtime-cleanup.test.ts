@@ -1,6 +1,10 @@
 import { expect, onTestFinished, test } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { createIdleRuntimeCleanup, type RuntimeCleanupCandidate } from "./index.js";
+import {
+  createIdleRuntimeCleanup,
+  DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+  type RuntimeCleanupCandidate,
+} from "./index.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -41,14 +45,15 @@ class Runtime {
     };
   }
 }
-function scenario(enabled = true) {
+function scenario(options: { enabled?: boolean; idleTimeoutMs?: number } = {}) {
   const runtime = new Runtime();
   const runtimes = [runtime];
   let time = 0;
   let protectedCaller = false;
   let tick!: () => void;
   const cleanup = createIdleRuntimeCleanup({
-    enabled,
+    enabled: options.enabled ?? true,
+    ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
     logger: createTestLogger(),
     now: () => time,
     runtimes: () => runtimes.filter((item) => !item.closed).map((item) => item.capture()),
@@ -75,20 +80,21 @@ function scenario(enabled = true) {
   };
 }
 
-test("a runtime without a provider check is collected at exactly one hour", async () => {
+test("a runtime without a provider check is collected at the default 10-minute idle period", async () => {
+  expect(DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS).toBe(600_000);
   const s = scenario();
-  expect((await s.sweep(59)).collected).toEqual([]);
-  expect((await s.sweep(60)).collected).toEqual([
+  expect((await s.sweep(9)).collected).toEqual([]);
+  expect((await s.sweep(10)).collected).toEqual([
     { agentId: "agent", provider: "test", sessionId: "agent" },
   ]);
 });
 
-test("activity restarts the single one-hour idle period", async () => {
+test("activity restarts the single 10-minute idle period", async () => {
   const s = scenario();
-  await s.sweep(59);
-  s.runtime.activity = 59 * 60_000;
-  expect((await s.sweep(118)).collected).toEqual([]);
-  expect((await s.sweep(119)).collected).toHaveLength(1);
+  await s.sweep(9);
+  s.runtime.activity = 9 * 60_000;
+  expect((await s.sweep(18)).collected).toEqual([]);
+  expect((await s.sweep(19)).collected).toHaveLength(1);
 });
 
 test.each(["foreground", "finish subscription"])(
@@ -102,32 +108,32 @@ test.each(["foreground", "finish subscription"])(
     };
     if (blocker === "foreground") s.runtime.busy = true;
     else s.protect(true);
-    expect((await s.sweep(61)).collected).toEqual([]);
+    expect((await s.sweep(11)).collected).toEqual([]);
     expect(calls).toBe(0);
     s.runtime.busy = false;
     s.protect(false);
-    expect((await s.sweep(62)).collected).toEqual([]);
-    expect((await s.sweep(121)).collected).toEqual([]);
-    expect((await s.sweep(122)).collected).toHaveLength(1);
+    expect((await s.sweep(12)).collected).toEqual([]);
+    expect((await s.sweep(21)).collected).toEqual([]);
+    expect((await s.sweep(22)).collected).toHaveLength(1);
   },
 );
 
 test.each(["veto", "error"])(
-  "a supported provider %s retains the runtime until a fresh idle hour passes",
+  "a supported provider %s retains the runtime until a fresh idle period passes",
   async (decision) => {
     const s = scenario();
     s.runtime.probe = async () => {
       if (decision === "error") throw new Error("Probe failed");
       return false;
     };
-    const blocked = await s.sweep(61);
+    const blocked = await s.sweep(11);
     expect(blocked.collected).toEqual([]);
     expect(blocked.failures).toHaveLength(decision === "error" ? 1 : 0);
-    await s.sweep(119);
+    await s.sweep(19);
     s.runtime.probe = async () => true;
-    expect((await s.sweep(120)).collected).toEqual([]);
-    expect((await s.sweep(179)).collected).toEqual([]);
-    expect((await s.sweep(180)).collected).toHaveLength(1);
+    expect((await s.sweep(20)).collected).toEqual([]);
+    expect((await s.sweep(29)).collected).toEqual([]);
+    expect((await s.sweep(30)).collected).toHaveLength(1);
   },
 );
 
@@ -137,46 +143,46 @@ test("an idle managed descendant with provider-held work vetoes its parent", asy
   child.parentAgentId = s.runtime.id;
   child.probe = async () => false;
   s.runtimes.push(child);
-  expect((await s.sweep(61)).collected).toEqual([]);
+  expect((await s.sweep(11)).collected).toEqual([]);
   child.probe = async () => true;
-  expect((await s.sweep(62)).collected).toEqual([]);
-  expect((await s.sweep(122)).collected).toHaveLength(2);
+  expect((await s.sweep(12)).collected).toEqual([]);
+  expect((await s.sweep(22)).collected).toHaveLength(2);
 });
 
 test("new caller protection during an async provider probe prevents stale collection", async () => {
   const s = scenario();
   const probe = deferred<boolean>();
   s.runtime.probe = () => probe.promise;
-  const collecting = s.sweep(61);
+  const collecting = s.sweep(11);
   s.protect(true);
   probe.resolve(true);
   expect((await collecting).collected).toEqual([]);
   expect(s.runtime.closed).toBe(false);
   s.protect(false);
-  expect((await s.sweep(62)).collected).toEqual([]);
-  expect((await s.sweep(122)).collected).toHaveLength(1);
+  expect((await s.sweep(12)).collected).toEqual([]);
+  expect((await s.sweep(22)).collected).toHaveLength(1);
 });
 
 test("a supported provider timeout retains ownership even if it later returns true", async () => {
   const s = scenario();
   const probe = deferred<boolean>();
   s.runtime.probe = () => probe.promise;
-  const result = await s.sweep(61);
+  const result = await s.sweep(11);
   expect(result.collected).toEqual([]);
   expect(result.failures[0]?.error).toEqual(new Error("Runtime safety probe timed out for agent"));
   probe.resolve(true);
-  expect((await s.sweep(62)).collected).toEqual([]);
+  expect((await s.sweep(12)).collected).toEqual([]);
   expect(s.runtime.closed).toBe(false);
 }, 15_000);
 
 test("the host opt-out disables explicit sweeps and scheduled ticks", async () => {
-  const s = scenario(false);
+  const s = scenario({ enabled: false });
   let calls = 0;
   s.runtime.probe = async () => {
     calls++;
     return true;
   };
-  expect((await s.sweep(61)).collected).toEqual([]);
+  expect((await s.sweep(11)).collected).toEqual([]);
   s.tick();
   await s.cleanup.close();
   expect(calls).toBe(0);
@@ -190,10 +196,10 @@ test("a managed descendant without persistence still protects its parent while w
   child.resumable = false;
   child.busy = true;
   s.runtimes.push(child);
-  expect((await s.sweep(61)).collected).toEqual([]);
+  expect((await s.sweep(11)).collected).toEqual([]);
   child.busy = false;
-  expect((await s.sweep(62)).collected).toEqual([]);
-  expect((await s.sweep(122)).collected).toEqual([
+  expect((await s.sweep(12)).collected).toEqual([]);
+  expect((await s.sweep(22)).collected).toEqual([
     { agentId: "agent", provider: "test", sessionId: "agent" },
   ]);
   expect(child.closed).toBe(false);
@@ -291,4 +297,34 @@ test("disabling lets a started close finish but prevents the next closure in tha
   expect((await s.sweep(62)).collected).toEqual([
     { agentId: "sibling", provider: "test", sessionId: "sibling" },
   ]);
+});
+
+test("custom idleTimeoutMs configures the collection window", async () => {
+  const s = scenario({ idleTimeoutMs: 25 * 60_000 });
+  expect((await s.sweep(24)).collected).toEqual([]);
+  expect((await s.sweep(25)).collected).toEqual([
+    { agentId: "agent", provider: "test", sessionId: "agent" },
+  ]);
+});
+
+test("setIdleTimeoutMs hot-reloads the timeout without losing existing idle clocks", async () => {
+  const s = scenario({ idleTimeoutMs: 30 * 60_000 });
+  expect((await s.sweep(15)).collected).toEqual([]);
+  s.cleanup.setIdleTimeoutMs(10 * 60_000);
+  expect((await s.sweep(15)).collected).toEqual([
+    { agentId: "agent", provider: "test", sessionId: "agent" },
+  ]);
+});
+
+test("raising idleTimeoutMs during an in-flight probe invalidates the sweep and retains the runtime", async () => {
+  const s = scenario({ idleTimeoutMs: 10 * 60_000 });
+  const probe = deferred<boolean>();
+  s.runtime.probe = () => probe.promise;
+  const collecting = s.sweep(11);
+  s.cleanup.setIdleTimeoutMs(30 * 60_000);
+  probe.resolve(true);
+  expect((await collecting).collected).toEqual([]);
+  expect(s.runtime.closed).toBe(false);
+  expect((await s.sweep(29)).collected).toEqual([]);
+  expect((await s.sweep(30)).collected).toHaveLength(1);
 });

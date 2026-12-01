@@ -37,7 +37,10 @@ import {
   resolveACPModelSelection,
   summarizeACPRequestError,
 } from "./acp-agent.js";
-import { createIdleRuntimeCleanup } from "../idle-runtime-cleanup/index.js";
+import {
+  createIdleRuntimeCleanup,
+  DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS,
+} from "../idle-runtime-cleanup/index.js";
 import { AgentManager } from "../agent-manager.js";
 import { StaleProviderSessionError } from "../stale-provider-session-error.js";
 import type { ProcessTerminator, TreeKillTarget } from "../../../utils/tree-kill.js";
@@ -5803,7 +5806,7 @@ describe("ACP idle runtime cleanup", () => {
     }
   });
 
-  test("retains a quiet terminal after a finished turn, then waits a fresh idle hour after exit", async () => {
+  test("retains a quiet terminal after a finished turn, then waits a fresh idle period after exit", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "paseo-acp-idle-"));
     const agentScript = path.join(dir, "agent.mjs");
     await writeFile(agentScript, PERMISSIVE_MODEL_ACP_AGENT);
@@ -5822,7 +5825,7 @@ describe("ACP idle runtime cleanup", () => {
         },
       },
     );
-    const hour = 60 * 60_000;
+    const idlePeriod = DEFAULT_IDLE_RUNTIME_CLEANUP_TIMEOUT_MS;
     let now = 0;
     let closed = false;
     const candidate = {
@@ -5884,7 +5887,7 @@ describe("ACP idle runtime cleanup", () => {
         command: process.execPath,
         args: ["-e", "setInterval(() => {}, 1000)"],
       });
-      now = 2 * hour;
+      now = 2 * idlePeriod;
       expect((await cleanup.sweep()).collected).toEqual([]);
       expect(closed).toBe(false);
       expect(await session.terminalOutput({ sessionId: candidate.sessionId, ...terminal })).toEqual(
@@ -5897,7 +5900,7 @@ describe("ACP idle runtime cleanup", () => {
       await session.killTerminal({ sessionId: candidate.sessionId, ...terminal });
       await session.waitForTerminalExit({ sessionId: candidate.sessionId, ...terminal });
       expect((await cleanup.sweep()).collected).toEqual([]);
-      now += hour - 1;
+      now += idlePeriod - 1;
       expect((await cleanup.sweep()).collected).toEqual([]);
       now += 1;
       expect((await cleanup.sweep()).collected).toEqual([

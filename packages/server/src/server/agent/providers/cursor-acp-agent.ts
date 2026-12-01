@@ -3,6 +3,7 @@ import type { Logger } from "pino";
 import { z } from "zod";
 
 import type { AgentModelDefinition } from "../agent-sdk-types.js";
+import type { WarmProviderPool } from "../warm-pool/warm-provider-pool.js";
 import {
   deriveSelectorOptions,
   type ACPCatalogModelResolverContext,
@@ -16,6 +17,7 @@ interface CursorACPAgentClientOptions {
   env?: Record<string, string>;
   providerId?: string;
   label?: string;
+  warmPool?: WarmProviderPool;
 }
 
 export const CURSOR_INITIAL_COMMANDS_WAIT_TIMEOUT_MS = 2_000;
@@ -99,6 +101,8 @@ export class CursorACPAgentClient extends GenericACPAgentClient {
       clientCapabilityMeta: CURSOR_CLIENT_CAPABILITY_META,
       configFeatureOptions: [CURSOR_FAST_FEATURE_OPTION],
       catalogModelResolver: resolveCursorCatalogModels,
+      warmPool: options.warmPool,
+      warmPoolProviderId: options.providerId ?? "cursor",
     });
   }
 }
