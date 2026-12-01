@@ -10,7 +10,11 @@ import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
 import { lastAssistantMessageText, TimelineProjection } from "./timeline-projection.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
-import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
+import {
+  MAX_TURN_FINISH_DELAY_MS,
+  describeHookAgent,
+  publishAgentStream,
+} from "../plugins/lifecycle/index.js";
 import { applyRecordPatch } from "../record-patch.js";
 import type {
   PluginSessionOpenRequest,
@@ -853,6 +857,8 @@ function replaceAgentStreamEventTurnId(event: AgentStreamEvent, turnId: string):
   return "turnId" in event ? ({ ...event, turnId } as AgentStreamEvent) : event;
 }
 
+const SLEEP_STEP_MAX_MS = 30_000;
+
 function sleepWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
   if (delayMs <= 0) {
     signal?.throwIfAborted();
@@ -861,16 +867,33 @@ function sleepWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(signal.reason ?? new Error("Turn continuation aborted"));
   }
+  const deadlineMs = Date.now() + delayMs;
   return new Promise((resolveSleep, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const onAbort = () => {
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       reject(signal?.reason ?? new Error("Turn continuation aborted"));
     };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolveSleep();
-    }, delayMs);
+    const scheduleStep = () => {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        signal?.removeEventListener("abort", onAbort);
+        resolveSleep();
+        return;
+      }
+      // Step long sleeps against wall-clock time so host suspend/resume does not drift hours-long waits.
+      const stepMs = Math.min(remainingMs, SLEEP_STEP_MAX_MS);
+      timer = setTimeout(() => {
+        timer = null;
+        if (signal?.aborted) return;
+        scheduleStep();
+      }, stepMs);
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
+    scheduleStep();
   });
 }
 
@@ -7471,7 +7494,7 @@ export class AgentManager {
       { notifyWaiters: true },
     );
 
-    const delayMs = Math.max(0, Math.min(60_000, decision.delayMs ?? 0));
+    const delayMs = Math.max(0, Math.min(MAX_TURN_FINISH_DELAY_MS, decision.delayMs ?? 0));
     state.abortController = abortController;
     try {
       if (delayMs > 0) {

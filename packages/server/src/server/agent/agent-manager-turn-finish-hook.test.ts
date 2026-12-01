@@ -594,4 +594,68 @@ describe("AgentManager agent.turn.finish.before", () => {
     expect(client.sessions[0]!.startedTurns).toHaveLength(11);
     expect(observedBackground.every((value) => value === true)).toBe(true);
   });
+
+  test("accepts multi-hour continuation delays and aborts cleanly on cancel", async () => {
+    let hookEnteredResolve!: () => void;
+    const hookEntered = new Promise<void>((resolve) => {
+      hookEnteredResolve = resolve;
+    });
+    const expectedLabel = "等待 Antigravity 5h 配额恢复，预计 16:00:30 自动继续（第 1/6 次）";
+
+    const { workdir, client, manager } = createHarness({
+      provider: "antigravity",
+      onTurn: ({ turnId, emit }) => {
+        emit({ type: "turn_started", provider: "antigravity", turnId });
+        emit({
+          type: "timeline",
+          provider: "antigravity",
+          turnId,
+          item: {
+            type: "assistant_message",
+            text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.",
+          },
+        });
+        emit({ type: "turn_completed", provider: "antigravity", turnId });
+      },
+      beforeTurnFinish: async () => {
+        hookEnteredResolve();
+        return {
+          action: "continue",
+          prompt: "Continue after quota reset.",
+          delayMs: 2 * 60 * 60 * 1000,
+          statusLabel: expectedLabel,
+        };
+      },
+    });
+
+    const agent = await manager.createAgent({ provider: "antigravity", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const streamPromise = collectTurnEvents(manager.streamAgent(agent.id, "Run task"));
+    await hookEntered;
+
+    await expect
+      .poll(async () => {
+        const page = await manager.fetchTimeline(agent.id, { direction: "tail", limit: 10 });
+        for (const row of page.rows) {
+          if (
+            isTurnRetryStatusRow(row) &&
+            row.item.type === "tool_call" &&
+            row.item.detail?.type === "plain_text" &&
+            row.item.detail.label === expectedLabel
+          ) {
+            return true;
+          }
+        }
+        return false;
+      })
+      .toBe(true);
+
+    const cancelResult = await manager.cancelRun(agent.id);
+    expect(cancelResult.status).toBe("settled");
+
+    const streamEvents = await streamPromise;
+    expect(streamEvents.at(-1)).toMatchObject({ type: "turn_canceled", turnId: "provider-turn-1" });
+    expect(client.sessions[0]!.startedTurns).toHaveLength(1);
+  });
 });

@@ -649,11 +649,24 @@ test("agent.turn.finish.before validates decisions and stops at the first non-fi
     error: "Cursor retry limit reached",
     code: "cursor_retriable_error_exhausted",
   });
+  expect(
+    validateTurnFinishDecision({
+      action: "continue",
+      prompt: "Resume after 5h quota reset.",
+      delayMs: 5 * 60 * 60 * 1000,
+      statusLabel: "等待 Antigravity 5h 配额恢复，预计 15:12:05 自动继续（第 1/6 次）",
+    }),
+  ).toEqual({
+    action: "continue",
+    prompt: "Resume after 5h quota reset.",
+    delayMs: 5 * 60 * 60 * 1000,
+    statusLabel: "等待 Antigravity 5h 配额恢复，预计 15:12:05 自动继续（第 1/6 次）",
+  });
   expect(() => validateTurnFinishDecision({ action: "continue", prompt: "   " })).toThrow(
     "prompt must be non-empty",
   );
   expect(() =>
-    validateTurnFinishDecision({ action: "continue", prompt: "go", delayMs: 60_001 }),
+    validateTurnFinishDecision({ action: "continue", prompt: "go", delayMs: 86_400_001 }),
   ).toThrow();
   expect(() => validateTurnFinishDecision({ action: "fail", error: "" })).toThrow(
     "error must be non-empty",

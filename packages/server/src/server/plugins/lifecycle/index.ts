@@ -298,13 +298,15 @@ const turnFinishEventSchema = z
   })
   .strict();
 
+export const MAX_TURN_FINISH_DELAY_MS = 24 * 60 * 60 * 1000;
+
 const turnFinishDecisionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("finish") }).strict(),
   z
     .object({
       action: z.literal("continue"),
       prompt: z.string().refine((value) => value.trim().length > 0, "prompt must be non-empty"),
-      delayMs: z.number().int().min(0).max(60_000).optional(),
+      delayMs: z.number().int().min(0).max(MAX_TURN_FINISH_DELAY_MS).optional(),
       statusLabel: z
         .string()
         .max(200)

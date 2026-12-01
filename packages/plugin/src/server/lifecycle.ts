@@ -207,7 +207,7 @@ export type PluginTurnFinishDecision =
       action: "continue";
       /** Continuation prompt sent within the same turn. */
       prompt: string;
-      /** Optional delay in milliseconds before running the continuation prompt (0..60000). */
+      /** Optional delay in milliseconds before running the continuation prompt (0..86400000). */
       delayMs?: number;
       /** Optional status text shown in the timeline while retrying/continuing. */
       statusLabel?: string;
