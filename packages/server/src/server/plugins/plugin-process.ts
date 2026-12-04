@@ -313,6 +313,9 @@ export function createPluginWorker(options: {
       typeof source.discover !== "function" ||
       !source.input ||
       typeof source.input.parseAsync !== "function" ||
+      (source.refresh !== undefined &&
+        source.refresh !== "automatic" &&
+        source.refresh !== "manual") ||
       (source.providers !== undefined &&
         (!Array.isArray(source.providers) ||
           source.providers.some((provider) => typeof provider !== "string" || !provider.trim())))
@@ -678,6 +681,7 @@ export function createPluginWorker(options: {
           label: source.label,
           provider: source.provider,
           providers: source.providers ? [...source.providers] : undefined,
+          refresh: source.refresh,
           icon: source.icon
             ? await readPluginProviderIcon(message.pluginDirectory, source.icon)
             : undefined,

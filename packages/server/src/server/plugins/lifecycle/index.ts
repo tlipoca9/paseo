@@ -295,6 +295,7 @@ export function describeHookWorkspace(workspace: PersistedWorkspaceRecord): Plug
     cwd: workspace.cwd,
     name: workspace.title,
     archivedAt: workspace.archivedAt,
+    untrusted: Boolean(workspace.untrustedSource),
     metadata: workspace.metadata,
   };
 }

@@ -16,7 +16,7 @@ import {
 export interface AgentProviderRuntime {
   snapshotManager: ProviderSnapshotManager;
   warmPool: WarmProviderPool;
-  setPaseoToolCatalog(catalog: Pick<PaseoToolCatalog, "tools"> | null): void;
+  setPaseoToolCatalogFactory(factory: (() => Pick<PaseoToolCatalog, "tools">) | null): void;
   shutdown(): Promise<void>;
 }
 
@@ -54,7 +54,7 @@ export async function createAgentProviderRuntime(
     return {
       snapshotManager,
       warmPool,
-      setPaseoToolCatalog: (catalog) => bridge.setManifestCatalog(catalog),
+      setPaseoToolCatalogFactory: (factory) => bridge.setManifestCatalogFactory(factory),
       shutdown: () => {
         shutdownPromise ??= shutdownProviderRuntime(snapshotManager, warmPool, bridge);
         return shutdownPromise;

@@ -40,23 +40,31 @@ function useReducedMotion(): boolean {
 }
 
 /**
- * Whether a running indicator may move right now. It holds still when the system asks for reduced
- * motion, and while nobody can see it: in a retained panel that is not showing, or in an app that
- * is in the background.
+ * What a running indicator does right now.
  *
- * An indicator that is not moving draws its resting frame and runs nothing.
+ * - `moving`: it runs.
+ * - `held`: nobody can see it, in a retained panel that is not showing or in an app that is in the
+ *   background. It runs nothing and keeps its place, so it continues from there when it is seen
+ *   again. A panel slides into view before it counts as showing, and an indicator that dropped to
+ *   its resting frame would jump when the slide ends.
+ * - `resting`: the system asks for reduced motion. It draws its resting frame and runs nothing.
  */
-export function useIndicatorMotion(): boolean {
+export type IndicatorMotion = "moving" | "held" | "resting";
+
+export function useIndicatorMotion(): IndicatorMotion {
   const indicatorId = useId();
   const panelActive = useRetainedPanelActive();
   useRegisterVisibleRunningSource(`indicator:${indicatorId}`, panelActive);
   const appVisible = useAppVisible();
   const allowAmbientMotion = useRenderBudgetAmbientMotion();
   const reducedMotion = useReducedMotion();
+  if (reducedMotion) return "resting";
   return resolveIndicatorMotion({
     panelActive,
     appVisible,
     allowAmbientMotion,
     reducedMotion,
-  });
+  })
+    ? "moving"
+    : "held";
 }

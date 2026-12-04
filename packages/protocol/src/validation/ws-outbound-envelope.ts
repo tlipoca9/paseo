@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   AgentSnapshotPayloadSchema,
+  KNOWN_HELLO_REJECTED_REASONS,
   ProjectCheckoutLiteGitNonPaseoPayloadSchema,
   ProjectCheckoutLiteGitPaseoPayloadSchema,
   ProjectCheckoutLiteNotGitPayloadSchema,
@@ -13,8 +14,8 @@ import {
 
 export const sessionOutboundMessageOptions = SessionOutboundMessageSchema.options;
 export const sessionInboundMessageOptions = SessionInboundMessageSchema.options;
-export const helloRejectedReasons = WSHelloRejectedMessageSchema.shape.reason.options;
 export const agentSnapshotPayloadSchema = AgentSnapshotPayloadSchema;
+export const helloRejectedReasons: readonly string[] = KNOWN_HELLO_REJECTED_REASONS;
 
 // Legacy `.transform()` schemas whose wire defaults cannot be seen as `.default()` nodes alone.
 // Keyed by schema identity so every message referencing them automatically inherits these rules.

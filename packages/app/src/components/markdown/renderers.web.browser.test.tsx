@@ -5,6 +5,8 @@ import { EnrichedMarkdownText } from "react-native-enriched-markdown";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { i18n } from "@/i18n/i18next";
 import { WEB_RENDERERS } from "./renderers.web";
+import { PENDING_MARKDOWN_LINK } from "./streaming";
+import { MarkdownStreamingContext } from "./streaming-context";
 
 const Link = WEB_RENDERERS.link;
 const LINK_TEXT = "src/index.ts";
@@ -94,4 +96,33 @@ it("wraps long unbroken inline code tokens without overflowing a narrow flex col
     expect(window.getComputedStyle(codeEl).overflowWrap).toBe("anywhere");
     expect(codeEl.getBoundingClientRect().right).toBeLessThanOrEqual(containerRight + 1);
   }
+});
+
+const PENDING_LINK = { url: PENDING_MARKDOWN_LINK, sourceType: "markdown" as const };
+const PENDING_ANCHOR_PROPS = {
+  href: PENDING_MARKDOWN_LINK,
+  style: { color: "rgb(56, 189, 248)" },
+};
+
+it("renders a pending streaming link as a non-interactive link-styled span", () => {
+  if (!Link) {
+    throw new Error("Expected a web link renderer");
+  }
+  const client = new QueryClient();
+  act(() =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <MarkdownStreamingContext.Provider value={true}>
+          <Link link={PENDING_LINK} anchorProps={PENDING_ANCHOR_PROPS}>
+            Paseo docs
+          </Link>
+        </MarkdownStreamingContext.Provider>
+      </QueryClientProvider>,
+    ),
+  );
+  expect(container.querySelector("a")).toBeNull();
+  const span = container.querySelector("span");
+  expect(span?.textContent).toBe("Paseo docs");
+  expect(span?.style.color).toBe("rgb(56, 189, 248)");
+  expect(span?.style.overflowWrap).toBe("anywhere");
 });

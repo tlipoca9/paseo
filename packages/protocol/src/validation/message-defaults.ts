@@ -26,6 +26,7 @@ export type DefaultsNode =
 
 export { HELLO_REJECTED_REASONS, PROTOCOL_BUILD_HASH };
 
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

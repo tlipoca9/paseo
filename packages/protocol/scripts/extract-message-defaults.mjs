@@ -374,8 +374,8 @@ function collectOrderedSharedNodes(node, counts, visited, ordered) {
 export function generateMessageDefaultsModule({
   sessionOutboundMessageOptions,
   sessionInboundMessageOptions,
-  helloRejectedReasons,
   agentSnapshotPayloadSchema,
+  helloRejectedReasons = [],
   legacySchemaTransformDefaults,
   protocolSignature = "",
 }) {

@@ -2,7 +2,13 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
 import { gfmTable } from "micromark-extension-gfm-table";
 import type { Nodes, Root, RootContent } from "mdast";
-import { needsDocumentContext } from "@/components/markdown/streaming";
+
+function needsDocumentContext(node: Nodes): boolean {
+  if (node.type === "html" || node.type === "definition") return true;
+  if (node.type === "linkReference" || node.type === "imageReference") return true;
+  if (node.type === "text" && node.value.includes("[")) return true;
+  return "children" in node && node.children.some(needsDocumentContext);
+}
 
 export const DEFAULT_MARKDOWN_AST_LRU_MAX_BLOCKS = 2_000;
 export const DEFAULT_MARKDOWN_AST_LRU_MAX_BYTES = 16 * 1024 * 1024;

@@ -10,10 +10,10 @@ import type {
   TimelineDeferredPayloadMeta,
   TimelinePayloadMode,
 } from "../../agent-timeline-store-types.js";
+import { continuesAssistantMessage, readLastAssistantMessage } from "../../assistant-message.js";
 import {
   TimelineProjection,
   coalesceTimelineRetirements,
-  continuesAssistantMessage,
   foldTimelineRow,
   mergeAssistantEntries,
   projectionItemIdentity,
@@ -661,21 +661,21 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         id,
       );
       if (!last) return null;
-      let next = readRow(sql, this.blobStore, id, last.seq_start);
-      const chunks = [itemText(next.item)];
-      for (const record of sql.iterate<StoredRowRecord>(
+      const blobStore = this.blobStore;
+      const records = sql.iterate<StoredRowRecord>(
         `SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE} ` +
-          "AND seq_start < ? ORDER BY seq_start DESC",
+          "AND seq_start <= ? ORDER BY seq_start DESC",
         id,
         last.seq_start,
-      )) {
-        if (record.item_type !== "assistant_message") break;
-        const row = decodeSingleRow(sql, this.blobStore, id, record);
-        if (!continuesAssistantMessage(row, next)) break;
-        chunks.push(itemText(row.item));
-        next = row;
+      );
+      function* newestFirst() {
+        for (const record of records) {
+          if (record.item_type !== "assistant_message" && record.item_type !== "notification")
+            break;
+          yield decodeSingleRow(sql, blobStore, id, record);
+        }
       }
-      return chunks.toReversed().join("");
+      return readLastAssistantMessage(newestFirst(), (row) => itemText(row.item));
     });
   }
 

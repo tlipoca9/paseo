@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { PASEO_BROWSER_PROFILE_PARTITION } from "./features/browser-profile.js";
+import { PASEO_BROWSER_PROFILE_PARTITION } from "./features/browser-partition.js";
 import {
   LOCAL_TRANSPORT_PORT_IPC_CHANNEL,
   LOCAL_TRANSPORT_PORT_WINDOW_MESSAGE_TYPE,

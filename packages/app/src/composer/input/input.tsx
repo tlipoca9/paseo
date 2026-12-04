@@ -21,6 +21,7 @@ import {
   useRef,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useImperativeHandle,
   useMemo,
@@ -64,6 +65,7 @@ import {
   collectImageFilesFromClipboardData,
   filesToImageAttachments,
 } from "@/utils/image-attachments-from-files";
+import { isRasterImageFile } from "@/attachments/file-types";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "@/composer/types";
 import { focusWithRetries } from "@/utils/web-focus";
@@ -81,7 +83,7 @@ import { formatShortcut, type ShortcutKey } from "@/utils/format-shortcut";
 import { getShortcutOs } from "@/utils/shortcut-platform";
 import type { MessageInputKeyboardActionKind } from "@/keyboard/actions";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
-import { isNative, isWeb } from "@/constants/platform";
+import { getIsElectron, isNative, isWeb } from "@/constants/platform";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useComposerKeyboardScope } from "@/composer/keyboard-scope";
 import { RenderProfile } from "@/utils/render-profiler";
@@ -189,6 +191,7 @@ export interface MessageInputProps {
   ) => void;
   onAddInternalLinks?: (attachments: InternalLinkComposerAttachment[]) => void;
   onAddSessionRef?: (attachment: import("@/attachments/types").SessionRefComposerAttachment) => void;
+  onPasteFiles?: (files: File[]) => void;
   onPasteImages?: (files: readonly NativePastedFile[]) => void;
   client: DaemonClient | null;
   /** Dictation start gate from host runtime (socket connected + directory ready). */
@@ -536,6 +539,7 @@ function getTextInputNativeElement(current: ComposerTextInputHandle | null): HTM
 interface PasteEffectArgs {
   textarea: HTMLElement | null;
   isConnected: boolean;
+  isSubmitLoading: boolean;
   disabled: boolean;
   isDictating: boolean;
   isRealtimeVoiceForCurrentAgent: boolean;
@@ -548,12 +552,14 @@ interface PasteEffectArgs {
   onAddSessionRef:
     | ((attachment: import("@/attachments/types").SessionRefComposerAttachment) => void)
     | undefined;
+  onPasteFiles: ((files: File[]) => void) | undefined;
 }
 
 function usePasteEffect(args: PasteEffectArgs): void {
   const {
     textarea,
     isConnected,
+    isSubmitLoading,
     disabled,
     isDictating,
     isRealtimeVoiceForCurrentAgent,
@@ -562,7 +568,18 @@ function usePasteEffect(args: PasteEffectArgs): void {
     onUpdateWeWorkAttachment,
     onAddInternalLinks,
     onAddSessionRef,
+    onPasteFiles,
   } = args;
+
+  const pasteFiles = useEffectEvent((clipboardData: DataTransfer | null) => {
+    if (!isConnected || isSubmitLoading || !onPasteFiles || getIsElectron()) return false;
+
+    const files = Array.from(clipboardData?.files ?? []).filter((file) => !isRasterImageFile(file));
+    if (files.length === 0) return false;
+
+    onPasteFiles(files);
+    return true;
+  });
 
   useEffect(() => {
     if (!isWeb) return;
@@ -574,29 +591,34 @@ function usePasteEffect(args: PasteEffectArgs): void {
       if (disabled || isDictating || isRealtimeVoiceForCurrentAgent) return;
 
       const imageFiles = collectImageFilesFromClipboardData(event.clipboardData);
+      const didPasteFiles = pasteFiles(event.clipboardData);
+      if (didPasteFiles) event.preventDefault();
+
       if (imageFiles.length === 0) {
         if (
+          !didPasteFiles &&
           onAddSessionRef &&
           handleSessionRefClipboardPaste(event.clipboardData, onAddSessionRef)
         ) {
           event.preventDefault();
           return;
         }
-        if (onAddInternalLinks) {
+        if (!didPasteFiles && onAddInternalLinks) {
           const internalLinks = extractInternalLinksFromClipboard(event.clipboardData);
           if (internalLinks.length > 0) {
             onAddInternalLinks(internalLinks);
           }
         }
         if (
-          (onAddWeWorkAttachment &&
+          !didPasteFiles &&
+          ((onAddWeWorkAttachment &&
             onUpdateWeWorkAttachment &&
             handleWeWorkClipboardPaste(event.clipboardData, {
               onAddAttachment: onAddWeWorkAttachment,
               onUpdateAttachment: onUpdateWeWorkAttachment,
               isDisposed: () => disposed,
             })) ||
-          pasteLinkedClipboardText(textarea, event.clipboardData)
+            pasteLinkedClipboardText(textarea, event.clipboardData))
         ) {
           event.preventDefault();
         }
@@ -1291,6 +1313,7 @@ interface ResolvedMessageInputProps {
   onAddSessionRef:
     | ((attachment: import("@/attachments/types").SessionRefComposerAttachment) => void)
     | undefined;
+  onPasteFiles: ((files: File[]) => void) | undefined;
   onPasteImages: ((files: readonly NativePastedFile[]) => void) | undefined;
   client: DaemonClient | null;
   isReadyForDictation: boolean | undefined;
@@ -1343,6 +1366,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     onUpdateWeWorkAttachment: props.onUpdateWeWorkAttachment,
     onAddInternalLinks: props.onAddInternalLinks,
     onAddSessionRef: props.onAddSessionRef,
+    onPasteFiles: props.onPasteFiles,
     onPasteImages: props.onPasteImages,
     client: props.client,
     isReadyForDictation: props.isReadyForDictation,
@@ -1429,6 +1453,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onUpdateWeWorkAttachment,
       onAddInternalLinks,
       onAddSessionRef,
+      onPasteFiles,
       onPasteImages,
       client,
       isReadyForDictation,
@@ -1986,6 +2011,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onUpdateWeWorkAttachment,
       onAddInternalLinks,
       onAddSessionRef,
+      onPasteFiles,
+      isSubmitLoading,
     });
 
     const handleSelectionChange = useCallback(

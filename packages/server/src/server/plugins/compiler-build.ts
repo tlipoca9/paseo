@@ -437,7 +437,7 @@ function runtimeSpecifierError(
 
 function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: string): void {
   function inputLocation(file: string): PluginModuleLocation | null {
-    const absolutePath = path.resolve(file);
+    const absolutePath = path.resolve(pluginDirectory, file);
     // Metafile keys must stay unchanged for graph traversal. Only filesystem
     // inputs have canonical paths; data URLs and external specifiers do not.
     return directoryTarget(
@@ -497,6 +497,8 @@ async function compileTarget(
     dependencyFiles: new Set([canonicalEntry]),
   };
   const result = await build({
+    // Keep esbuild's resolver independent of the daemon's launch directory.
+    absWorkingDir: pluginDirectory,
     entryPoints: [canonicalEntry],
     bundle: true,
     format: "cjs",

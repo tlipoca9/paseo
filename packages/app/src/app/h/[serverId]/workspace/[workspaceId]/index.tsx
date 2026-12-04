@@ -175,6 +175,9 @@ function captureEvictedWorkspaceSnapshots(
 }
 
 function WorkspaceDeck() {
+  // The compiler caches render-time Date.now() without this directive.
+  "use no memo";
+
   const activeSelection = useActiveWorkspaceSelection();
   const modifiedWorkspaceKeys = useModifiedWorkspaceKeys();
   const [retainedSelections, setRetainedSelections] = useState<RetainedWorkspaceSelection[]>(() =>

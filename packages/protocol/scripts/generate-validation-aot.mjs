@@ -95,8 +95,8 @@ const [
 const {
   sessionOutboundMessageOptions,
   sessionInboundMessageOptions,
-  helloRejectedReasons,
   agentSnapshotPayloadSchema,
+  helloRejectedReasons,
   legacySchemaTransformDefaults,
 } = await loadSourceFile(envelopeSource, { cacheBust: true });
 const sessionTags = sessionOutboundMessageOptions.map((option) => option.shape.type.value);
@@ -178,8 +178,8 @@ const clientCapabilitiesSource = await readFile(
 const generatedDefaults = generateMessageDefaultsModule({
   sessionOutboundMessageOptions,
   sessionInboundMessageOptions,
-  helloRejectedReasons,
   agentSnapshotPayloadSchema,
+  helloRejectedReasons,
   legacySchemaTransformDefaults,
   protocolSignature: `${aotContent}\0${clientCapabilitiesSource}`,
 });
