@@ -169,24 +169,45 @@ function unwrapMcpResult(output: unknown): unknown {
   return output;
 }
 
+function unwrapCompactToolCall(
+  leafName: string,
+  input: unknown,
+): { leafName: string; input: unknown } {
+  if (leafName !== "call_tool" || !isRecord(input) || typeof input.name !== "string") {
+    return { leafName, input };
+  }
+  const rawTarget = input.name.trim().toLowerCase();
+  if (!rawTarget) {
+    return { leafName, input };
+  }
+  const normalizedTarget = rawTarget.startsWith("mcp_paseo_")
+    ? rawTarget.slice("mcp_paseo_".length)
+    : (getPaseoToolLeafName(rawTarget) ?? rawTarget);
+  return {
+    leafName: normalizedTarget,
+    input: isRecord(input.arguments) ? input.arguments : {},
+  };
+}
+
 export function buildPaseoToolDetailSections(
   toolName: string,
   input: unknown,
   output: unknown,
 ): PaseoToolDetailSection[] | null {
-  const leafName = getPaseoToolLeafName(toolName);
-  if (!leafName) return null;
+  const rawLeafName = getPaseoToolLeafName(toolName);
+  if (!rawLeafName) return null;
 
+  const { leafName, input: effectiveInput } = unwrapCompactToolCall(rawLeafName, input);
   const spec: PaseoToolDetailSpec = getPaseoToolEntry(leafName)?.detail ?? {};
   const sections: PaseoToolDetailSection[] = [];
-  if (spec.promptField && isRecord(input)) {
-    const prompt = input[spec.promptField];
+  if (spec.promptField && isRecord(effectiveInput)) {
+    const prompt = effectiveInput[spec.promptField];
     if (typeof prompt === "string" && prompt.length > 0) {
       sections.push({ kind: "prose", title: "Prompt", text: prompt });
     }
   }
 
-  const inputFields = fieldsFromValue(input, spec.inputOrder, spec.promptField);
+  const inputFields = fieldsFromValue(effectiveInput, spec.inputOrder, spec.promptField);
   if (inputFields.length > 0) {
     sections.push({ kind: "fields", title: "Details", fields: inputFields });
   }

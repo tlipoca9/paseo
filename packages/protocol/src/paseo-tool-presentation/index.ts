@@ -30,12 +30,19 @@ export const PASEO_TOOL_NAMES = Object.keys(PASEO_TOOL_CATALOG) as readonly Pase
 export function buildPaseoToolDisplay(input: PaseoToolDisplayInput): PaseoToolDisplay | null {
   // Canonical details own internal lifecycle rows such as worktree setup.
   if (input.detail.type !== "unknown") return null;
-  const leafName = paseoLeafName(input.toolName);
-  if (!leafName) return null;
+  const rawLeafName = paseoLeafName(input.toolName);
+  if (!rawLeafName) return null;
+
+  const rawToolInput = readToolInput(input.detail);
+  if (rawLeafName === "list_tools") {
+    const summary = formatContext(rawToolInput.names ?? rawToolInput.query ?? rawToolInput.group);
+    return { displayName: "List Paseo tools", ...(summary ? { summary } : {}) };
+  }
+
+  const { leafName, toolInput } = unwrapCompactToolCall(rawLeafName, rawToolInput);
   const entry = getPaseoToolEntry(leafName);
   if (!entry) return { displayName: humanizeLeafName(leafName) };
 
-  const toolInput = readToolInput(input.detail);
   const targetAgent = input.targetAgentTitle ?? readString(toolInput.agentId);
   const summary = formatContext(entry.context?.(toolInput, targetAgent));
   return { displayName: entry.label, ...(summary ? { summary } : {}) };
@@ -45,6 +52,8 @@ export function buildPaseoToolDisplay(input: PaseoToolDisplayInput): PaseoToolDi
 export function getPaseoToolActionLabel(toolName: string): string | null {
   const leafName = paseoLeafName(toolName);
   if (!leafName) return null;
+  if (leafName === "list_tools") return "Listed Paseo tools";
+  if (leafName === "call_tool") return "Called Paseo tool";
   return getPaseoToolEntry(leafName)?.completedLabel ?? humanizeLeafName(leafName);
 }
 
@@ -53,8 +62,11 @@ export function getPaseoToolTargetAgentId(
   toolName: string,
   detail: ToolCallDetail | undefined,
 ): string | null {
-  if (!detail || !paseoLeafName(toolName)) return null;
-  return readString(readToolInput(detail).agentId) ?? null;
+  if (!detail) return null;
+  const rawLeafName = paseoLeafName(toolName);
+  if (!rawLeafName) return null;
+  const { toolInput } = unwrapCompactToolCall(rawLeafName, readToolInput(detail));
+  return readString(toolInput.agentId) ?? null;
 }
 
 function paseoLeafName(toolName: string): string | null {
@@ -63,6 +75,36 @@ function paseoLeafName(toolName: string): string | null {
   return normalized.startsWith("paseo_") && !normalized.startsWith("paseo__")
     ? normalized.slice("paseo_".length)
     : null;
+}
+
+function unwrapCompactToolCall(
+  leafName: string,
+  toolInput: Readonly<Record<string, unknown>>,
+): { leafName: string; toolInput: Readonly<Record<string, unknown>> } {
+  if (leafName !== "call_tool") {
+    return { leafName, toolInput };
+  }
+  const targetName = readString(toolInput.name);
+  if (!targetName) {
+    return { leafName, toolInput };
+  }
+  const normalizedTarget = normalizeCompactTargetName(targetName);
+  const innerArgs = toolInput.arguments;
+  return {
+    leafName: normalizedTarget,
+    toolInput:
+      typeof innerArgs === "object" && innerArgs !== null && !Array.isArray(innerArgs)
+        ? (innerArgs as Record<string, unknown>)
+        : {},
+  };
+}
+
+function normalizeCompactTargetName(targetName: string): string {
+  const trimmed = targetName.trim().toLowerCase();
+  if (trimmed.startsWith("mcp_paseo_")) {
+    return trimmed.slice("mcp_paseo_".length);
+  }
+  return paseoLeafName(trimmed) ?? trimmed;
 }
 
 function readToolInput(detail: ToolCallDetail): Readonly<Record<string, unknown>> {

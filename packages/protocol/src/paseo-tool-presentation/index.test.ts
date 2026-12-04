@@ -109,6 +109,42 @@ describe("Paseo tool display", () => {
     ).toBe("hi there");
   });
 
+  it("presents compact proxy list_tools and unwraps call_tool to the target tool", () => {
+    expect(display("paseo.list_tools", { group: "browser" })).toEqual({
+      displayName: "List Paseo tools",
+      summary: "browser",
+    });
+    expect(
+      display("paseo.call_tool", {
+        name: "browser_navigate",
+        arguments: { url: "https://paseo.sh" },
+      }),
+    ).toEqual({
+      displayName: "Navigate",
+      summary: "https://paseo.sh",
+    });
+    expect(
+      display(
+        "paseo.call_tool",
+        {
+          name: "cancel_agent",
+          arguments: { agentId: "agt_1" },
+        },
+        "Reviewer",
+      ),
+    ).toEqual({
+      displayName: "Cancel agent",
+      summary: "Reviewer",
+    });
+    expect(
+      getPaseoToolTargetAgentId("paseo.call_tool", {
+        type: "unknown",
+        input: { name: "cancel_agent", arguments: { agentId: "agt_1" } },
+        output: null,
+      }),
+    ).toBe("agt_1");
+  });
+
   it("catalogs tool names as lowercase leaf names", () => {
     for (const name of PASEO_TOOL_NAMES) {
       expect(name).toMatch(/^[a-z_]+$/);

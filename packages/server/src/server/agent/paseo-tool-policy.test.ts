@@ -1,7 +1,12 @@
 import { describe, expect, test } from "vitest";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 
-import { isPaseoToolEnabled, resolvePaseoToolPolicy } from "./paseo-tool-policy.js";
+import {
+  isPaseoToolEnabled,
+  resolveEffectivePaseoToolPolicy,
+  resolvePaseoToolExposure,
+  resolvePaseoToolPolicy,
+} from "./paseo-tool-policy.js";
 
 describe("Paseo tool policy", () => {
   test("defaults to all Paseo tools and resolves only the exact provider ID", () => {
@@ -31,5 +36,31 @@ describe("Paseo tool policy", () => {
     expect(
       isPaseoToolEnabled({ enabled: true, disabledTools: ["list_agents"] }, "create_agent"),
     ).toBe(true);
+  });
+
+  test("defaults Antigravity to compact exposure while preserving explicit overrides", () => {
+    expect(resolveEffectivePaseoToolPolicy("antigravity", undefined)).toEqual({
+      exposure: "compact",
+    });
+    expect(
+      resolveEffectivePaseoToolPolicy("antigravity", { disabledTools: ["kill_agent"] }),
+    ).toEqual({
+      disabledTools: ["kill_agent"],
+      exposure: "compact",
+    });
+    expect(resolveEffectivePaseoToolPolicy("antigravity", { exposure: "full" })).toEqual({
+      exposure: "full",
+    });
+    expect(resolveEffectivePaseoToolPolicy("antigravity", { enabled: false })).toEqual({
+      enabled: false,
+    });
+    expect(resolveEffectivePaseoToolPolicy("codex", undefined)).toBeUndefined();
+    expect(resolveEffectivePaseoToolPolicy("cursor", { exposure: "compact" })).toEqual({
+      exposure: "compact",
+    });
+
+    expect(resolvePaseoToolExposure(undefined)).toBe("full");
+    expect(resolvePaseoToolExposure({ exposure: "compact" })).toBe("compact");
+    expect(resolvePaseoToolExposure({ exposure: "full" })).toBe("full");
   });
 });

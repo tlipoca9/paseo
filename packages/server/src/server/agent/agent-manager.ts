@@ -167,7 +167,7 @@ import {
 import type { RuntimePluginMcpServerInfo } from "./agent-extensions.js";
 import { resolveCreateAgentTitles } from "./create-agent-title.js";
 import type { PaseoToolCatalogFactory } from "./tools/types.js";
-import { isPaseoToolPolicyEnabled } from "./paseo-tool-policy.js";
+import { isPaseoToolPolicyEnabled, resolveEffectivePaseoToolPolicy } from "./paseo-tool-policy.js";
 import {
   ProviderSubagentStore,
   type ProviderSubagentDescriptor,
@@ -1824,7 +1824,12 @@ export class AgentManager {
     const adapterProvider = this.adapterOf(config.provider);
     const policy =
       this.paseoToolPolicies.get(agentId) ??
-      (this.paseoToolsEnabled ? this.resolvePaseoToolPolicy(config.provider) : { enabled: false });
+      (this.paseoToolsEnabled
+        ? resolveEffectivePaseoToolPolicy(
+            adapterProvider,
+            this.resolvePaseoToolPolicy(config.provider),
+          )
+        : { enabled: false });
     const client = this.clients.get(config.provider);
     const usesNativePaseoTools = Boolean(client?.capabilities.supportsNativePaseoTools);
     const paseoMcpEnabled =
@@ -9639,9 +9644,15 @@ export class AgentManager {
       resolveDefaultModel: options.resolveDefaultModel,
     });
     const voiceActive = this.hasActiveVoiceTools(agentId);
-    const paseoToolPolicy = this.paseoToolsEnabled
+    const configuredPaseoToolPolicy = this.paseoToolsEnabled
       ? this.resolvePaseoToolPolicy(storedConfig.provider)
       : { enabled: false };
+    const paseoToolPolicy = this.paseoToolsEnabled
+      ? resolveEffectivePaseoToolPolicy(
+          this.adapterOf(storedConfig.provider),
+          configuredPaseoToolPolicy,
+        )
+      : configuredPaseoToolPolicy;
     const generalEnabled = this.paseoToolsEnabled && isPaseoToolPolicyEnabled(paseoToolPolicy);
     const launchConfig = this.applyDaemonAppendSystemPrompt(
       withRuntimePaseoMcpServer({

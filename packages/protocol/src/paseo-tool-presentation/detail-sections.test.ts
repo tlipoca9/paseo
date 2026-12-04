@@ -150,6 +150,47 @@ describe("Paseo tool-call detail presentation", () => {
     ]);
   });
 
+  it("unwraps compact call_tool invocations to render the target tool sections", () => {
+    expect(
+      buildPaseoToolDetailSections(
+        "paseo.call_tool",
+        {
+          name: "create_agent",
+          arguments: {
+            workspaceId: "wks_123",
+            provider: "codex/gpt-5.4",
+            title: "Greeter",
+            initialPrompt: "Say hello back.",
+          },
+        },
+        { agentId: "agt_123", status: "idle" },
+      ),
+    ).toEqual([
+      {
+        kind: "prose",
+        title: "Prompt",
+        text: "Say hello back.",
+      },
+      {
+        kind: "fields",
+        title: "Details",
+        fields: [
+          { label: "Title", value: "Greeter" },
+          { label: "Provider", value: "codex/gpt-5.4" },
+          { label: "Workspace", value: "wks_123" },
+        ],
+      },
+      {
+        kind: "fields",
+        title: "Result",
+        fields: [
+          { label: "Agent", value: "agt_123" },
+          { label: "Status", value: "idle" },
+        ],
+      },
+    ]);
+  });
+
   it("leaves non-Paseo tools alone", () => {
     expect(buildPaseoToolDetailSections("mcp__github__create_issue", {}, {})).toBeNull();
   });

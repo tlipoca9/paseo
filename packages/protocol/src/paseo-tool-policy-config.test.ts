@@ -23,12 +23,24 @@ describe("provider Paseo-tool policy", () => {
         paseoTools: {
           enabled: false,
           disabledTools: ["create_workspace"],
+          exposure: "compact",
         },
       }).paseoTools,
     ).toEqual({
       enabled: false,
       disabledTools: ["create_workspace"],
+      exposure: "compact",
     });
+  });
+
+  test("validates paseoTools exposure values", () => {
+    expect(ProviderPaseoToolsPolicySchema.parse({ exposure: "full" })).toEqual({
+      exposure: "full",
+    });
+    expect(ProviderPaseoToolsPolicySchema.parse({ exposure: "compact" })).toEqual({
+      exposure: "compact",
+    });
+    expect(() => ProviderPaseoToolsPolicySchema.parse({ exposure: "invalid" })).toThrow();
   });
 
   test("accepts paseoTools when reading and patching mutable daemon providers", () => {

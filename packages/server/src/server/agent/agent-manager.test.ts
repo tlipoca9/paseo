@@ -5322,6 +5322,61 @@ test("keeps the global Paseo-tools gate outside provider policy and MCP injectio
   rmSync(workdir, { recursive: true, force: true });
 });
 
+test("defaults Antigravity agents to compact Paseo tool exposure before createSession finishes", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const observedPoliciesDuringCreate: Array<unknown> = [];
+  const policies = new Map<AgentProvider, ProviderPaseoToolsPolicy>();
+  let managerRef: AgentManager | null = null;
+
+  class ObservingAgyClient extends TestAgentClient {
+    override readonly provider: AgentProvider = "antigravity";
+    override readonly capabilities = {
+      ...TEST_CAPABILITIES,
+      supportsMcpServers: true,
+    };
+
+    override async createSession(
+      config: AgentSessionConfig,
+      launchContext?: AgentLaunchContext,
+    ): Promise<AgentSession> {
+      observedPoliciesDuringCreate.push(
+        launchContext?.agentId ? managerRef?.getPaseoToolPolicy(launchContext.agentId) : undefined,
+      );
+      return new TestAgentSession(config);
+    }
+  }
+
+  const agyClient = new ObservingAgyClient();
+  const manager = new AgentManager({
+    clients: { antigravity: agyClient },
+    registry: storage,
+    logger,
+    mcpBaseUrl: "http://127.0.0.1:6767/mcp/agents",
+    resolvePaseoToolPolicy: (provider) => policies.get(provider),
+  });
+  managerRef = manager;
+
+  const compactAgent = await manager.createAgent(
+    { provider: "antigravity", cwd: workdir },
+    "00000000-0000-4000-8000-000000000191",
+    { workspaceId: undefined },
+  );
+  expect(observedPoliciesDuringCreate[0]).toEqual({ exposure: "compact" });
+  expect(manager.getPaseoToolPolicy(compactAgent.id)).toEqual({ exposure: "compact" });
+
+  policies.set("antigravity", { exposure: "full" });
+  const fullAgent = await manager.createAgent(
+    { provider: "antigravity", cwd: workdir },
+    "00000000-0000-4000-8000-000000000192",
+    { workspaceId: undefined },
+  );
+  expect(observedPoliciesDuringCreate[1]).toEqual({ exposure: "full" });
+  expect(manager.getPaseoToolPolicy(fullAgent.id)).toEqual({ exposure: "full" });
+
+  rmSync(workdir, { recursive: true, force: true });
+});
+
 test("voice-only delivery injects internal paseo MCP and native voiceOnly catalog even when Paseo tools are disabled", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
