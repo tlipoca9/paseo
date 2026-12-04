@@ -1,6 +1,9 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { RetainedPanel } from "@/components/retained-panel";
+import { RetainedChatContent } from "@/panels/retained-chat-content.web";
+import type { StreamScrollAnchorSnapshot } from "@/screens/workspace/workspace-ui-snapshot-store";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
 import type { StreamItem } from "@/types/stream";
 import type { DisclosureTriggerEdge, StreamRenderInput, StreamViewportHandle } from "./strategy";
@@ -542,5 +545,280 @@ describe("web virtualizer reconcile stability", () => {
     expect(timeline.scrollTop()).toBe(0);
     expect(timeline.rowTop("message-99")).toBe(1008);
     expect(timeline.rowTop("thought-0")).toBe(48);
+  });
+});
+
+describe("web session-switch scroll preservation", () => {
+  const resumeRouteRequest = {
+    agentId: "agent",
+    reason: "resume" as const,
+    requestKey: "server:agent:resume",
+  };
+
+  function mountRetainedTimeline(
+    historyMounted: StreamItem[],
+    options: {
+      active?: boolean;
+      useFreeze?: boolean;
+      historyVirtualized?: StreamItem[];
+      viewportHeight?: number;
+      routeBottomAnchorRequest?: StreamRenderInput["routeBottomAnchorRequest"];
+      isAuthoritativeHistoryReady?: boolean;
+      initialScrollAnchor?: StreamScrollAnchorSnapshot | null;
+      onScrollAnchorSnapshot?: (anchor: StreamScrollAnchorSnapshot) => void;
+    } = {},
+  ) {
+    const viewportHeight = options.viewportHeight ?? 200;
+    host.style.height = `${viewportHeight}px`;
+    const strategy = createWebStreamStrategy({ isMobileBreakpoint: false });
+    const viewportRef = React.createRef<StreamViewportHandle>();
+    const historyVirtualized = options.historyVirtualized ?? [];
+    let currentActive = options.active ?? true;
+    const useFreeze = options.useFreeze ?? false;
+    let currentInput: StreamRenderInput = {
+      agentId: "agent",
+      segments: { historyVirtualized, historyMounted, liveHead: [] },
+      boundary: {
+        hasVirtualizedHistory: historyVirtualized.length > 0,
+        hasMountedHistory: historyMounted.length > 0,
+        hasLiveHead: false,
+      },
+      renderers: {
+        renderHistoryVirtualizedRow: renderRow,
+        renderHistoryMountedRow: renderRow,
+        renderLiveHeadRow: renderRow,
+        renderLiveAuxiliary: () => null,
+      },
+      listEmptyComponent: null,
+      viewportRef,
+      routeBottomAnchorRequest:
+        options.routeBottomAnchorRequest !== undefined
+          ? options.routeBottomAnchorRequest
+          : resumeRouteRequest,
+      isAuthoritativeHistoryReady: options.isAuthoritativeHistoryReady ?? true,
+      onNearBottomChange: () => {},
+      onNearHistoryStart: async () => true,
+      isLoadingOlderHistory: false,
+      hasOlderHistory: false,
+      olderHistoryProgressKey: null,
+      scrollEnabled: true,
+      listStyle: null,
+      baseListContentContainerStyle: null,
+      forwardListContentContainerStyle: null,
+      contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
+      initialScrollAnchor: options.initialScrollAnchor ?? null,
+      onScrollAnchorSnapshot: options.onScrollAnchorSnapshot,
+    };
+
+    const renderTree = (
+      nextActive = currentActive,
+      overrides: Partial<StreamRenderInput> = {},
+    ) => {
+      currentActive = nextActive;
+      currentInput = { ...currentInput, ...overrides };
+      const content = strategy.render(currentInput);
+      root.render(
+        <RetainedPanel active={currentActive}>
+          {useFreeze ? <RetainedChatContent>{content}</RetainedChatContent> : content}
+        </RetainedPanel>,
+      );
+    };
+
+    act(() => renderTree(currentActive));
+
+    const getScroller = () => {
+      const element = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]');
+      if (!element) throw new Error("Expected agent chat scroll container");
+      return element;
+    };
+
+    const rowTop = (id: string) => {
+      const scroller = getScroller();
+      const element = host.querySelector<HTMLElement>(`[data-history-row-id="${id}"]`);
+      if (!element) throw new Error(`Expected row ${id}`);
+      return element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    };
+
+    return {
+      setActive: (nextActive: boolean, overrides?: Partial<StreamRenderInput>) =>
+        act(() => renderTree(nextActive, overrides)),
+      rerender: (overrides: Partial<StreamRenderInput>) =>
+        act(() => renderTree(currentActive, overrides)),
+      hold: (rowId: string, apply: () => void, triggerEdge: DisclosureTriggerEdge = "top") =>
+        act(() => viewportRef.current!.holdRow(rowId, apply, triggerEdge)),
+      scrollUp: (distance: number) =>
+        act(() => {
+          const scroller = getScroller();
+          scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -distance }));
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - distance);
+          scroller.dispatchEvent(new Event("scroll"));
+        }),
+      scrollTop: () => getScroller().scrollTop,
+      distanceFromEnd: () => {
+        const scroller = getScroller();
+        return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+      },
+      rowTop,
+      settle: (frames = 4) =>
+        act(async () => {
+          for (let frame = 0; frame < frames; frame += 1) {
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+          }
+        }),
+    };
+  }
+
+  it("restores bottom position after RetainedPanel display:none resets scrollTop to 0 with unchanged layout", async () => {
+    const history = Array.from({ length: 40 }, (_, index) => row(index));
+    const timeline = mountRetainedTimeline(history);
+    await timeline.settle();
+    const bottomScrollTop = timeline.scrollTop();
+    expect(bottomScrollTop).toBeGreaterThan(1000);
+    expect(timeline.distanceFromEnd()).toBeLessThanOrEqual(1);
+
+    // Real Chromium `display: none` resets scrollTop to 0.
+    timeline.setActive(false);
+    await timeline.settle();
+    expect(timeline.scrollTop()).toBe(0);
+
+    // Resuming with no new messages must not leave scrollTop stuck at 0.
+    timeline.setActive(true);
+    await timeline.settle();
+    expect(timeline.distanceFromEnd()).toBeLessThanOrEqual(1);
+    expect(timeline.scrollTop()).toBeGreaterThan(1000);
+  });
+
+  it("restores detached reading position across RetainedPanel display:none and Freeze suspend/resume", async () => {
+    const history = Array.from({ length: 80 }, (_, index) => row(index));
+    const timeline = mountRetainedTimeline(history.slice(60), {
+      historyVirtualized: history.slice(0, 60),
+      useFreeze: true,
+    });
+    await timeline.settle();
+    timeline.scrollUp(900);
+    await timeline.settle();
+
+    const savedScrollTop = timeline.scrollTop();
+    expect(savedScrollTop).toBeGreaterThan(1000);
+    expect(timeline.distanceFromEnd()).toBeGreaterThan(500);
+    const anchorTopBefore = timeline.rowTop("message-55");
+
+    timeline.setActive(false);
+    await timeline.settle();
+    expect(timeline.scrollTop()).toBe(0);
+
+    timeline.setActive(true);
+    await timeline.settle();
+    expect(Math.abs(timeline.scrollTop() - savedScrollTop)).toBeLessThanOrEqual(2);
+    expect(Math.abs(timeline.rowTop("message-55") - anchorTopBefore)).toBeLessThanOrEqual(2);
+  });
+
+  it("preserves detached position on fast tab switch after holdRow without Freeze", async () => {
+    const history = Array.from({ length: 40 }, (_, index) => row(index));
+    const timeline = mountRetainedTimeline(history, { useFreeze: false });
+    await timeline.settle();
+    const beforeHoldTop = timeline.scrollTop();
+    expect(beforeHoldTop).toBeGreaterThan(1000);
+
+    // Expanding a card near the bottom detaches followOutput via holdRow.
+    timeline.hold("message-38", () => {
+      const next = [...history];
+      next[38] = row(38, 220);
+      timeline.rerender({
+        segments: { historyVirtualized: [], historyMounted: next, liveHead: [] },
+      });
+    });
+    await timeline.settle();
+    const detachedTop = timeline.scrollTop();
+    expect(detachedTop).toBeGreaterThan(1000);
+
+    timeline.setActive(false);
+    timeline.setActive(true);
+    await timeline.settle();
+    expect(Math.abs(timeline.scrollTop() - detachedTop)).toBeLessThanOrEqual(2);
+  });
+
+  it("restores detached scroll snapshot after eviction remount even when routeBottomAnchorRequest is present", async () => {
+    const history = Array.from({ length: 60 }, (_, index) => row(index));
+    let savedSnapshot: StreamScrollAnchorSnapshot | null = null;
+    const firstMount = mountRetainedTimeline(history.slice(40), {
+      historyVirtualized: history.slice(0, 40),
+      onScrollAnchorSnapshot: (snapshot) => {
+        savedSnapshot = snapshot;
+      },
+    });
+    await firstMount.settle();
+    firstMount.scrollUp(700);
+    await firstMount.settle();
+    const expectedScrollTop = firstMount.scrollTop();
+    expect(expectedScrollTop).toBeGreaterThan(800);
+
+    // Simulate eviction (unmount).
+    act(() => root.unmount());
+    expect(savedSnapshot).not.toBeNull();
+    expect(savedSnapshot!.followOutput).toBe(false);
+    expect(savedSnapshot!.scrollTop).toBe(expectedScrollTop);
+
+    // Remount fresh with saved snapshot + AgentPanel's resume routeBottomAnchorRequest,
+    // including delayed authoritative history readiness.
+    root = createRoot(host);
+    const remount = mountRetainedTimeline(history.slice(40), {
+      historyVirtualized: history.slice(0, 40),
+      initialScrollAnchor: savedSnapshot,
+      routeBottomAnchorRequest: resumeRouteRequest,
+      isAuthoritativeHistoryReady: false,
+    });
+    await remount.settle();
+    remount.rerender({ isAuthoritativeHistoryReady: true });
+    await remount.settle();
+
+    expect(Math.abs(remount.scrollTop() - expectedScrollTop)).toBeLessThanOrEqual(2);
+    expect(remount.distanceFromEnd()).toBeGreaterThan(400);
+  });
+
+  it("anchors a background-mounted session to the bottom once it becomes active", async () => {
+    const history = Array.from({ length: 40 }, (_, index) => row(index));
+    const timeline = mountRetainedTimeline(history, { active: false });
+    await timeline.settle();
+
+    timeline.setActive(true);
+    await timeline.settle();
+    expect(timeline.distanceFromEnd()).toBeLessThanOrEqual(1);
+    expect(timeline.scrollTop()).toBeGreaterThan(1000);
+  });
+
+  it("preserves detached reading row and bottom anchor for tall non-virtualized rows across display:none", async () => {
+    const history = Array.from({ length: 30 }, (_, index) => row(index, 300));
+    const timeline = mountRetainedTimeline(history, { viewportHeight: 240, useFreeze: true });
+    await timeline.settle();
+    expect(timeline.distanceFromEnd()).toBeLessThanOrEqual(1);
+    const initialBottomTop = timeline.scrollTop();
+    expect(initialBottomTop).toBeGreaterThan(3000);
+
+    // 1. Follow-output at bottom survives display:none -> visible even with tall rows.
+    timeline.setActive(false);
+    await timeline.settle();
+    expect(timeline.scrollTop()).toBe(0);
+
+    timeline.setActive(true);
+    await timeline.settle();
+    expect(timeline.distanceFromEnd()).toBeLessThanOrEqual(1);
+    expect(timeline.scrollTop()).toBeGreaterThan(3000);
+
+    // 2. Detached mid-conversation row survives display:none -> visible without jumping to top or drifting rows.
+    timeline.scrollUp(1800);
+    await timeline.settle();
+    const anchorTopBefore = timeline.rowTop("message-20");
+    const savedScrollTop = timeline.scrollTop();
+    expect(savedScrollTop).toBeGreaterThan(1500);
+
+    timeline.setActive(false);
+    await timeline.settle();
+    expect(timeline.scrollTop()).toBe(0);
+
+    timeline.setActive(true);
+    await timeline.settle();
+    expect(timeline.scrollTop()).toBeGreaterThan(1000);
+    expect(Math.abs(timeline.rowTop("message-20") - anchorTopBefore)).toBeLessThanOrEqual(2);
   });
 });

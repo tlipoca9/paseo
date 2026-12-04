@@ -415,13 +415,13 @@ interface ResolvedInitialScrollState {
 function resolveInitialScrollState(
   initialScrollAnchor: StreamScrollAnchorSnapshot | null,
 ): ResolvedInitialScrollState {
-  if (!initialScrollAnchor) {
+  if (!initialScrollAnchor || initialScrollAnchor.followOutput) {
     return { followOutput: true, scrollTop: 0, pendingRestore: null };
   }
   return {
-    followOutput: initialScrollAnchor.followOutput,
+    followOutput: false,
     scrollTop: initialScrollAnchor.scrollTop,
-    pendingRestore: initialScrollAnchor.followOutput ? null : initialScrollAnchor,
+    pendingRestore: initialScrollAnchor,
   };
 }
 
@@ -530,6 +530,8 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
   const pendingScrollRestoreRef = useRef<StreamScrollAnchorSnapshot | null>(
     initialScrollState.pendingRestore,
   );
+  const satisfiedActivationKeyRef = useRef<string | null>(null);
+  const wasActiveForLayoutRestoreRef = useRef(false);
   const wasActiveForSnapshotRef = useRef(isActive);
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
@@ -674,10 +676,17 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     };
   }, []);
   // The scroll viewport keeps its width when the reading column changes.
-  // Track the effective column width for cached measurements and estimates.
+  // Track the effective column width for cached measurements and estimates, keeping
+  // the last non-zero width across `display: none` / <Freeze> reveal renders.
+  const lastMeasuredContentWidthRef = useRef<number | undefined>(undefined);
   const readContentWidth = () => {
     const available = rowsHostRef.current?.getBoundingClientRect().width;
-    return available ? Math.min(available, contentMaxWidth ?? available) : contentMaxWidth;
+    if (available) {
+      const resolved = Math.min(available, contentMaxWidth ?? available);
+      lastMeasuredContentWidthRef.current = resolved;
+      return resolved;
+    }
+    return lastMeasuredContentWidthRef.current ?? contentMaxWidth;
   };
   const contentWidth = readContentWidth();
   const rowVirtualizer = useVirtualizer({
@@ -705,7 +714,15 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     overscan: 8,
   });
   rowVirtualizerRef.current = rowVirtualizer;
+  const lastMeasuredWrapRef = useRef({ contentMaxWidth, outlineInset });
   useLayoutEffect(() => {
+    if (
+      lastMeasuredWrapRef.current.contentMaxWidth === contentMaxWidth &&
+      lastMeasuredWrapRef.current.outlineInset === outlineInset
+    ) {
+      return;
+    }
+    lastMeasuredWrapRef.current = { contentMaxWidth, outlineInset };
     // Discard offscreen sizes measured with the previous text wrapping.
     rowVirtualizer.measure();
   }, [contentMaxWidth, outlineInset, rowVirtualizer]);
@@ -900,17 +917,25 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
   }, []);
 
   useLayoutEffect(() => {
-    if (isActive) {
+    if (!isActive) {
+      wasActiveForLayoutRestoreRef.current = false;
+      wasFollowOutputLayoutActiveRef.current = false;
+      cancelPendingStickToBottom();
+      cancelDeferredLayoutPass();
+      lastProjectedRangeOffsetRef.current = null;
+      syncLayoutPassesRef.current = 0;
+      historyStartSettleSchedulerRef.current?.cancel();
+      clearMouseScrollGesture();
+      clearUpwardInputEvidence();
+      lastTouchClientYRef.current = null;
       return;
     }
-    cancelPendingStickToBottom();
-    cancelDeferredLayoutPass();
-    lastProjectedRangeOffsetRef.current = null;
-    syncLayoutPassesRef.current = 0;
-    historyStartSettleSchedulerRef.current?.cancel();
-    clearMouseScrollGesture();
-    clearUpwardInputEvidence();
-    lastTouchClientYRef.current = null;
+    return () => {
+      // Also reset across React <Suspense> / <Freeze> suspension cleanups so the
+      // next reveal runs the reactivation scroll-recovery checks after `display: none`.
+      wasActiveForLayoutRestoreRef.current = false;
+      wasFollowOutputLayoutActiveRef.current = false;
+    };
   }, [
     cancelDeferredLayoutPass,
     cancelPendingStickToBottom,
@@ -1147,6 +1172,58 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     }
   });
 
+  const tryRestorePendingDetachedScroll = useStableEvent((): boolean => {
+    const pendingRestore = pendingScrollRestoreRef.current;
+    if (!pendingRestore || !isActiveRef.current || !isActivationReady) {
+      return false;
+    }
+    const container = scrollContainerRef.current;
+    const restoredTop = restoreDetachedScrollOffset(container, pendingRestore);
+    if (restoredTop === null || !container) {
+      return false;
+    }
+    lastKnownScrollTopRef.current = restoredTop;
+    lastClampedBaselineScrollTopRef.current = restoredTop;
+    setFollowOutput(false);
+    pendingScrollRestoreRef.current = null;
+    satisfiedActivationKeyRef.current = activationKey;
+    readingAnchor.reset();
+    virtualOffsetListener.current?.(restoredTop, false);
+    return true;
+  });
+
+  // Chromium resets scrollTop to 0 when an ancestor hides a retained panel with `display: none`.
+  // Restore the last detached offset before reading-anchor reconciliation reads `container.scrollTop`.
+  const restoreRetainedDetachedScrollIfReset = useStableEvent((): boolean => {
+    if (
+      !isActiveRef.current ||
+      followOutputRef.current ||
+      pendingScrollRestoreRef.current !== null ||
+      isJumpSettling()
+    ) {
+      return false;
+    }
+    const container = scrollContainerRef.current;
+    const savedTop = lastKnownScrollTopRef.current;
+    if (
+      !container ||
+      savedTop <= USER_SCROLL_DELTA_EPSILON ||
+      container.scrollTop > USER_SCROLL_DELTA_EPSILON ||
+      !isScrollContainerMeasurable(container)
+    ) {
+      return false;
+    }
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const restoredTop = Math.max(0, Math.min(savedTop, maxScrollTop));
+    // Keep the unclamped pre-hide offset so reconcileReadingPosition projects the
+    // pinned reading row accurately even if offscreen rows temporarily collapsed.
+    lastClampedBaselineScrollTopRef.current = savedTop;
+    container.scrollTop = restoredTop;
+    lastKnownScrollTopRef.current = container.scrollTop;
+    virtualOffsetListener.current?.(container.scrollTop, false);
+    return true;
+  });
+
   // Apply row positions and their scroll correction in the same paint, including
   // the ordinary-to-virtualized handoff and measurements of newly mounted rows.
   useLayoutEffect(() => {
@@ -1155,6 +1232,15 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       lastProjectedRangeOffsetRef.current = null;
       syncLayoutPassesRef.current = 0;
       return;
+    }
+    const reactivating = !wasActiveForLayoutRestoreRef.current;
+    wasActiveForLayoutRestoreRef.current = true;
+    if (pendingScrollRestoreRef.current !== null) {
+      if (!tryRestorePendingDetachedScroll()) {
+        return;
+      }
+    } else if (reactivating) {
+      restoreRetainedDetachedScrollIfReset();
     }
     if (syncLayoutPassesRef.current >= MAX_SYNC_LAYOUT_PASSES) {
       scheduleDeferredLayoutPass();
@@ -1177,14 +1263,18 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     cancelDeferredLayoutPass,
     contentWidth,
     isActive,
+    isActivationReady,
     segments,
     virtualRows,
     measureVirtualizedRows,
     reconcileReadingPosition,
+    restoreRetainedDetachedScrollIfReset,
     scheduleDeferredLayoutPass,
+    tryRestorePendingDetachedScroll,
   ]);
 
   const stopFollowingOutputFromUserIntent = useStableEvent(() => {
+    pendingScrollRestoreRef.current = null;
     finishInitialFill();
     cancelPendingStickToBottom();
     if (followOutputRef.current) {
@@ -1225,6 +1315,9 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     // that clamp as a user scroll onto stale row geometry.
     const isBrowserClampScroll = scrolledUp && !userScrolledUp && isAtBottom;
     if (!isBrowserClampScroll) {
+      if (scrolledUp || scrolledDown) {
+        pendingScrollRestoreRef.current = null;
+      }
       lastKnownScrollTopRef.current = currentScrollTop;
       lastClampedBaselineScrollTopRef.current = currentScrollTop;
       if (!followOutputRef.current && !isJumpSettling() && (scrolledUp || scrolledDown)) {
@@ -1283,17 +1376,12 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
   }, [emitScrollAnchorSnapshot]);
 
   useLayoutEffect(() => {
-    if (!isActiveRef.current || !isActivationReady) {
+    if (!isActive || !isActivationReady) {
       return;
     }
-    const pendingRestore = pendingScrollRestoreRef.current;
-    if (pendingRestore && !hasRouteBottomAnchorRequest) {
-      const restoredTop = restoreDetachedScrollOffset(scrollContainerRef.current, pendingRestore);
-      if (restoredTop !== null) {
-        lastKnownScrollTopRef.current = restoredTop;
-        lastClampedBaselineScrollTopRef.current = restoredTop;
-        setFollowOutput(false);
-        pendingScrollRestoreRef.current = null;
+    if (pendingScrollRestoreRef.current !== null) {
+      if (tryRestorePendingDetachedScroll()) {
+        reconcileReadingPosition();
         if (scrollContainerRef.current) {
           reconcileProjectedRange(scrollContainerRef.current);
         }
@@ -1301,9 +1389,10 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       }
       return;
     }
-    if (hasRouteBottomAnchorRequest) {
-      pendingScrollRestoreRef.current = null;
+    if (satisfiedActivationKeyRef.current === activationKey) {
+      return;
     }
+    satisfiedActivationKeyRef.current = activationKey;
     if (hasRouteBottomAnchorRequest && !followOutputRef.current) {
       return;
     }
@@ -1329,17 +1418,21 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     activationKey,
     forceStickToBottom,
     hasRouteBottomAnchorRequest,
+    isActive,
     isActivationReady,
     reconcileProjectedRange,
+    reconcileReadingPosition,
     scheduleStickToBottom,
+    tryRestorePendingDetachedScroll,
     updateScrollMetrics,
   ]);
 
   // Following output is a layout invariant: rows, footer, and bottom offset must
   // reach the browser in the same paint.
   useLayoutEffect(() => {
+    const scrollContainer = scrollContainerRef.current;
     const layout: ActiveFollowOutputLayout = {
-      scrollContainer: scrollContainerRef.current,
+      scrollContainer,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
       activationKey,
@@ -1350,9 +1443,20 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       liveHead: segments.liveHead,
       virtualTotalSize,
     };
+    const scrollResetByHide = Boolean(
+      isActive &&
+      !wasFollowOutputLayoutActiveRef.current &&
+      followOutputRef.current &&
+      scrollContainer &&
+      scrollContainer.scrollTop <= USER_SCROLL_DELTA_EPSILON &&
+      (lastKnownScrollTopRef.current > USER_SCROLL_DELTA_EPSILON ||
+        scrollContainer.scrollHeight - scrollContainer.clientHeight >
+          AUTO_SCROLL_RESUME_THRESHOLD_PX),
+    );
     const resumedUnchangedLayout = Boolean(
       isActive &&
       !wasFollowOutputLayoutActiveRef.current &&
+      !scrollResetByHide &&
       lastActiveFollowOutputLayoutRef.current &&
       activeFollowOutputLayoutsEqual(lastActiveFollowOutputLayoutRef.current, layout),
     );
@@ -1427,6 +1531,13 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       evaluateHistoryStart();
     }
     const observer = new ResizeObserver(() => {
+      if (tryRestorePendingDetachedScroll()) {
+        reconcileReadingPosition();
+        reconcileProjectedRange(scrollContainer);
+        updateScrollMetrics();
+        evaluateHistoryStart();
+        return;
+      }
       flushVirtualizedRowResize();
       const nextGeometry = getObservedViewportGeometry(scrollContainer);
       if (pendingResumeGeometryCheckRef.current) {
@@ -1434,7 +1545,11 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         reportReadingPosition();
         const previousGeometry = lastObservedViewportGeometryRef.current;
         lastObservedViewportGeometryRef.current = nextGeometry;
-        if (previousGeometry && observedViewportGeometriesEqual(previousGeometry, nextGeometry)) {
+        if (
+          previousGeometry &&
+          observedViewportGeometriesEqual(previousGeometry, nextGeometry) &&
+          (!followOutputRef.current || isScrollContainerAtBottom(scrollContainer))
+        ) {
           return;
         }
       } else {
@@ -1480,6 +1595,8 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     scheduleHistoryStartPrependSettle,
     isHistoryStartSettling,
     forceStickToBottom,
+    reconcileProjectedRange,
+    tryRestorePendingDetachedScroll,
     updateScrollMetrics,
     measureVirtualizedRows,
   ]);
@@ -1655,6 +1772,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     const handle: StreamViewportHandle = {
       focus: () => scrollContainerRef.current?.focus({ preventScroll: true }),
       scrollToBottom: () => {
+        pendingScrollRestoreRef.current = null;
         setFollowOutput(true);
         cancelPendingStickToBottom();
         forceStickToBottom();
@@ -1666,6 +1784,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         scheduleStickToBottom();
       },
       holdRow: (rowId, apply, triggerEdge) => {
+        pendingScrollRestoreRef.current = null;
         cancelPendingStickToBottom();
         setFollowOutput(false);
         const row = measureRows()?.find((candidate) => candidate.id === rowId);
@@ -1677,7 +1796,10 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         disclosurePendingRef.current = true;
         apply();
       },
-      scrollToMessage,
+      scrollToMessage: (messageId) => {
+        pendingScrollRestoreRef.current = null;
+        scrollToMessage(messageId);
+      },
     };
     viewportRef.current = handle;
     return () => {
@@ -1754,9 +1876,10 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       flexDirection: "column",
       width: "100%",
       minWidth: 0,
+      // Virtualized rows are already windowed by TanStack Virtual and must report their
+      // real DOM heights for overscan rows; `content-visibility: auto` substitutes the
+      // placeholder intrinsic size offscreen and triggers ResizeObserver feedback loops.
       contain: "layout style paint",
-      contentVisibility: "auto",
-      containIntrinsicSize: "auto 120px",
       transform: `translateY(${start - VIRTUALIZER_SCROLL_MARGIN_PX}px)`,
     }),
     [],
