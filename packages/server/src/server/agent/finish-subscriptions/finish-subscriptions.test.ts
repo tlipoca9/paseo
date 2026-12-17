@@ -1989,3 +1989,75 @@ describe("reciprocal finish subscriptions and finish-notice origin tracking", ()
     }
   });
 });
+
+describe("finishSubscriptions read-only observation API", () => {
+  test("lists coalesced active watches, emits updates for pending/following/completion, and clears on archive", async () => {
+    const state = await scenario();
+    const snapshots: Array<ReturnType<FinishSubscriptions["list"]>> = [];
+    const unsubscribe = state.service.subscribe((items) => snapshots.push(items));
+
+    expect(state.service.list()).toEqual([]);
+
+    await state.service.register({ ...intent, childAgentId: "child-1" });
+    await until(() => state.observation.waits.length === 1);
+
+    const afterRegister = state.service.list();
+    expect(afterRegister).toHaveLength(1);
+    expect(afterRegister[0]).toMatchObject({
+      callerAgentId: intent.callerAgentId,
+      childAgentId: "child-1",
+      pending: false,
+    });
+    expect(afterRegister[0]?.createdAt).toBeTruthy();
+    expect(snapshots).toHaveLength(1);
+
+    // A queued follow-up for the same (caller, child) pair coalesces into the single active entry.
+    const queuedFollowUp = await state.service.register(
+      { ...intent, childAgentId: "child-1", messageId: "msg-queued" },
+      true,
+    );
+    expect(state.service.list()).toHaveLength(1);
+    expect(state.service.list()[0]?.pending).toBe(false);
+
+    // A separate child registered as pending dispatch appears with pending: true until accepted.
+    const pendingSecond = await state.service.register(
+      { ...intent, childAgentId: "child-2", serverId: "remote-1", messageId: "msg-2" },
+      true,
+    );
+    expect(state.service.list()).toEqual([
+      expect.objectContaining({ childAgentId: "child-1", pending: false }),
+      expect.objectContaining({ childAgentId: "child-2", serverId: "remote-1", pending: true }),
+    ]);
+
+    pendingSecond.accept();
+    expect(state.service.list()).toEqual([
+      expect.objectContaining({ childAgentId: "child-1", pending: false }),
+      expect.objectContaining({ childAgentId: "child-2", serverId: "remote-1", pending: false }),
+    ]);
+
+    // Rejecting the queued follow-up preserves the active watch on child-1.
+    await queuedFollowUp.reject();
+    expect(state.service.list()).toHaveLength(2);
+
+    // Entering silent follow mode updates followingSince and notifies subscribers.
+    state.observation.work.set("child-1", ["background work"]);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child-1"));
+    await until(() => state.delivery.prompts.length === 1);
+    state.delivery.acknowledgments[0]!.resolve("steered");
+    const childOneFollowing = () => {
+      for (const item of state.service.list()) {
+        if (item.childAgentId === "child-1") return item.followingSince;
+      }
+      return undefined;
+    };
+    await expect.poll(childOneFollowing).toBeTruthy();
+
+    // Archiving the caller cancels its pending watches immediately and notifies subscribers.
+    await state.service.archive(intent.callerAgentId);
+    expect(state.service.list()).toEqual([]);
+    expect(await state.store.list()).toEqual([]);
+    expect(snapshots.at(-1)).toEqual([]);
+
+    unsubscribe();
+  });
+});

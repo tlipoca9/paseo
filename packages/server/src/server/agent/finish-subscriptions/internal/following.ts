@@ -38,6 +38,8 @@ interface Options {
   reportedToCaller?: () => boolean;
   /** Called once a turn completes so a subsequent turn_started resets per-turn report state. */
   onTurnCompleted?: () => void;
+  /** Called after `followingSince` is persisted when a child enters silent follow mode. */
+  onFollowing?: (followingSince: string) => void;
   reasonFor(result: FinishObservationResult): FinishNotificationReason;
 }
 
@@ -71,6 +73,7 @@ export function createFollowing(options: Options) {
     // A restart keeps following instead of waiting for another turn end.
     for (const record of options.records) await options.store.put({ ...record, followingSince });
     since = followingSince;
+    options.onFollowing?.(followingSince);
   }
 
   return {

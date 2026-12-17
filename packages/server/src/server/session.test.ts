@@ -362,6 +362,7 @@ interface SessionForTestOptions {
   workspaceLabelService?: WorkspaceLabelService;
   agentMessages?: SessionOptions["agentMessages"];
   agentQueue?: AgentQueueBackend;
+  finishSubscriptions?: SessionOptions["finishSubscriptions"];
   messageReceipts?: SessionOptions["messageReceipts"];
 }
 
@@ -402,6 +403,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
     agentQueue: options.agentQueue,
+    finishSubscriptions: options.finishSubscriptions,
     creationService: createTestCreationService(),
     clientId: options.clientId ?? "test-client",
     onMessage: (message) => messages.push(message),
@@ -6366,6 +6368,156 @@ test.each([
     await session.cleanup();
   },
 );
+
+test("lists and pushes visible agent finish subscriptions with callerWorkspaceId", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const activeCaller = createStoredAgentRecord({
+    id: "agent-root",
+    cwd: "/tmp/repo",
+    workspaceId: "wks-root",
+  });
+  const archivedCaller = createStoredAgentRecord({
+    id: "agent-archived",
+    cwd: "/tmp/repo",
+    workspaceId: "wks-archived",
+    archivedAt: "2026-12-17T06:00:00.000Z",
+  });
+  const internalCaller = createStoredAgentRecord({
+    id: "agent-internal",
+    cwd: "/tmp/repo",
+    workspaceId: "wks-internal",
+    internal: true,
+  });
+  const records = new Map([
+    [activeCaller.id, activeCaller],
+    [archivedCaller.id, archivedCaller],
+    [internalCaller.id, internalCaller],
+  ]);
+
+  let current = [
+    {
+      id: "sub-visible",
+      callerAgentId: activeCaller.id,
+      childAgentId: "child-1",
+      pending: false,
+      createdAt: "2026-12-17T07:00:00.000Z",
+    },
+    {
+      id: "sub-archived",
+      callerAgentId: archivedCaller.id,
+      childAgentId: "child-2",
+      pending: false,
+    },
+    {
+      id: "sub-internal",
+      callerAgentId: internalCaller.id,
+      childAgentId: "child-3",
+      pending: false,
+    },
+  ];
+  let listener: ((items: typeof current) => void) | undefined;
+
+  const session = createSessionForTest({
+    messages,
+    permissions: ["workspace.read"],
+    agentManager: { getAgent: () => undefined },
+    agentStorage: { get: async (id: string) => records.get(id) ?? null },
+    finishSubscriptions: {
+      list: () => current,
+      subscribe: (cb) => {
+        listener = cb;
+        return () => {
+          listener = undefined;
+        };
+      },
+    },
+  });
+
+  await session.handleMessage({
+    type: "agent.finish_subscriptions.list.request",
+    requestId: "fs-list-all",
+  });
+  expect(findByType(messages, "agent.finish_subscriptions.list.response")?.payload).toEqual({
+    requestId: "fs-list-all",
+    items: [
+      {
+        id: "sub-visible",
+        callerAgentId: "agent-root",
+        callerWorkspaceId: "wks-root",
+        childAgentId: "child-1",
+        pending: false,
+        createdAt: "2026-12-17T07:00:00.000Z",
+      },
+    ],
+    error: null,
+  });
+
+  await session.handleMessage({
+    type: "agent.finish_subscriptions.list.request",
+    requestId: "fs-list-other",
+    callerAgentId: "agent-other",
+  });
+  expect(
+    messages.find(
+      (m) =>
+        m.type === "agent.finish_subscriptions.list.response" &&
+        m.payload.requestId === "fs-list-other",
+    ),
+  ).toEqual({
+    type: "agent.finish_subscriptions.list.response",
+    payload: { requestId: "fs-list-other", items: [], error: null },
+  });
+
+  // No update pushed before subscribing.
+  expect(listener).toBeUndefined();
+
+  await session.handleMessage({
+    type: "session.events.set_subscription.request",
+    requestId: "fs-sub",
+    events: ["agent.finish_subscriptions.update"],
+  });
+  expect(listener).toBeDefined();
+
+  current = [
+    ...current,
+    {
+      id: "sub-second",
+      callerAgentId: activeCaller.id,
+      childAgentId: "child-4",
+      serverId: "remote-host",
+      pending: true,
+      createdAt: "2026-12-17T07:01:00.000Z",
+    } as (typeof current)[number],
+  ];
+  listener?.(current);
+
+  await expect
+    .poll(() => findByType(messages, "agent.finish_subscriptions.update")?.payload)
+    .toEqual({
+      items: [
+        {
+          id: "sub-visible",
+          callerAgentId: "agent-root",
+          callerWorkspaceId: "wks-root",
+          childAgentId: "child-1",
+          pending: false,
+          createdAt: "2026-12-17T07:00:00.000Z",
+        },
+        {
+          id: "sub-second",
+          callerAgentId: "agent-root",
+          callerWorkspaceId: "wks-root",
+          childAgentId: "child-4",
+          serverId: "remote-host",
+          pending: true,
+          createdAt: "2026-12-17T07:01:00.000Z",
+        },
+      ],
+    });
+
+  await session.cleanup();
+  expect(listener).toBeUndefined();
+});
 
 test("publishes the current dormant inventory when an older update waits on storage", async () => {
   const messages: SessionOutboundMessage[] = [];

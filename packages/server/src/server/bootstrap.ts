@@ -1632,6 +1632,11 @@ async function assemblePaseoDaemon({
       .catch((err) =>
         logger.warn({ err, agentId }, "Could not remove archived agent's change request watches"),
       );
+    await finishSubscriptions
+      .archive(agentId)
+      .catch((err) =>
+        logger.warn({ err, agentId }, "Could not remove archived agent's finish subscriptions"),
+      );
     try {
       await scheduleService.completeForAgent(agentId);
     } catch (error) {
@@ -2143,6 +2148,7 @@ async function assemblePaseoDaemon({
               config.pushNotifications,
               tunnelManager,
               agentMessageQueueStore,
+              finishSubscriptions,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();

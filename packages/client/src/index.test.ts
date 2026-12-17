@@ -2485,3 +2485,107 @@ test("agent queue asks for a host update when the daemon lacks agentMessageQueue
   expect(() => handle.queue.subscribe(() => {})).toThrow("Update the host");
   await client.close();
 });
+
+const FINISH_SUBSCRIPTIONS_FEATURES = {
+  ownedSubscriptions: true,
+  agentFinishSubscriptions: true,
+};
+
+const FINISH_SUB_A = {
+  id: "sub-a",
+  callerAgentId: "agent-a",
+  callerWorkspaceId: "wks-a",
+  childAgentId: "child-1",
+  pending: false,
+  createdAt: "2026-12-17T07:00:00.000Z",
+};
+
+const FINISH_SUB_B = {
+  id: "sub-b",
+  callerAgentId: "agent-b",
+  callerWorkspaceId: "wks-b",
+  childAgentId: "child-2",
+  pending: true,
+};
+
+test("agents.finishSubscriptions lists and subscribes with optional caller filtering", async () => {
+  const { client, ws } = await connectClient(FINISH_SUBSCRIPTIONS_FEATURES);
+
+  const pendingList = client.agents.finishSubscriptions.list({ callerAgentId: "agent-a" });
+  const listReq = parseSentSessionMessage(ws.sent.at(-1));
+  expect(listReq).toMatchObject({
+    type: "agent.finish_subscriptions.list.request",
+    callerAgentId: "agent-a",
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.finish_subscriptions.list.response",
+      payload: { requestId: listReq.requestId, items: [FINISH_SUB_A], error: null },
+    }),
+  );
+  await expect(pendingList).resolves.toEqual([FINISH_SUB_A]);
+
+  const receivedAll: unknown[] = [];
+  const receivedFiltered: unknown[] = [];
+  const unsubAll = client.agents.finishSubscriptions.subscribe((items) => receivedAll.push(items));
+  expect(parseSentSessionMessage(ws.sent.at(-1))).toMatchObject({
+    type: "session.events.set_subscription.request",
+    events: ["agent.finish_subscriptions.update"],
+  });
+  acknowledgeObservation(ws, "finish-sub-all");
+  const initialAllReq = parseSentSessionMessage(ws.sent.at(-1));
+  ws.message(
+    sessionMessage({
+      type: "agent.finish_subscriptions.list.response",
+      payload: { requestId: initialAllReq.requestId, items: [FINISH_SUB_A], error: null },
+    }),
+  );
+  await vi.waitFor(() => expect(receivedAll).toEqual([[FINISH_SUB_A]]));
+
+  const unsubFiltered = client.agents.finishSubscriptions.subscribe(
+    (items) => receivedFiltered.push(items),
+    { callerAgentId: "agent-b" },
+  );
+  acknowledgeObservation(ws, "finish-sub-b");
+  const initialBReq = parseSentSessionMessage(ws.sent.at(-1));
+  expect(initialBReq).toMatchObject({
+    type: "agent.finish_subscriptions.list.request",
+    callerAgentId: "agent-b",
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.finish_subscriptions.list.response",
+      payload: { requestId: initialBReq.requestId, items: [], error: null },
+    }),
+  );
+  await vi.waitFor(() => expect(receivedFiltered).toEqual([[]]));
+
+  ws.message(
+    sessionMessage({
+      type: "agent.finish_subscriptions.update",
+      payload: { subscriptionId: "finish-sub-all", items: [FINISH_SUB_A, FINISH_SUB_B] },
+    }),
+  );
+  ws.message(
+    sessionMessage({
+      type: "agent.finish_subscriptions.update",
+      payload: { subscriptionId: "finish-sub-b", items: [FINISH_SUB_A, FINISH_SUB_B] },
+    }),
+  );
+  await vi.waitFor(() => {
+    expect(receivedAll).toEqual([[FINISH_SUB_A], [FINISH_SUB_A, FINISH_SUB_B]]);
+    expect(receivedFiltered).toEqual([[], [FINISH_SUB_B]]);
+  });
+
+  unsubAll();
+  unsubFiltered();
+  await client.close();
+});
+
+test("agents.finishSubscriptions asks for a host update when the daemon lacks agentFinishSubscriptions", async () => {
+  const { client } = await connectClient({ ownedSubscriptions: true });
+
+  await expect(client.agents.finishSubscriptions.list()).rejects.toThrow("Update the host");
+  expect(() => client.agents.finishSubscriptions.subscribe(() => {})).toThrow("Update the host");
+  await client.close();
+});

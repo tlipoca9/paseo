@@ -2303,6 +2303,12 @@ export const AgentBackgroundWorkStopRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
+export const AgentFinishSubscriptionsListRequestMessageSchema = z.object({
+  type: z.literal("agent.finish_subscriptions.list.request"),
+  requestId: z.string(),
+  callerAgentId: z.string().min(1).optional(),
+});
+
 export const QueuedMessageSenderSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("user") }),
   z.object({
@@ -3819,6 +3825,7 @@ export const SessionEventSubscriptionSchema = z.enum([
   "workspace_setup_progress",
   "agent.provider_subagents.update",
   "agent.background_work.update",
+  "agent.finish_subscriptions.update",
   "terminal_attention_required",
   "plugin.notification",
   "status.server_info",
@@ -3994,6 +4001,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProviderSubagentListRequestMessageSchema,
   AgentBackgroundWorkListRequestMessageSchema,
   AgentBackgroundWorkStopRequestMessageSchema,
+  AgentFinishSubscriptionsListRequestMessageSchema,
   AgentQueueSyncRequestMessageSchema,
   AgentQueueWithdrawRequestMessageSchema,
   AgentQueuePromoteRequestMessageSchema,
@@ -4484,6 +4492,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentBackgroundWork: z.boolean().optional(),
         // COMPAT(agentBackgroundWorkStop): added after v0.15.0, remove after 2027-05-03.
         agentBackgroundWorkStop: z.boolean().optional(),
+        // COMPAT(agentFinishSubscriptions): added in v0.19.2; remove gate after 2027-06-17.
+        agentFinishSubscriptions: z.boolean().optional(),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
@@ -5710,6 +5720,37 @@ export const AgentBackgroundWorkUpdateMessageSchema = z.object({
     subscriptionId: z.string().optional(),
     agentId: z.string(),
     items: z.array(AgentBackgroundWorkItemSchema),
+  }),
+});
+
+export const AgentFinishSubscriptionItemSchema = z.object({
+  id: z.string(),
+  callerAgentId: z.string(),
+  callerWorkspaceId: z.string().optional(),
+  childAgentId: z.string(),
+  serverId: z.string().optional(),
+  pending: z.boolean(),
+  createdAt: z.string().optional(),
+  followingSince: z.string().optional(),
+});
+
+export type AgentFinishSubscriptionItemPayload = z.infer<typeof AgentFinishSubscriptionItemSchema>;
+
+export const AgentFinishSubscriptionsListResponseMessageSchema = z.object({
+  type: z.literal("agent.finish_subscriptions.list.response"),
+  payload: z.object({
+    requestId: z.string(),
+    items: z.array(AgentFinishSubscriptionItemSchema),
+    error: z.string().nullable(),
+  }),
+});
+
+// Event push delivered through session.events.set_subscription; each update replaces the host list.
+export const AgentFinishSubscriptionsUpdateMessageSchema = z.object({
+  type: z.literal("agent.finish_subscriptions.update"),
+  payload: z.object({
+    subscriptionId: z.string().optional(),
+    items: z.array(AgentFinishSubscriptionItemSchema),
   }),
 });
 
@@ -8414,6 +8455,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentBackgroundWorkListResponseMessageSchema,
   AgentBackgroundWorkStopResponseMessageSchema,
   AgentBackgroundWorkUpdateMessageSchema,
+  AgentFinishSubscriptionsListResponseMessageSchema,
+  AgentFinishSubscriptionsUpdateMessageSchema,
   AgentQueueSyncResponseMessageSchema,
   AgentQueueWithdrawResponseMessageSchema,
   AgentQueuePromoteResponseMessageSchema,

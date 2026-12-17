@@ -44,6 +44,8 @@ import {
   isDaemonBackgroundWorkItem,
   type AgentBackgroundWorkItem,
 } from "./agent/background-work/index.js";
+import type { FinishSubscriptions } from "./agent/finish-subscriptions/index.js";
+import type { AgentFinishSubscriptionItemPayload } from "@getpaseo/protocol/messages";
 import equal from "fast-deep-equal";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { SessionDelivery, type OwnedSubscription } from "./session/owned-subscriptions/index.js";
@@ -624,6 +626,7 @@ export interface SessionOptions {
   messageReceipts: Pick<MessageReceipts, "send" | "accept">;
   agentMessages: AgentMessageDelivery;
   agentQueue?: AgentQueueBackend;
+  finishSubscriptions?: Pick<FinishSubscriptions, "list" | "subscribe">;
   creationService: Pick<CreationService, "create" | "subscribe">;
   projectRegistry: ProjectRegistry;
   workspaceRegistry: WorkspaceRegistry;
@@ -987,7 +990,11 @@ export class Session {
     return this.pluginRuntime ?? null;
   }
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
+  private readonly finishSubscriptions: SessionOptions["finishSubscriptions"];
   private unsubscribeAgentEvents: (() => void) | null = null;
+  private unsubscribeFinishSubscriptions: (() => void) | null = null;
+  private finishSubscriptionsUpdateQueue: Promise<void> = Promise.resolve();
+  private lastEmittedFinishSubscriptions: AgentFinishSubscriptionItemPayload[] | null = null;
   private unsubscribeProjectMutations: (() => void) | null = null;
   private unsubscribePluginChanges: (() => void) | null = null;
   private unsubscribeUsageReports: (() => void) | null = null;
@@ -1150,6 +1157,7 @@ export class Session {
     this.agentMessages = options.agentMessages;
     this.ownsAgentQueue = !options.agentQueue;
     this.agentQueue = this.resolveAgentQueue(options);
+    this.finishSubscriptions = options.finishSubscriptions;
     this.creationService = options.creationService;
     this.projectIcons = new ProjectIconReader(paseoHome);
     this.worktreesRoot = worktreesRoot;
@@ -2268,6 +2276,20 @@ export class Session {
     if (!agents) {
       this.unsubscribeAgentEvents?.();
       this.unsubscribeAgentEvents = null;
+    }
+    const observingFinishSubscriptions = this.wantsEvent("agent.finish_subscriptions.update");
+    if (
+      observingFinishSubscriptions &&
+      this.finishSubscriptions &&
+      !this.unsubscribeFinishSubscriptions
+    ) {
+      this.unsubscribeFinishSubscriptions = this.finishSubscriptions.subscribe(() => {
+        this.enqueueFinishSubscriptionsUpdate();
+      });
+    } else if (!observingFinishSubscriptions) {
+      this.unsubscribeFinishSubscriptions?.();
+      this.unsubscribeFinishSubscriptions = null;
+      this.lastEmittedFinishSubscriptions = null;
     }
     this.refreshWorkspaceProducers(workspaces);
     this.refreshCatalogProducers(legacy);
@@ -3628,6 +3650,8 @@ export class Session {
         return this.handleAgentBackgroundWorkListRequest(msg);
       case "agent.background_work.stop.request":
         return this.handleAgentBackgroundWorkStopRequest(msg);
+      case "agent.finish_subscriptions.list.request":
+        return this.handleAgentFinishSubscriptionsListRequest(msg);
       case "agent.queue.sync.request":
         return this.handleAgentQueueSyncRequest(msg, source);
       case "agent.queue.withdraw.request":
@@ -4307,6 +4331,9 @@ export class Session {
         requestId,
       },
     });
+    if (this.wantsEvent("agent.finish_subscriptions.update")) {
+      this.enqueueFinishSubscriptionsUpdate();
+    }
   }
 
   private async archiveAgentForClose(
@@ -10066,6 +10093,95 @@ export class Session {
     }
   }
 
+  private async handleAgentFinishSubscriptionsListRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.finish_subscriptions.list.request" }>,
+  ): Promise<void> {
+    try {
+      const items = await this.readVisibleFinishSubscriptions(msg.callerAgentId);
+      this.emit({
+        type: "agent.finish_subscriptions.list.response",
+        payload: {
+          requestId: msg.requestId,
+          items,
+          error: null,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "agent.finish_subscriptions.list.response",
+        payload: {
+          requestId: msg.requestId,
+          items: [],
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  }
+
+  private enqueueFinishSubscriptionsUpdate(): void {
+    this.finishSubscriptionsUpdateQueue = this.finishSubscriptionsUpdateQueue
+      .then(async () => {
+        if (this.isCleanedUp || !this.wantsEvent("agent.finish_subscriptions.update")) return;
+        const items = await this.readVisibleFinishSubscriptions();
+        if (this.isCleanedUp || !this.wantsEvent("agent.finish_subscriptions.update")) return;
+        if (
+          this.lastEmittedFinishSubscriptions &&
+          equal(this.lastEmittedFinishSubscriptions, items)
+        ) {
+          return;
+        }
+        this.lastEmittedFinishSubscriptions = items;
+        this.emit({
+          type: "agent.finish_subscriptions.update",
+          payload: { items },
+        });
+        return undefined;
+      })
+      .catch((error) => {
+        this.sessionLogger.error({ err: error }, "Failed to emit finish subscriptions update");
+      });
+  }
+
+  private async readVisibleFinishSubscriptions(
+    callerAgentId?: string,
+  ): Promise<AgentFinishSubscriptionItemPayload[]> {
+    const raw = this.finishSubscriptions?.list() ?? [];
+    const filtered = callerAgentId
+      ? raw.filter((item) => item.callerAgentId === callerAgentId)
+      : raw;
+    if (filtered.length === 0) return [];
+    const callers = new Map<string, { visible: boolean; workspaceId?: string }>();
+    for (const item of filtered) {
+      if (callers.has(item.callerAgentId)) continue;
+      const target = await this.resolveVisibleAgent(item.callerAgentId);
+      if ("error" in target) {
+        callers.set(item.callerAgentId, { visible: false });
+      } else {
+        const workspaceId = target.agent?.workspaceId ?? target.record?.workspaceId;
+        callers.set(item.callerAgentId, {
+          visible: true,
+          ...(workspaceId ? { workspaceId } : {}),
+        });
+      }
+    }
+    const items: AgentFinishSubscriptionItemPayload[] = [];
+    for (const item of filtered) {
+      const caller = callers.get(item.callerAgentId);
+      if (!caller?.visible) continue;
+      items.push({
+        id: item.id,
+        callerAgentId: item.callerAgentId,
+        ...(caller.workspaceId ? { callerWorkspaceId: caller.workspaceId } : {}),
+        childAgentId: item.childAgentId,
+        ...(item.serverId ? { serverId: item.serverId } : {}),
+        pending: item.pending,
+        ...(item.createdAt ? { createdAt: item.createdAt } : {}),
+        ...(item.followingSince ? { followingSince: item.followingSince } : {}),
+      });
+    }
+    return items;
+  }
+
   private resolveAgentQueue(options: SessionOptions): AgentQueueBackend {
     if (options.agentQueue) return options.agentQueue;
     return createAgentQueueBackend({
@@ -11178,6 +11294,9 @@ export class Session {
       this.unsubscribeAgentEvents();
       this.unsubscribeAgentEvents = null;
     }
+    this.unsubscribeFinishSubscriptions?.();
+    this.unsubscribeFinishSubscriptions = null;
+    this.lastEmittedFinishSubscriptions = null;
     if (this.ownsAgentQueue) {
       this.agentQueue.close();
     }
@@ -11289,6 +11408,7 @@ function sessionEventCategory(message: SessionOutboundMessage): SessionEventSubs
     case "workspace_setup_progress":
     case "agent.provider_subagents.update":
     case "agent.background_work.update":
+    case "agent.finish_subscriptions.update":
     case "terminal_attention_required":
     case "plugin.notification":
     case "activity_log":
@@ -11319,6 +11439,7 @@ function legacyWantsEvent(
       return capabilities.has(CLIENT_CAPS.providerSubagents);
     // Old apps parse outbound messages strictly and do not know this type.
     case "agent.background_work.update":
+    case "agent.finish_subscriptions.update":
     case "plugin.notification":
     // Older apps poll usage instead; this event only reaches sources that ask for it.
     case "status.usage_report_changed":

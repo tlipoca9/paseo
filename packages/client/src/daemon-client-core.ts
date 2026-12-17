@@ -1370,6 +1370,9 @@ type CorrelatedResponsePayload<TType extends CorrelatedResponseType> =
 export type AgentBackgroundWorkListPayload =
   CorrelatedResponsePayload<"agent.background_work.list.response">;
 export type AgentBackgroundWorkItem = AgentBackgroundWorkListPayload["items"][number];
+export type AgentFinishSubscriptionsListPayload =
+  CorrelatedResponsePayload<"agent.finish_subscriptions.list.response">;
+export type AgentFinishSubscriptionItem = AgentFinishSubscriptionsListPayload["items"][number];
 export type AgentQueueItem = QueuedAgentMessagePayload;
 export interface AgentQueueListResult {
   held: boolean;
@@ -4631,6 +4634,39 @@ export class DaemonClientCore {
     // COMPAT(agentBackgroundWork): added after v0.11.0-beta.5, remove gate after 2027-04-06.
     if (this.lastServerInfoMessage?.features?.agentBackgroundWork !== true) {
       throw new Error("Update the host to see an agent's background work.");
+    }
+  }
+
+  async listAgentFinishSubscriptions(
+    options: { callerAgentId?: string; requestId?: string; timeout?: number } = {},
+  ): Promise<AgentFinishSubscriptionItem[]> {
+    this.assertAgentFinishSubscriptionsSupported();
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.finish_subscriptions.list.response">(
+        {
+          requestId: options.requestId,
+          timeout: options.timeout,
+          message: {
+            type: "agent.finish_subscriptions.list.request",
+            ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+          },
+        },
+      );
+    if (payload.error) throw new Error(payload.error);
+    return payload.items;
+  }
+
+  observeAgentFinishSubscriptions(
+    options: { signal?: AbortSignal } = {},
+  ): OwnedSubscription<CorrelatedResponsePayload<"session.events.set_subscription.response">> {
+    this.assertAgentFinishSubscriptionsSupported();
+    return this.observeEvents(["agent.finish_subscriptions.update"], options);
+  }
+
+  private assertAgentFinishSubscriptionsSupported(): void {
+    // COMPAT(agentFinishSubscriptions): added in v0.19.2; remove gate after 2027-06-17.
+    if (this.lastServerInfoMessage?.features?.agentFinishSubscriptions !== true) {
+      throw new Error("Update the host to observe finish subscriptions.");
     }
   }
 

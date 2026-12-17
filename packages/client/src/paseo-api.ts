@@ -97,6 +97,7 @@ export type {
 import type { PluginTimelineItem } from "@getpaseo/protocol/agent-types";
 import type {
   AgentBackgroundWorkItem,
+  AgentFinishSubscriptionItem,
   AgentQueueItem,
   AgentQueueListResult,
   AgentQueuePromoteResult,
@@ -457,6 +458,33 @@ export interface PaseoAgentBackgroundWorkSubscribeOptions {
   onError?: (error: unknown) => void;
 }
 
+export type PaseoAgentFinishSubscription = AgentFinishSubscriptionItem;
+
+export interface PaseoAgentFinishSubscriptionsListOptions {
+  callerAgentId?: string;
+  requestId?: string;
+  timeout?: number;
+}
+
+export interface PaseoAgentFinishSubscriptionsSubscribeOptions {
+  callerAgentId?: string;
+  /** Receives the error when reading the current list fails. */
+  onError?: (error: unknown) => void;
+}
+
+export interface PaseoAgentFinishSubscriptionsHandle {
+  /** Reads active notifyOnFinish subscriptions once. */
+  list(options?: PaseoAgentFinishSubscriptionsListOptions): Promise<PaseoAgentFinishSubscription[]>;
+  /**
+   * Calls `listener` with the active finish subscriptions once established, again after each
+   * reconnect, then whenever the list changes. Returns the unsubscribe function.
+   */
+  subscribe(
+    listener: (items: PaseoAgentFinishSubscription[]) => void,
+    options?: PaseoAgentFinishSubscriptionsSubscribeOptions,
+  ): () => void;
+}
+
 export type PaseoAgentQueueItem = AgentQueueItem;
 export type PaseoAgentQueueState = AgentQueueListResult;
 export type PaseoAgentQueueWithdrawResult = AgentQueueWithdrawResult;
@@ -583,6 +611,8 @@ export interface PaseoAgentActions {
   list(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
   ref(agent: string | PaseoAgent): PaseoAgentHandle;
   create(options: PaseoAgentCreateOptions): Promise<PaseoAgentHandle>;
+  /** Live active `notifyOnFinish` callback subscriptions on this host. */
+  readonly finishSubscriptions: PaseoAgentFinishSubscriptionsHandle;
   /**
    * Local event subscription over the low-level driver's agent_update stream.
    * The returned function only removes this SDK listener.
@@ -951,6 +981,24 @@ export function createPaseoApi(
       list: listAgents,
       ref: (agent) => createAgentHandle(agent),
       create: (options) => createAgent(options),
+      finishSubscriptions: {
+        list: (options) => daemonClient.listAgentFinishSubscriptions(options),
+        subscribe: (listener, options) => {
+          const callerAgentId = options?.callerAgentId;
+          return subscribeAgentObservation(
+            () => own(() => daemonClient.observeAgentFinishSubscriptions()),
+            () => daemonClient.listAgentFinishSubscriptions(callerAgentId ? { callerAgentId } : {}),
+            (message) => {
+              if (message.type !== "agent.finish_subscriptions.update") return null;
+              return callerAgentId
+                ? message.payload.items.filter((item) => item.callerAgentId === callerAgentId)
+                : message.payload.items;
+            },
+            listener,
+            { onError: options?.onError, label: "Finish subscriptions" },
+          );
+        },
+      },
       subscribe: listenAgents,
     },
     providers: {
