@@ -1141,14 +1141,17 @@ async function assemblePaseoDaemon({
     },
     logger,
   });
+  let pluginStartupSettled = false;
   const syncPluginProviders = () => {
     agentManager.updateProviderRegistry(
       providerSnapshotManager.replacePluginProviders(pluginRuntime.getProviderRegistrations()),
+      { preserveCache: !pluginStartupSettled },
     );
   };
   const unsubscribePluginProviders =
     pluginRuntime.subscribeProviderRegistrations(syncPluginProviders);
   const unsubscribePluginCatalogInvalidation = pluginRuntime.subscribe(() => {
+    if (!pluginStartupSettled) return;
     providerSnapshotManager.getCatalogCache()?.invalidateAllSwr();
   });
   const unsubscribeObservedUsage = agentManager.onUsageObserved((agentId, observation) =>
@@ -2144,6 +2147,7 @@ async function assemblePaseoDaemon({
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
             providerSnapshotManager.settlePluginProviders();
+            pluginStartupSettled = true;
             connectAgentMessageLifecycle(wsServer.agentMessages, wsServer.agentQueue);
             // Queues are restored before anything can prompt an agent or observe it as finished.
             await wsServer.agentMessages.start({

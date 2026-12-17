@@ -6226,11 +6226,58 @@ export class Session {
     requestId: string,
     commands: AgentSlashCommand[],
     error: string | null,
+    refreshing?: boolean,
   ): void {
     this.emit({
       type: "list_commands_response",
-      payload: { agentId, commands, error, requestId },
+      payload: {
+        agentId,
+        commands,
+        error,
+        requestId,
+        ...(refreshing ? { refreshing: true } : {}),
+      },
     });
+  }
+
+  private async listLiveCommandsForSession(
+    existing: Parameters<AgentManager["listLiveAgentCommandsDetailed"]>[0],
+    fallbackListCommands: () => Promise<AgentSlashCommand[]>,
+  ): Promise<{ commands: AgentSlashCommand[]; refreshing: boolean }> {
+    const hasLiveDetailed =
+      this.agentManager instanceof AgentManager ||
+      Object.hasOwn(this.agentManager, "listLiveAgentCommandsDetailed");
+    const canUseSwrCache =
+      (hasLiveDetailed || typeof this.agentManager.listLiveAgentCommands === "function") &&
+      Boolean(existing.provider && existing.cwd && existing.config);
+    if (canUseSwrCache && hasLiveDetailed) {
+      return this.agentManager.listLiveAgentCommandsDetailed(existing);
+    }
+    if (canUseSwrCache) {
+      return {
+        commands: await this.agentManager.listLiveAgentCommands(existing),
+        refreshing: false,
+      };
+    }
+    return {
+      commands: await fallbackListCommands(),
+      refreshing: false,
+    };
+  }
+
+  private async listDraftCommandsForSession(
+    config: Parameters<AgentManager["listDraftCommands"]>[0],
+  ): Promise<{ commands: AgentSlashCommand[]; refreshing: boolean }> {
+    const hasDraftDetailed =
+      this.agentManager instanceof AgentManager ||
+      Object.hasOwn(this.agentManager, "listDraftCommandsDetailed");
+    if (hasDraftDetailed) {
+      return this.agentManager.listDraftCommandsDetailed(config);
+    }
+    return {
+      commands: await this.agentManager.listDraftCommands(config),
+      refreshing: false,
+    };
   }
 
   /**
@@ -6251,7 +6298,9 @@ export class Session {
       // and listing its commands would start the provider process.
       const stored = await this.agentStorage.get(agentId);
       if (existing && !stored?.archivedAt) {
-        if (!existing.session?.listCommands) {
+        const liveSession = existing.session;
+        const fallbackListCommands = liveSession?.listCommands;
+        if (!existing.session || !liveSession || !fallbackListCommands) {
           this.emitListCommandsResponse(
             agentId,
             requestId,
@@ -6260,29 +6309,44 @@ export class Session {
           );
           return;
         }
-        const canUseSwrCache =
-          typeof this.agentManager.listLiveAgentCommands === "function" &&
-          Boolean(existing.provider && existing.cwd && existing.config);
-        const rawCommands = canUseSwrCache
-          ? await this.agentManager.listLiveAgentCommands(existing)
-          : await existing.session.listCommands();
-        this.emitListCommandsResponse(agentId, requestId, dedupeSlashCommands(rawCommands), null);
+        const liveResult = await this.listLiveCommandsForSession(existing, () =>
+          fallbackListCommands.call(liveSession),
+        );
+        this.emitListCommandsResponse(
+          agentId,
+          requestId,
+          dedupeSlashCommands(liveResult.commands),
+          null,
+          liveResult.refreshing,
+        );
         return;
       }
 
       if (stored && !stored.archivedAt) {
-        const commands = dedupeSlashCommands(
-          await this.agentManager.listDraftCommands(this.buildStoredCommandsConfig(stored)),
+        const storedResult = await this.listDraftCommandsForSession(
+          this.buildStoredCommandsConfig(stored),
         );
-        this.emitListCommandsResponse(agentId, requestId, commands, null);
+        this.emitListCommandsResponse(
+          agentId,
+          requestId,
+          dedupeSlashCommands(storedResult.commands),
+          null,
+          storedResult.refreshing,
+        );
         return;
       }
 
       if (draftConfig) {
-        const commands = dedupeSlashCommands(
-          await this.agentManager.listDraftCommands(this.buildDraftCommandsConfig(draftConfig)),
+        const draftResult = await this.listDraftCommandsForSession(
+          this.buildDraftCommandsConfig(draftConfig),
         );
-        this.emitListCommandsResponse(agentId, requestId, commands, null);
+        this.emitListCommandsResponse(
+          agentId,
+          requestId,
+          dedupeSlashCommands(draftResult.commands),
+          null,
+          draftResult.refreshing,
+        );
         return;
       }
 

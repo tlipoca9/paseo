@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useFetchQuery } from "@/data/query";
 import { useTranslation } from "react-i18next";
@@ -13,11 +13,24 @@ import {
   type AgentCommandsDraftConfig,
 } from "./cache";
 
+const REFRESH_POLL_INTERVAL_MS = 1_000;
+const MAX_REFRESH_POLL_ATTEMPTS = 20;
+
+// Tracks query keys whose last daemon response reported a cold background probe (`refreshing: true`
+// with no commands yet) so an empty transient response is never held fresh for the 10-minute TTL
+// across unmounts or panel switches.
+const refreshingCommandQueryAttempts = new Map<string, number>();
+
 export interface AgentSlashCommand {
   name: string;
   description: string;
   argumentHint: string;
   kind?: string;
+}
+
+export interface AgentCommandsFetchResult {
+  commands: AgentSlashCommand[];
+  refreshing: boolean;
 }
 
 export type DraftCommandConfig = AgentCommandsDraftConfig;
@@ -49,17 +62,29 @@ function dedupeSlashCommands(commands: readonly AgentSlashCommand[]): AgentSlash
   return unique;
 }
 
-export async function fetchAgentCommands(input: {
+export async function fetchAgentCommandsDetailed(input: {
   client: AgentCommandsClient;
   agentId: string;
   draftConfig?: DraftCommandConfig;
-}): Promise<AgentSlashCommand[]> {
+}): Promise<AgentCommandsFetchResult> {
   const response = await input.client.listCommands({
     agentId: input.agentId,
     draftConfig: input.draftConfig,
   });
   if (response.error) throw new Error(response.error);
-  return dedupeSlashCommands(response.commands as AgentSlashCommand[]);
+  return {
+    commands: dedupeSlashCommands(response.commands as AgentSlashCommand[]),
+    refreshing: response.refreshing === true,
+  };
+}
+
+export async function fetchAgentCommands(input: {
+  client: AgentCommandsClient;
+  agentId: string;
+  draftConfig?: DraftCommandConfig;
+}): Promise<AgentSlashCommand[]> {
+  const result = await fetchAgentCommandsDetailed(input);
+  return result.commands;
 }
 
 interface UseAgentCommandsQueryOptions {
@@ -67,6 +92,52 @@ interface UseAgentCommandsQueryOptions {
   agentId: string;
   enabled?: boolean;
   draftConfig?: DraftCommandConfig;
+}
+
+function updateCommandRefreshAttempt(
+  queryKeyHash: string,
+  result: AgentCommandsFetchResult,
+): number {
+  if (result.refreshing && result.commands.length === 0) {
+    const nextAttempt = (refreshingCommandQueryAttempts.get(queryKeyHash) ?? 0) + 1;
+    refreshingCommandQueryAttempts.set(queryKeyHash, nextAttempt);
+    return nextAttempt;
+  }
+  refreshingCommandQueryAttempts.delete(queryKeyHash);
+  return 0;
+}
+
+function useCommandCatalogRefreshState(queryKeyHash: string) {
+  const [refreshAttempt, setRefreshAttempt] = useState(
+    () => refreshingCommandQueryAttempts.get(queryKeyHash) ?? 0,
+  );
+
+  useEffect(() => {
+    setRefreshAttempt(refreshingCommandQueryAttempts.get(queryKeyHash) ?? 0);
+  }, [queryKeyHash]);
+
+  const recordResult = useCallback(
+    (result: AgentCommandsFetchResult) => {
+      setRefreshAttempt(updateCommandRefreshAttempt(queryKeyHash, result));
+    },
+    [queryKeyHash],
+  );
+
+  const reset = useCallback(() => {
+    refreshingCommandQueryAttempts.delete(queryKeyHash);
+    setRefreshAttempt(0);
+  }, [queryKeyHash]);
+
+  const isBackendRefreshing = refreshAttempt > 0;
+  const shouldPollRefresh = isBackendRefreshing && refreshAttempt <= MAX_REFRESH_POLL_ATTEMPTS;
+
+  return {
+    staleTimeMs: isBackendRefreshing ? 0 : agentCommandQueryPolicy.staleTime,
+    refetchInterval: shouldPollRefresh ? REFRESH_POLL_INTERVAL_MS : (false as const),
+    shouldPollRefresh,
+    recordResult,
+    reset,
+  };
 }
 
 export function useAgentCommandsQuery({
@@ -89,14 +160,23 @@ export function useAgentCommandsQuery({
     }),
   );
 
+  const queryKey = useMemo(
+    () => agentCommandsQueryKey({ serverId, agentId, draftConfig }),
+    [serverId, agentId, draftConfig],
+  );
+  const queryKeyHash = useMemo(() => JSON.stringify(queryKey), [queryKey]);
+  const refresh = useCommandCatalogRefreshState(queryKeyHash);
+
   const queryClient = useQueryClient();
   const query = useFetchQuery({
-    queryKey: agentCommandsQueryKey({ serverId, agentId, draftConfig }),
+    queryKey,
     queryFn: async () => {
       if (!client) {
         throw new Error(t("common.errors.daemonClientUnavailable"));
       }
-      return fetchAgentCommands({ client, agentId, draftConfig });
+      const result = await fetchAgentCommandsDetailed({ client, agentId, draftConfig });
+      refresh.recordResult(result);
+      return result.commands;
     },
     enabled: queryEnabled && !!client && isConnected && (!!agentId || !!draftConfig),
     dataShape: "value",
@@ -105,27 +185,31 @@ export function useAgentCommandsQuery({
       agentCommandCwd: draftConfig?.cwd ?? cwd,
     },
     ...agentCommandQueryPolicy,
-    staleTimeMs: agentCommandQueryPolicy.staleTime,
+    staleTimeMs: refresh.staleTimeMs,
+    refetchInterval: refresh.refetchInterval,
     subscribed: queryEnabled,
     retry: 3,
     retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
   });
 
   // isPending is true when the query has never run yet (no cached data and not fetching)
-  // isLoading is true when fetching and no data yet
-  const isLoading = query.isPending || query.isLoading;
+  // isLoading is true when fetching and no data yet, or while the daemon cold probe is still running
+  const commands = query.data ?? [];
+  const isLoading =
+    query.isPending || query.isLoading || (refresh.shouldPollRefresh && commands.length === 0);
 
   // Reset rather than refetch: a refetch keeps the error status while it runs, and the menu
   // shows loading for the retry.
   const retry = useCallback(() => {
+    refresh.reset();
     void queryClient.resetQueries({
-      queryKey: agentCommandsQueryKey({ serverId, agentId, draftConfig }),
+      queryKey,
       exact: true,
     });
-  }, [agentId, draftConfig, queryClient, serverId]);
+  }, [queryClient, queryKey, refresh]);
 
   return {
-    commands: query.data ?? [],
+    commands,
     isLoading,
     isError: query.isError && query.data === undefined,
     error: query.error,

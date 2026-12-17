@@ -110,14 +110,6 @@ export function draftAgentCommandsQueryKey(input: {
     ...draftAgentCommandsCheckoutScope({ serverId: input.serverId, cwd: draftConfig.cwd }),
     "provider",
     draftConfig.provider,
-    "mode",
-    draftConfig.modeId ?? null,
-    "model",
-    draftConfig.model ?? null,
-    "thinking",
-    draftConfig.thinkingOptionId ?? null,
-    "features",
-    draftConfig.providerOptions ?? null,
   ] as const;
 }
 

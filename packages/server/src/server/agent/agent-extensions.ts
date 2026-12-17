@@ -46,19 +46,9 @@ export interface DiscoveredAgentExtensions {
   skills: AgentExtensionSkill[];
 }
 
-type ProviderFamily =
-  | "antigravity"
-  | "codex"
-  | "cursor"
-  | "pi"
-  | "claude"
-  | "opencode"
-  | "other";
+type ProviderFamily = "antigravity" | "codex" | "cursor" | "pi" | "claude" | "opencode" | "other";
 
-export function resolveProviderFamily(
-  provider: string,
-  adapterProvider?: string,
-): ProviderFamily {
+export function resolveProviderFamily(provider: string, adapterProvider?: string): ProviderFamily {
   const candidates = [provider, adapterProvider]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
     .map((value) => value.trim().toLowerCase());
@@ -272,7 +262,10 @@ export function parseCodexTomlMcpServers(
     if (!currentServer || !inServerRootTable) continue;
     const eqIndex = line.indexOf("=");
     if (eqIndex <= 0) continue;
-    const key = line.slice(0, eqIndex).trim().replace(/^["']|["']$/g, "");
+    const key = line
+      .slice(0, eqIndex)
+      .trim()
+      .replace(/^["']|["']$/g, "");
     const rawValue = line.slice(eqIndex + 1).trim();
     const entry = servers.get(currentServer)!;
 
@@ -327,8 +320,14 @@ async function discoverProviderLocalMcpServers(input: {
   switch (family) {
     case "antigravity":
       orderedBatches.push(
-        await readJsonMcpConfig(path.join(homeDir, ".gemini", "config", "mcp_config.json"), "global"),
-        await readJsonMcpConfig(path.join(cwd, ".gemini", "config", "mcp_config.json"), "workspace"),
+        await readJsonMcpConfig(
+          path.join(homeDir, ".gemini", "config", "mcp_config.json"),
+          "global",
+        ),
+        await readJsonMcpConfig(
+          path.join(cwd, ".gemini", "config", "mcp_config.json"),
+          "workspace",
+        ),
         await readJsonMcpConfig(path.join(cwd, ".gemini", "mcp_config.json"), "workspace"),
       );
       break;
@@ -403,10 +402,48 @@ async function discoverProviderLocalMcpServers(input: {
   return active.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function parseSkillFrontmatter(content: string): {
+interface ParsedSkillFrontmatter {
   name?: string;
   description?: string;
-} {
+  disableSlashCommand?: boolean;
+}
+
+function buildSkillFrontmatter(
+  name: string | undefined,
+  description: string | undefined,
+  disableSlashCommand: boolean,
+): ParsedSkillFrontmatter {
+  return {
+    ...(name ? { name } : {}),
+    ...(description ? { description } : {}),
+    ...(disableSlashCommand ? { disableSlashCommand: true } : {}),
+  };
+}
+
+function parseSkillFrontmatterLines(frontmatter: string): ParsedSkillFrontmatter {
+  let name: string | undefined;
+  let description: string | undefined;
+  let disableSlashCommand = false;
+  for (const line of frontmatter.split(/\r?\n/)) {
+    if (!name) {
+      const nameMatch = line.match(/^\s*name\s*:\s*(.+?)\s*$/);
+      if (nameMatch?.[1]) name = nameMatch[1].replace(/^["']|["']$/g, "").trim();
+    }
+    if (!description) {
+      const descMatch = line.match(/^\s*description\s*:\s*(.+?)\s*$/);
+      if (descMatch?.[1]) description = descMatch[1].replace(/^["']|["']$/g, "").trim();
+    }
+    if (
+      /^\s*disable-slash-command\s*:\s*true\b/i.test(line) ||
+      /^\s*user-invocable\s*:\s*false\b/i.test(line)
+    ) {
+      disableSlashCommand = true;
+    }
+  }
+  return buildSkillFrontmatter(name, description, disableSlashCommand);
+}
+
+export function parseSkillFrontmatter(content: string): ParsedSkillFrontmatter {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) return {};
   const frontmatter = match[1] ?? "";
@@ -417,43 +454,27 @@ export function parseSkillFrontmatter(content: string): {
       const name = typeof parsed.name === "string" ? parsed.name.trim() : undefined;
       const description =
         typeof parsed.description === "string" ? parsed.description.trim() : undefined;
-      if (name || description) {
-        return {
-          ...(name ? { name } : {}),
-          ...(description ? { description } : {}),
-        };
+      const disableSlashCommand =
+        parsed["disable-slash-command"] === true || parsed["user-invocable"] === false;
+      if (name || description || disableSlashCommand) {
+        return buildSkillFrontmatter(name, description, disableSlashCommand);
       }
     }
   } catch {
     // Some SKILL.md frontmatter descriptions contain unquoted colons; fall back to line parsing.
   }
 
-  let name: string | undefined;
-  let description: string | undefined;
-  for (const line of frontmatter.split(/\r?\n/)) {
-    if (!name) {
-      const nameMatch = line.match(/^\s*name\s*:\s*(.+?)\s*$/);
-      if (nameMatch?.[1]) {
-        name = nameMatch[1].replace(/^["']|["']$/g, "").trim();
-      }
-    }
-    if (!description) {
-      const descMatch = line.match(/^\s*description\s*:\s*(.+?)\s*$/);
-      if (descMatch?.[1]) {
-        description = descMatch[1].replace(/^["']|["']$/g, "").trim();
-      }
-    }
-  }
-  return {
-    ...(name ? { name } : {}),
-    ...(description ? { description } : {}),
-  };
+  return parseSkillFrontmatterLines(frontmatter);
+}
+
+interface ScannedSkill extends AgentExtensionSkill {
+  disableSlashCommand?: boolean;
 }
 
 async function scanSkillsDirectory(
   rootDir: string,
   scope: AgentExtensionSkillScope,
-): Promise<AgentExtensionSkill[]> {
+): Promise<ScannedSkill[]> {
   let entries;
   try {
     entries = await readdir(rootDir, { withFileTypes: true });
@@ -461,7 +482,7 @@ async function scanSkillsDirectory(
     return [];
   }
 
-  const results: AgentExtensionSkill[] = [];
+  const results: ScannedSkill[] = [];
   await Promise.all(
     entries.map(async (entry) => {
       if (entry.name.startsWith(".")) return;
@@ -486,6 +507,7 @@ async function scanSkillsDirectory(
         description: meta.description || "",
         scope,
         path: skillFile,
+        ...(meta.disableSlashCommand ? { disableSlashCommand: true } : {}),
       });
     }),
   );
@@ -508,9 +530,10 @@ function resolveSkillDirectories(input: {
 
   switch (family) {
     case "antigravity":
-      workspaceDirs.push(path.join(cwd, ".gemini", "skills"));
+      workspaceDirs.push(path.join(cwd, ".gemini", "skills"), path.join(cwd, ".agent", "skills"));
       globalDirs.push(
         path.join(homeDir, ".gemini", "skills"),
+        path.join(homeDir, ".gemini", "config", "skills"),
         path.join(homeDir, ".gemini", "antigravity", "skills"),
       );
       builtinDirs.push(path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills"));
@@ -629,7 +652,12 @@ export async function discoverAgentExtensions(
     for (const skill of batch) {
       const key = skill.name.toLowerCase();
       if (!skillsByName.has(key)) {
-        skillsByName.set(key, skill);
+        skillsByName.set(key, {
+          name: skill.name,
+          description: skill.description,
+          scope: skill.scope,
+          ...(skill.path ? { path: skill.path } : {}),
+        });
       }
     }
   }
@@ -658,4 +686,118 @@ export async function discoverAgentExtensions(
     mcpServers: [...mcpByName.values()],
     skills,
   };
+}
+
+// Antigravity CLI built-in slash commands (mirrors plugins/antigravity-provider/server/provider.ts).
+const ANTIGRAVITY_BUILTIN_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
+  {
+    name: "goal",
+    description: "Run until the specified goal is completely finished.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "compact",
+    description: "Compact the conversation now (summarize history to free up the context window).",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "schedule",
+    description: "Run an instruction on a recurring schedule or as a one-time timer.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "browser",
+    description: "Invoke a browser agent for web tasks.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "plan",
+    description: "Plan carefully before executing a task.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "grill-me",
+    description: "Interview me to align on a plan.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "teamwork",
+    description: "Invoke a team of agents to autonomously tackle large projects.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "learn",
+    description: "Reflect on recent successes or corrections to capture reusable skills or rules.",
+    argumentHint: "",
+    kind: "command",
+  },
+  {
+    name: "boost",
+    description: "Invoke the Boost multi-agent orchestrator for complex tasks.",
+    argumentHint: "",
+    kind: "command",
+  },
+];
+
+// Built-in skills under ~/.gemini/antigravity-cli/builtin/skills that agy ACP exposes as
+// user-invocable slash commands (other entries there are IDE/desktop-only or internal helpers).
+const ANTIGRAVITY_CLI_BUILTIN_SLUGS = new Set([
+  "agy-customizations",
+  "antigravity-guide",
+  "run-workflow",
+  "swarm",
+]);
+
+/**
+ * Discovers Antigravity built-in slash commands and invocable workspace/global/builtin skills
+ * directly from disk (~15ms) instead of spawning a cold `agy acp` process (4-9s).
+ */
+export async function discoverAntigravitySlashCommands(input: {
+  cwd: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<AgentSlashCommand[]> {
+  const homeDir = input.homeDir ?? os.homedir();
+  const env = input.env ?? process.env;
+  const skillDirs = resolveSkillDirectories({
+    family: "antigravity",
+    cwd: input.cwd,
+    homeDir,
+    env,
+  });
+
+  const batches = await Promise.all(
+    skillDirs.map(({ dir, scope }) => scanSkillsDirectory(dir, scope)),
+  );
+
+  const seen = new Set<string>(
+    ANTIGRAVITY_BUILTIN_SLASH_COMMANDS.map((cmd) => cmd.name.toLowerCase()),
+  );
+  const discoveredSkills: AgentSlashCommand[] = [];
+
+  for (const batch of batches) {
+    for (const skill of batch) {
+      if (skill.disableSlashCommand) continue;
+      const key = skill.name.toLowerCase();
+      if (skill.scope === "builtin" && !ANTIGRAVITY_CLI_BUILTIN_SLUGS.has(key)) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      discoveredSkills.push({
+        name: skill.name,
+        description: skill.description,
+        argumentHint: "",
+        kind: "skill",
+      });
+    }
+  }
+
+  discoveredSkills.sort((a, b) => a.name.localeCompare(b.name));
+  return [...ANTIGRAVITY_BUILTIN_SLASH_COMMANDS, ...discoveredSkills];
 }

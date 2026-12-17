@@ -6834,6 +6834,31 @@ test("deduplicates repeated command names in list_commands_response for live age
       commands: expected,
     },
   });
+
+  const refreshingMessages: SessionOutboundMessage[] = [];
+  const refreshingSession = createSessionForTest({
+    messages: refreshingMessages,
+    agentManager: {
+      getAgent: () => undefined,
+      listDraftCommandsDetailed: async () => ({ commands: [], refreshing: true }),
+    },
+    agentStorage: { get: async () => null },
+  });
+  await refreshingSession.handleMessage({
+    type: "list_commands_request",
+    agentId: "draft-refresh",
+    requestId: "req-refresh",
+    draftConfig: { provider: "cursor", cwd: "/tmp/repo" },
+  });
+  expect(findByType(refreshingMessages, "list_commands_response")).toMatchObject({
+    payload: {
+      agentId: "draft-refresh",
+      requestId: "req-refresh",
+      error: null,
+      commands: [],
+      refreshing: true,
+    },
+  });
 });
 
 describe("non-agent activeTurnBehavior queue in Session", () => {

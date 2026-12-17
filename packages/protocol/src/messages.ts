@@ -7702,6 +7702,7 @@ export const ListCommandsResponseSchema = z.object({
     commands: z.array(AgentSlashCommandSchema),
     error: z.string().nullable(),
     requestId: z.string(),
+    refreshing: z.boolean().optional(),
   }),
 });
 

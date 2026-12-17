@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { type AgentCommandsClient, type DraftCommandConfig, fetchAgentCommands } from "./use-query";
+import {
+  type AgentCommandsClient,
+  type DraftCommandConfig,
+  fetchAgentCommands,
+  fetchAgentCommandsDetailed,
+} from "./use-query";
 
 type ListCommands = AgentCommandsClient["listCommands"];
 type ListCommandsResult = Awaited<ReturnType<ListCommands>>;
@@ -84,5 +89,13 @@ describe("fetchAgentCommands", () => {
       { name: "plan", description: "Plan carefully before executing a task.", argumentHint: "" },
       { name: "review", description: "Review changes", argumentHint: "" },
     ]);
+  });
+
+  it("preserves the refreshing indicator from cold background probes", async () => {
+    const client = createClient({ ...commandsPayload([]), refreshing: true });
+    await expect(fetchAgentCommandsDetailed({ client, agentId: "agent-1" })).resolves.toEqual({
+      commands: [],
+      refreshing: true,
+    });
   });
 });

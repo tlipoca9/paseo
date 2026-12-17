@@ -59,18 +59,33 @@ it("reuses fresh commands and keeps stale commands during a shared refresh and f
 });
 
 describe("agent command query keys", () => {
-  it("shares draft commands across draft tabs with the same provider setup", () => {
-    const draftConfig = {
-      provider: "codex" as const,
-      cwd: "/repo",
-      modeId: "auto",
-      model: "gpt-5.5",
-      thinkingOptionId: "medium",
-    };
-
+  it("shares draft commands across model, mode, thinking, and feature changes in the same provider and cwd", () => {
     expect(
-      agentCommandsQueryKey({ serverId: "server-1", agentId: "draft-a", draftConfig }),
-    ).toEqual(agentCommandsQueryKey({ serverId: "server-1", agentId: "draft-b", draftConfig }));
+      agentCommandsQueryKey({
+        serverId: "server-1",
+        agentId: "draft-a",
+        draftConfig: {
+          provider: "codex",
+          cwd: "/repo",
+          modeId: "auto",
+          model: "gpt-5.5",
+          thinkingOptionId: "medium",
+        },
+      }),
+    ).toEqual(
+      agentCommandsQueryKey({
+        serverId: "server-1",
+        agentId: "draft-b",
+        draftConfig: {
+          provider: "codex",
+          cwd: "/repo",
+          modeId: "full-access",
+          model: "gpt-5.4",
+          thinkingOptionId: "high",
+          providerOptions: { fast: true },
+        },
+      }),
+    );
   });
 
   it("keeps draft commands separate from running agent session commands", () => {
@@ -85,23 +100,7 @@ describe("agent command query keys", () => {
         serverId: "server-1",
         draftConfig: { provider: "codex", cwd: "/repo" },
       }),
-    ).toEqual([
-      "agentCommands",
-      "server-1",
-      "draft",
-      "cwd",
-      "/repo",
-      "provider",
-      "codex",
-      "mode",
-      null,
-      "model",
-      null,
-      "thinking",
-      null,
-      "features",
-      null,
-    ]);
+    ).toEqual(["agentCommands", "server-1", "draft", "cwd", "/repo", "provider", "codex"]);
   });
 
   it("normalizes cwd values so equivalent workspace paths share one draft scope", () => {

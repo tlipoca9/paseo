@@ -164,7 +164,10 @@ import {
   stripInternalPaseoMcpServer,
   withRuntimePaseoMcpServer,
 } from "./runtime-mcp-config.js";
-import type { RuntimePluginMcpServerInfo } from "./agent-extensions.js";
+import {
+  discoverAntigravitySlashCommands,
+  type RuntimePluginMcpServerInfo,
+} from "./agent-extensions.js";
 import { resolveCreateAgentTitles } from "./create-agent-title.js";
 import type { PaseoToolCatalogFactory } from "./tools/types.js";
 import { isPaseoToolPolicyEnabled, resolveEffectivePaseoToolPolicy } from "./paseo-tool-policy.js";
@@ -1593,11 +1596,14 @@ export class AgentManager {
     this.clients.set(provider, client);
   }
 
-  updateProviderRegistry(input: {
-    providerDefinitions: ProviderEnabledMap;
-    clients: ProviderClientMap;
-    retiredProviders?: readonly AgentProvider[];
-  }): void {
+  updateProviderRegistry(
+    input: {
+      providerDefinitions: ProviderEnabledMap;
+      clients: ProviderClientMap;
+      retiredProviders?: readonly AgentProvider[];
+    },
+    options?: { preserveCache?: boolean },
+  ): void {
     const affectedProviders = new Set<AgentProvider>([
       ...this.clients.keys(),
       ...Object.keys(input.clients),
@@ -1620,7 +1626,7 @@ export class AgentManager {
       }
     }
 
-    if (this.providerRegistryInitialized) {
+    if (this.providerRegistryInitialized && !options?.preserveCache) {
       for (const provider of affectedProviders) {
         this.catalogCache.invalidateProviderSwr(provider);
       }
@@ -2185,38 +2191,64 @@ export class AgentManager {
     }
   }
 
-  async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
+  async listDraftCommandsDetailed(
+    config: AgentSessionConfig,
+  ): Promise<{ commands: AgentSlashCommand[]; refreshing: boolean }> {
     const normalizedConfig = await this.normalizeConfig(config, {
       resolveDefaultModel: false,
       purpose: "history",
     });
     const client = this.requireClient(normalizedConfig.provider);
-    if (!normalizedConfig.model && !client.listCommands) {
-      return [];
+    const hasFastLocalDiscovery =
+      Boolean(client.listCommands) || this.adapterOf(normalizedConfig.provider) === "antigravity";
+    if (!normalizedConfig.model && !hasFastLocalDiscovery) {
+      return { commands: [], refreshing: false };
     }
-    const swrKey = this.buildCatalogSwrKey(normalizedConfig);
+    const swrKey = this.buildCommandCatalogSwrKey(normalizedConfig);
     const cached = await this.catalogCache.readCommands(swrKey, () =>
       this.probeDraftCommands(client, normalizedConfig),
     );
-    return cached.value;
+    return {
+      commands: cached.value,
+      refreshing: cached.status === "refreshing",
+    };
   }
 
-  async listLiveAgentCommands(agent: LiveManagedAgent): Promise<AgentSlashCommand[]> {
+  async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
+    const { commands } = await this.listDraftCommandsDetailed(config);
+    return commands;
+  }
+
+  async listLiveAgentCommandsDetailed(
+    agent: LiveManagedAgent,
+  ): Promise<{ commands: AgentSlashCommand[]; refreshing: boolean }> {
     if (!agent.session.listCommands) {
       throw new Error(`Provider '${agent.provider}' does not support listing commands`);
     }
-    const swrKey = this.buildCatalogSwrKey(agent.config, {
+    const swrKey = this.buildCommandCatalogSwrKey(agent.config, {
       cwdOverride: agent.cwd,
-      effectiveOptions: agent.effectiveOptions,
     });
-    const cached = await this.catalogCache.readCommands(swrKey, () => {
-      const listCommands = agent.session.listCommands;
-      if (!listCommands) {
-        return Promise.resolve([]);
+    const listCommands = agent.session.listCommands;
+    if (this.adapterOf(agent.provider) === "antigravity") {
+      const liveCommands = await listCommands.call(agent.session);
+      if (liveCommands.length > 0) {
+        this.catalogCache.writeCommands(swrKey, liveCommands);
+        return { commands: liveCommands, refreshing: false };
       }
-      return listCommands.call(agent.session);
-    });
-    return cached.value;
+      return this.listDraftCommandsDetailed({ ...agent.config, cwd: agent.cwd });
+    }
+    const cached = await this.catalogCache.readCommands(swrKey, () =>
+      listCommands.call(agent.session),
+    );
+    return {
+      commands: cached.value,
+      refreshing: cached.status === "refreshing",
+    };
+  }
+
+  async listLiveAgentCommands(agent: LiveManagedAgent): Promise<AgentSlashCommand[]> {
+    const { commands } = await this.listLiveAgentCommandsDetailed(agent);
+    return commands;
   }
 
   async listDraftControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
@@ -2250,6 +2282,29 @@ export class AgentManager {
       { fallbackOptions: options, ...(fallbackControls ? { fallbackControls } : {}) },
     );
     return cached.value;
+  }
+
+  // Slash commands and skills depend on provider identity and working directory, not
+  // per-draft model/mode/thinking selections. Scoping command SWR entries by (provider, cwd)
+  // avoids redundant cold probes when switching models or opening new drafts in the same repo.
+  private buildCommandCatalogSwrKey(
+    config: AgentSessionConfig,
+    overrides?: { cwdOverride?: string },
+  ): ProviderCatalogSwrKey {
+    const identity = this.getProviderCatalogIdentity(config.provider);
+    const configFingerprint = createHash("sha256")
+      .update(
+        canonicalJsonForFingerprint({
+          providerConfigFingerprint: identity.configFingerprint ?? null,
+        }),
+      )
+      .digest("hex");
+    return {
+      provider: config.provider,
+      cwd: overrides?.cwdOverride ? resolve(overrides.cwdOverride) : config.cwd,
+      providerVersion: identity.providerVersion ?? null,
+      configFingerprint,
+    };
   }
 
   private buildCatalogSwrKey(
@@ -2295,6 +2350,10 @@ export class AgentManager {
 
     if (client.listCommands) {
       return await client.listCommands(normalizedConfig);
+    }
+
+    if (this.adapterOf(normalizedConfig.provider) === "antigravity" && normalizedConfig.cwd) {
+      return await discoverAntigravitySlashCommands({ cwd: normalizedConfig.cwd });
     }
 
     const session = await client.createSession(normalizedConfig);

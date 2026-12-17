@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   discoverAgentExtensions,
+  discoverAntigravitySlashCommands,
   parseCodexTomlMcpServers,
   parseSkillFrontmatter,
 } from "./agent-extensions.js";
@@ -77,6 +78,94 @@ description: Use for foo: bar: baz cases
 ---
 # Body`),
     ).toEqual({ name: "colon-skill", description: "Use for foo: bar: baz cases" });
+
+    expect(
+      parseSkillFrontmatter(`---
+name: hidden-skill
+description: Internal helper
+disable-slash-command: true
+---
+# Body`),
+    ).toEqual({
+      name: "hidden-skill",
+      description: "Internal helper",
+      disableSlashCommand: true,
+    });
+  });
+});
+
+describe("discoverAntigravitySlashCommands", () => {
+  it("returns built-in commands plus invocable workspace, global, and CLI builtin skills without spawning agy", async () => {
+    const homeDir = await makeTempDir("paseo-agy-cmds-home-");
+    const cwd = await makeTempDir("paseo-agy-cmds-cwd-");
+
+    await writeText(
+      path.join(cwd, ".agents", "skills", "repo-skill", "SKILL.md"),
+      "---\nname: repo-skill\ndescription: Workspace skill\n---\n",
+    );
+    await writeText(
+      path.join(cwd, ".agent", "skills", "legacy-agent-skill", "SKILL.md"),
+      "---\nname: legacy-agent-skill\ndescription: Tracked .agent skill\n---\n",
+    );
+    await writeText(
+      path.join(homeDir, ".agents", "skills", "global-skill", "SKILL.md"),
+      "---\nname: global-skill\ndescription: Global skill\n---\n",
+    );
+    await writeText(
+      path.join(homeDir, ".gemini", "config", "skills", "paseo", "SKILL.md"),
+      "---\nname: paseo\ndescription: Paseo helper\n---\n",
+    );
+    await writeText(
+      path.join(
+        homeDir,
+        ".gemini",
+        "antigravity-cli",
+        "builtin",
+        "skills",
+        "run-workflow",
+        "SKILL.md",
+      ),
+      "---\nname: run-workflow\ndescription: Run workflow\n---\n",
+    );
+    await writeText(
+      path.join(
+        homeDir,
+        ".gemini",
+        "antigravity-cli",
+        "builtin",
+        "skills",
+        "swarm_monitor",
+        "SKILL.md",
+      ),
+      "---\nname: swarm_monitor\ndescription: Hidden monitor\ndisable-slash-command: true\n---\n",
+    );
+    await writeText(
+      path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "plugin", "SKILL.md"),
+      "---\nname: plugin\ndescription: Desktop-only builtin\n---\n",
+    );
+
+    const commands = await discoverAntigravitySlashCommands({ cwd, homeDir, env: {} });
+    const builtins = commands.filter((c) => c.kind === "command").map((c) => c.name);
+    const skills = commands.filter((c) => c.kind === "skill").map((c) => c.name);
+
+    expect(builtins).toEqual([
+      "goal",
+      "compact",
+      "schedule",
+      "browser",
+      "plan",
+      "grill-me",
+      "teamwork",
+      "learn",
+      "boost",
+    ]);
+    expect(skills).toEqual([
+      "global-skill",
+      "legacy-agent-skill",
+      "paseo",
+      "repo-skill",
+      "run-workflow",
+    ]);
   });
 });
 
@@ -113,7 +202,15 @@ describe("discoverAgentExtensions", () => {
       "---\nname: global-skill\ndescription: Global skill\n---\n",
     );
     await writeText(
-      path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills", "builtin-skill", "SKILL.md"),
+      path.join(
+        homeDir,
+        ".gemini",
+        "antigravity-cli",
+        "builtin",
+        "skills",
+        "builtin-skill",
+        "SKILL.md",
+      ),
       "---\nname: builtin-skill\ndescription: Builtin skill\n---\n",
     );
 
@@ -142,7 +239,9 @@ describe("discoverAgentExtensions", () => {
       { name: "gongfeng", source: "global", transport: "http" },
     ]);
 
-    expect(result.skills.map((s) => ({ name: s.name, scope: s.scope, description: s.description }))).toEqual([
+    expect(
+      result.skills.map((s) => ({ name: s.name, scope: s.scope, description: s.description })),
+    ).toEqual([
       { name: "local-skill", scope: "workspace", description: "Workspace skill" },
       { name: "shared-skill", scope: "workspace", description: "Workspace override" },
       { name: "global-skill", scope: "global", description: "Global skill" },
@@ -196,7 +295,12 @@ command = "project-mcp"
       providerCommands: [
         { name: "compact", description: "Compact", argumentHint: "", kind: "command" },
         { name: "codex-local", description: "Duplicate", argumentHint: "", kind: "skill" },
-        { name: "remote-codex-skill", description: "From skills/list", argumentHint: "", kind: "skill" },
+        {
+          name: "remote-codex-skill",
+          description: "From skills/list",
+          argumentHint: "",
+          kind: "skill",
+        },
       ],
     });
 

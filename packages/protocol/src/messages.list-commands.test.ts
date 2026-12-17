@@ -106,4 +106,23 @@ describe("list_commands_request schema", () => {
     }
     expect(parsed.payload.commands[0]?.kind).toBe("command");
   });
+
+  test("preserves optional refreshing indicator in responses", () => {
+    const parsed = SessionOutboundMessageSchema.parse({
+      type: "list_commands_response",
+      payload: {
+        agentId: "agent-123",
+        requestId: "req-123",
+        error: null,
+        commands: [],
+        refreshing: true,
+      },
+    });
+
+    expect(parsed.type).toBe("list_commands_response");
+    if (parsed.type !== "list_commands_response") {
+      throw new Error("Expected list_commands_response message");
+    }
+    expect(parsed.payload.refreshing).toBe(true);
+  });
 });

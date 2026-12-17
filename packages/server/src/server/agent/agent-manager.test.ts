@@ -3345,25 +3345,141 @@ test("listDraftCommands and listDraftControls serve cached snapshots under 1ms, 
     expect(commandCalls).toBe(1);
     expect(controlCalls).toBe(1);
 
+    // Switching model/mode/thinking in the same (provider, cwd) reuses the command cache.
+    expect(
+      await manager.listDraftCommands({
+        provider: "codex",
+        cwd: workdir,
+        model: "gpt-5.5",
+        modeId: "full-access",
+        thinkingOptionId: "high",
+      }),
+    ).toEqual([sampleCommand]);
+    expect(commandCalls).toBe(1);
+
+    // Initial plugin hydration with preserveCache keeps persisted SWR entries intact.
+    manager.updateProviderRegistry(
+      {
+        providerDefinitions: {},
+        clients: { codex: client },
+      },
+      { preserveCache: true },
+    );
+    expect(await manager.listDraftCommands(config)).toEqual([sampleCommand]);
+    expect(commandCalls).toBe(1);
+
     // Provider registry update invalidates cached commands/controls for the provider.
     manager.updateProviderRegistry({
       providerDefinitions: {},
       clients: { codex: client },
     });
 
-    // Cold probe capped at coldProbeTimeoutMs returns [] without blocking, then warms cache once done.
+    // Cold probe capped at coldProbeTimeoutMs returns refreshing=true without blocking, then warms cache once done.
     hangCommands = true;
-    const coldTimedOut = await manager.listDraftCommands(config);
-    expect(coldTimedOut).toEqual([]);
+    const coldTimedOut = await manager.listDraftCommandsDetailed(config);
+    expect(coldTimedOut).toEqual({ commands: [], refreshing: true });
     expect(commandCalls).toBe(2);
 
     releaseHungCommands?.();
     await catalogCache.waitForRevalidations();
-    expect(await manager.listDraftCommands(config)).toEqual([sampleCommand]);
+    expect(await manager.listDraftCommandsDetailed(config)).toEqual({
+      commands: [sampleCommand],
+      refreshing: false,
+    });
     expect(commandCalls).toBe(2);
   } finally {
     releaseHungCommands?.();
     await catalogCache.waitForRevalidations();
+    await catalogCache.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity listDraftCommands discovers local skills without spawning a session and live sessions warm the cache", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-agy-commands-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const catalogCache = new ProviderCatalogCache(null, logger);
+  const skillDir = join(workdir, ".agents", "skills", "fast-draft-skill");
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(
+    join(skillDir, "SKILL.md"),
+    "---\nname: fast-draft-skill\ndescription: Fast local skill\n---\n",
+    "utf8",
+  );
+
+  let createSessionCalls = 0;
+  class AgySession extends TestAgentSession {
+    override async listCommands(): Promise<AgentSlashCommand[]> {
+      return [
+        { name: "goal", description: "Goal", argumentHint: "", kind: "command" },
+        {
+          name: "live-only-skill",
+          description: "Reported by live agy session",
+          argumentHint: "",
+          kind: "skill",
+        },
+      ];
+    }
+  }
+  class AgyClient extends TestAgentClient {
+    override readonly provider: AgentProvider = "antigravity";
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      createSessionCalls += 1;
+      return new AgySession(config);
+    }
+  }
+
+  const client = new AgyClient();
+  const manager = new AgentManager({
+    clients: { antigravity: client },
+    registry: storage,
+    catalogCache,
+    logger,
+  });
+
+  try {
+    // Draft discovery works even without model and never spawns a temporary session.
+    const draft = await manager.listDraftCommandsDetailed({
+      provider: "antigravity",
+      cwd: workdir,
+    });
+    expect(draft.refreshing).toBe(false);
+    expect(createSessionCalls).toBe(0);
+    expect(draft.commands).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "plan", kind: "command" }),
+        expect.objectContaining({
+          name: "fast-draft-skill",
+          description: "Fast local skill",
+          kind: "skill",
+        }),
+      ]),
+    );
+
+    // Live session commands are read directly and warm the shared (provider, cwd) cache.
+    const agent = await manager.createAgent(
+      { provider: "antigravity", cwd: workdir, model: "gemini-4-neon" },
+      "00000000-0000-4000-8000-000000000199",
+      { workspaceId: undefined },
+    );
+    const live = await manager.listLiveAgentCommandsDetailed(agent);
+    expect(live).toEqual({
+      refreshing: false,
+      commands: [
+        { name: "goal", description: "Goal", argumentHint: "", kind: "command" },
+        {
+          name: "live-only-skill",
+          description: "Reported by live agy session",
+          argumentHint: "",
+          kind: "skill",
+        },
+      ],
+    });
+    expect(await manager.listDraftCommands({ provider: "antigravity", cwd: workdir })).toEqual(
+      live.commands,
+    );
+  } finally {
     await catalogCache.flush();
     await storage.flush();
     rmSync(workdir, { recursive: true, force: true });
