@@ -1813,3 +1813,146 @@ it.each([
     }
   },
 );
+
+it("steers an active Antigravity turn in flight without session/cancel while a schedule or tool is running", async () => {
+  const { directory, launch } = await launchAgent(`
+    const { createInterface } = require("node:readline");
+    const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+    const update = (update) => send({ method: "session/update", params: { sessionId: "agy-steer", update } });
+    let pendingPromptId = null;
+    let cancelCount = 0;
+    createInterface({ input: process.stdin }).on("line", (line) => {
+      const message = JSON.parse(line);
+      if (message.method === "initialize") {
+        send({ id: message.id, result: { protocolVersion: 1 } });
+      } else if (message.method === "session/new") {
+        send({
+          id: message.id,
+          result: {
+            sessionId: "agy-steer",
+            modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
+          },
+        });
+        update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+      } else if (message.method === "session/cancel") {
+        cancelCount += 1;
+      } else if (message.method === "session/prompt") {
+        const text = message.params?.prompt?.[0]?.text ?? "";
+        if (pendingPromptId === null) {
+          pendingPromptId = message.id;
+          update({
+            sessionUpdate: "tool_call",
+            toolCallId: "sched-1",
+            name: "schedule",
+            title: "Run schedule",
+            kind: "other",
+            status: "in_progress",
+            rawInput: { DurationSeconds: 60, Prompt: "poll" },
+          });
+        } else {
+          // agy 1.5+ supersedes the prior in-flight prompt immediately with end_turn.
+          const supersededId = pendingPromptId;
+          pendingPromptId = message.id;
+          send({ id: supersededId, result: { stopReason: "end_turn" } });
+          setTimeout(() => {
+            update({ sessionUpdate: "tool_call_update", toolCallId: "sched-1", status: "completed" });
+            update({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Received steer: " + text + " (cancels=" + cancelCount + ")" },
+            });
+            send({ id: pendingPromptId, result: { stopReason: "end_turn" } });
+            pendingPromptId = null;
+          }, 30);
+        }
+      } else if (message.method === "session/close") {
+        send({ id: message.id, result: {} });
+      }
+    });
+  `);
+
+  const connection = await createAntigravityProvider().connect({
+    launch,
+    versions: [1],
+    capabilities: ["prompt.message", "prompt.steer"],
+  });
+  expect(connection.capabilities).toContain("prompt.steer");
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  try {
+    await connection.send({
+      type: "session.open",
+      requestId: "open",
+      sessionId: "test",
+      history: "skip",
+      config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: false },
+    });
+    await expect.poll(() => events.find((event) => event.type === "session.ready")).toBeDefined();
+
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "test",
+      prompt: {
+        clientMessageId: "main-turn",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "wait on timer" }] },
+      },
+    });
+    await expect
+      .poll(() =>
+        events.find(
+          (event) =>
+            event.type === "timeline.item" &&
+            event.item.type === "tool_call" &&
+            event.item.id === "sched-1",
+        ),
+      )
+      .toBeDefined();
+
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "test",
+      prompt: {
+        clientMessageId: "subagent-notify",
+        delivery: "steer",
+        clearPendingPermissions: false,
+        input: { type: "message", content: [{ type: "text", text: "Subagent finished" }] },
+      },
+    });
+    await expect
+      .poll(() =>
+        events.find(
+          (event) =>
+            event.type === "session.prompt_result" && event.clientMessageId === "subagent-notify",
+        ),
+      )
+      .toEqual({
+        type: "session.prompt_result",
+        sessionId: "test",
+        clientMessageId: "subagent-notify",
+        result: { type: "steer", turnId: "acp:main-turn" },
+      });
+
+    await expect
+      .poll(() =>
+        events.find(
+          (event) =>
+            event.type === "session.turn" &&
+            event.turnId === "acp:main-turn" &&
+            event.state === "completed",
+        ),
+      )
+      .toBeDefined();
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "timeline.item",
+        item: expect.objectContaining({
+          type: "assistant_message",
+          text: "Received steer: Subagent finished (cancels=0)",
+        }),
+      }),
+    );
+  } finally {
+    await connection.close();
+  }
+});

@@ -89,6 +89,12 @@ export interface AcpOptions {
     /** Predicate deciding whether an open tool call keeps the turn open. Defaults to all running tools. */
     keepsTurnOpen?: (toolCall: AcpToolCallSnapshot) => boolean;
   };
+  /**
+   * Allow steering an active turn while a wire `session/prompt` RPC is still in flight by
+   * sending a concurrent `session/prompt` without `session/cancel`. The agent must supersede
+   * the prior in-flight `session/prompt` RPC and fold the new prompt into the active turn.
+   */
+  steerActivePrompt?: boolean;
   /** An unattended mode that approves ACP allow-once requests in the specified native mode. */
   autoAcceptMode?: {
     mode: Omit<ProviderMode, "isUnattended">;

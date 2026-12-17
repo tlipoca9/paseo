@@ -9661,3 +9661,623 @@ lines.on("line", (line) => {
     }
   }, 15_000);
 });
+
+describe("steerActivePrompt", () => {
+  it("steers an in-flight prompt concurrently across multiple steers without session/cancel and avoids false deferTurnOnRunningTools", async () => {
+    let cancelCount = 0;
+    const activeRequests: Array<{
+      instance: Parameters<NonNullable<Parameters<typeof connectorHarness>[0]["handleRequest"]>>[0];
+      request: Parameters<NonNullable<Parameters<typeof connectorHarness>[0]["handleRequest"]>>[1];
+      text: string;
+    }> = [];
+
+    const { connector } = connectorHarness({
+      handleMessage(_instance, message) {
+        if ("method" in message && message.method === "session/cancel") {
+          cancelCount += 1;
+          return true;
+        }
+        return false;
+      },
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        const text =
+          (request.params as { prompt?: Array<{ type: string; text?: string }> })?.prompt?.[0]
+            ?.text ?? "";
+        const prior = activeRequests.pop();
+        if (prior) {
+          // Simulate agy acp: a concurrent steered session/prompt supersedes the prior prompt
+          // immediately with end_turn while keeping the running tool alive.
+          prior.instance.respond(prior.request, {
+            stopReason: "end_turn",
+            usage: { inputTokens: 100, outputTokens: 20 },
+          });
+        } else {
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "long-tool",
+              name: "run_command",
+              title: "Long command",
+              status: "in_progress",
+            },
+          });
+        }
+        activeRequests.push({ instance, request, text });
+        return true;
+      },
+    });
+
+    const registration = runAcpProvider({
+      id: "in-flight-steer",
+      label: "In-flight Steer",
+      connector,
+      acpOptions: {
+        steerActivePrompt: true,
+        // Deliberately long quietLimitMs: if superseded root end_turn falsely tripped
+        // crossedEndTurn, this test would stall past 1.5s instead of completing immediately.
+        deferTurnOnRunningTools: { settleDelayMs: 25, quietLimitMs: 1_500 },
+      },
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer"],
+    });
+    expect(connection.capabilities).toContain("prompt.steer");
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "root-1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "start long work" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "timeline.item" &&
+          event.item.type === "tool_call" &&
+          event.item.id === "long-tool",
+      );
+
+      // Steer #1 while root prompt is still in flight.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "steer-1",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "subagent A done" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "steer-1" &&
+          event.result.type === "steer" &&
+          event.result.turnId === "acp:root-1",
+      );
+
+      // Wait briefly to confirm superseding root end_turn did NOT complete the turn.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(
+        events.some(
+          (event) =>
+            event.type === "session.turn" &&
+            event.turnId === "acp:root-1" &&
+            event.state !== "started",
+        ),
+      ).toBe(false);
+
+      // Steer #2 while Steer #1 is in flight.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "steer-2",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "subagent B done" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "steer-2" &&
+          event.result.type === "steer" &&
+          event.result.turnId === "acp:root-1",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(
+        events.some(
+          (event) =>
+            event.type === "session.turn" &&
+            event.turnId === "acp:root-1" &&
+            event.state !== "started",
+        ),
+      ).toBe(false);
+
+      // Complete the running tool during Steer #2, stream final reply, and resolve Steer #2
+      // without usage_update to prove crossedEndTurn was NOT falsely tripped.
+      const owner = activeRequests.pop()!;
+      expect(owner.text).toBe("subagent B done");
+      owner.instance.notify("session/update", {
+        sessionId: "connector-session",
+        update: { sessionUpdate: "tool_call_update", toolCallId: "long-tool", status: "completed" },
+      });
+      owner.instance.notify("session/update", {
+        sessionId: "connector-session",
+        update: textChunk("Handled A and B"),
+      });
+      const finishStartedAt = Date.now();
+      owner.instance.respond(owner.request, {
+        stopReason: "end_turn",
+        usage: { inputTokens: 250, outputTokens: 60 },
+      });
+
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:root-1" &&
+          event.state === "completed",
+      );
+      expect(Date.now() - finishStartedAt).toBeLessThan(500);
+      expect(cancelCount).toBe(0);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "timeline.item",
+          item: expect.objectContaining({ type: "assistant_message", text: "Handled A and B" }),
+        }),
+      );
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("refuses in-flight steering when idle or when a permission is pending without clearPendingPermissions, and retries transient permission-clear races", async () => {
+    let promptCalls = 0;
+    let permOptionResolved: unknown = null;
+    let releaseRoot: ((stopReason: string) => void) | null = null;
+    let retryPermErrorRemaining = 1;
+    let releaseSteer: (() => void) | null = null;
+
+    const { connector } = connectorHarness({
+      handleMessage(_instance, message) {
+        if ("method" in message && message.method === "session/cancel") {
+          releaseRoot?.("cancelled");
+          return true;
+        }
+        return false;
+      },
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        promptCalls += 1;
+        if (promptCalls === 1) {
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "perm-tool",
+              name: "run_command",
+              title: "Needs approval",
+              status: "pending",
+            },
+          });
+          void instance
+            .request("session/request_permission", {
+              sessionId: "connector-session",
+              toolCall: { toolCallId: "perm-tool", name: "run_command", title: "Needs approval" },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            })
+            .then((outcome) => {
+              permOptionResolved = outcome;
+              return undefined;
+            });
+          releaseRoot = (stopReason) => instance.respond(request, { stopReason });
+          return true;
+        }
+        if (retryPermErrorRemaining > 0) {
+          retryPermErrorRemaining -= 1;
+          instance.reject(
+            request,
+            "Can't add this prompt to session connector-session: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+          );
+          return true;
+        }
+        releaseRoot?.("end_turn");
+        releaseRoot = null;
+        releaseSteer = () => {
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: textChunk("Steered after clearing permission"),
+          });
+          instance.respond(request, { stopReason: "end_turn" });
+        };
+        return true;
+      },
+    });
+
+    const registration = runAcpProvider({
+      id: "in-flight-steer-guards",
+      label: "In-flight Steer Guards",
+      connector,
+      acpOptions: { steerActivePrompt: true },
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer", "permission"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      // 1. Steering when idle fails immediately without touching the wire.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "idle-steer",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "nobody home" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "idle-steer" &&
+          event.result.type === "failed",
+      );
+      expect(promptCalls).toBe(0);
+
+      // 2. Start turn that blocks on a permission request.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "root-perm",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "run command" }] },
+        },
+      });
+      await waitForEvent(events, (event) => event.type === "session.permission");
+
+      // 3. Steer with clearPendingPermissions: false is refused before writing to the wire.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "subagent-steer-blocked",
+          delivery: "steer",
+          clearPendingPermissions: false,
+          input: { type: "message", content: [{ type: "text", text: "subagent notice" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "subagent-steer-blocked" &&
+          event.result.type === "failed",
+      );
+      expect(promptCalls).toBe(1);
+      expect(permOptionResolved).toBeNull();
+
+      // 4. Steer with clearPendingPermissions: true cancels the permission, retries the transient
+      // agy permission-clearing race once, and succeeds.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "human-steer-clear",
+          delivery: "steer",
+          clearPendingPermissions: true,
+          input: { type: "message", content: [{ type: "text", text: "skip that command" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "human-steer-clear" &&
+          event.result.type === "steer" &&
+          event.result.turnId === "acp:root-perm",
+      );
+      await waitForEvent(events, (event) => event.type === "session.permission_resolved");
+      expect(permOptionResolved).toEqual({ outcome: { outcome: "cancelled" } });
+
+      await expect.poll(() => releaseSteer).not.toBeNull();
+      releaseSteer!();
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:root-perm" &&
+          event.state === "completed",
+      );
+      expect(promptCalls).toBe(3); // root + 1 transient rejected attempt + 1 retried success
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "timeline.item",
+          item: expect.objectContaining({
+            type: "assistant_message",
+            text: "Steered after clearing permission",
+          }),
+        }),
+      );
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("refuses steers while cancelling and cancels an in-flight steered turn cleanly on session.interrupt", async () => {
+    let cancelCount = 0;
+    let promptCalls = 0;
+    let releaseRoot: ((stopReason: string) => void) | null = null;
+    let releaseSteer: ((stopReason: string) => void) | null = null;
+    let sawCancel = false;
+
+    const { connector } = connectorHarness({
+      handleMessage(_instance, message) {
+        if ("method" in message && message.method === "session/cancel") {
+          cancelCount += 1;
+          sawCancel = true;
+          return true;
+        }
+        return false;
+      },
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        promptCalls += 1;
+        if (!releaseRoot) {
+          releaseRoot = (stopReason) => instance.respond(request, { stopReason });
+          return true;
+        }
+        releaseRoot("end_turn");
+        releaseSteer = (stopReason) => instance.respond(request, { stopReason });
+        return true;
+      },
+    });
+
+    const registration = runAcpProvider({
+      id: "in-flight-steer-cancel",
+      label: "In-flight Steer Cancel",
+      connector,
+      acpOptions: { steerActivePrompt: true },
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "root-cancel",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "work" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.turn" && event.state === "started",
+      );
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "steer-cancel",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "steer" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "steer-cancel" &&
+          event.result.type === "steer",
+      );
+      await expect.poll(() => releaseSteer).not.toBeNull();
+
+      await connection.send({
+        type: "session.interrupt",
+        requestId: "int-1",
+        sessionId: "session-1",
+      });
+      await expect.poll(() => sawCancel).toBe(true);
+
+      // Steering while interrupt is in flight must be refused without touching the wire.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "steer-while-cancelling",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "too late" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.prompt_result" &&
+          event.clientMessageId === "steer-while-cancelling" &&
+          event.result.type === "failed",
+      );
+      expect(promptCalls).toBe(2);
+
+      releaseSteer!("cancelled");
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:root-cancel" &&
+          event.state === "canceled",
+      );
+      await waitForEvent(
+        events,
+        (event) => event.type === "request.completed" && event.requestId === "int-1",
+      );
+      expect(cancelCount).toBe(1);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("keeps the turn open on a non-fatal steer RPC error while root runs, and fails the turn if the superseding steer fails", async () => {
+    let phase = 1;
+    let releaseRoot: (() => void) | null = null;
+    let failSupersedingSteer: (() => void) | null = null;
+
+    const { connector } = connectorHarness({
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        const text =
+          (request.params as { prompt?: Array<{ type: string; text?: string }> })?.prompt?.[0]
+            ?.text ?? "";
+        if (phase === 1) {
+          if (text === "root-1") {
+            releaseRoot = () => {
+              instance.notify("session/update", {
+                sessionId: "connector-session",
+                update: textChunk("Root survived"),
+              });
+              instance.respond(request, { stopReason: "end_turn" });
+            };
+            return true;
+          }
+          // Steer rejected while root is still running.
+          instance.reject(request, "Transient steer rejection");
+          return true;
+        }
+        if (text === "root-2") {
+          releaseRoot = () => instance.respond(request, { stopReason: "end_turn" });
+          return true;
+        }
+        // Phase 2: steer supersedes root-2, then steer itself fails mid-turn.
+        releaseRoot?.();
+        releaseRoot = null;
+        failSupersedingSteer = () => instance.reject(request, "Executor crashed during steer");
+        return true;
+      },
+    });
+
+    const registration = runAcpProvider({
+      id: "in-flight-steer-errors",
+      label: "In-flight Steer Errors",
+      connector,
+      acpOptions: { steerActivePrompt: true },
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      // Phase 1: steer rejects while root is still running -> notice emitted, root completes turn.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "root-1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "root-1" }] },
+        },
+      });
+      await expect.poll(() => releaseRoot).not.toBeNull();
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "bad-steer-1",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "bad-steer" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.notice" &&
+          event.notice.id === "acp:steer-error:bad-steer-1" &&
+          event.notice.description?.includes("Transient steer rejection") === true,
+      );
+      expect(
+        events.some(
+          (event) =>
+            event.type === "session.turn" &&
+            event.turnId === "acp:root-1" &&
+            event.state !== "started",
+        ),
+      ).toBe(false);
+      releaseRoot!();
+      releaseRoot = null;
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:root-1" &&
+          event.state === "completed",
+      );
+
+      // Phase 2: steer supersedes root-2, then fails -> turn itself fails cleanly.
+      phase = 2;
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "root-2",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "root-2" }] },
+        },
+      });
+      await expect.poll(() => releaseRoot).not.toBeNull();
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "owning-steer-2",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "owning-steer" }] },
+        },
+      });
+      await expect.poll(() => failSupersedingSteer).not.toBeNull();
+      failSupersedingSteer!();
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:root-2" &&
+          event.state === "failed" &&
+          event.error?.message.includes("Executor crashed during steer") === true,
+      );
+    } finally {
+      await connection.close();
+    }
+  });
+});

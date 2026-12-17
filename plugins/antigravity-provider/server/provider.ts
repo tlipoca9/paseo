@@ -247,6 +247,8 @@ export function createAntigravityProvider(): ProviderRegistration {
       waitForInitialCommands: true,
       loadReplayQuietPeriodMs: 200,
       includeToolCall: (toolCall) => !relayedSubagentToolCallId.test(toolCall.id),
+      // agy 1.5+ supports steering an active turn via a concurrent session/prompt RPC without session/cancel.
+      steerActivePrompt: true,
       // COMPAT(antigravityAcpV1DeferredTurn): added in v0.18.0, remove once Antigravity CLI supports ACP v2 state_update.
       deferTurnOnRunningTools: {
         keepsTurnOpen(toolCall) {
