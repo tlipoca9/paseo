@@ -206,4 +206,27 @@ describe("desktop ESM bundle budget verification", () => {
       }
     }
   });
+
+  it("transforms Reanimated worklet closures in desktop app sources without native-only init data", () => {
+    const plugins = Array.isArray(desktopViteConfig.plugins) ? desktopViteConfig.plugins : [];
+    const matchedPlugin = plugins.find(
+      (plugin) =>
+        typeof plugin === "object" &&
+        plugin !== null &&
+        "name" in plugin &&
+        plugin.name === "paseo-unistyles-and-react-compiler",
+    ) as
+      | { name: string; transform?: (code: string, id: string) => { code?: string } | null }
+      | undefined;
+    expect(matchedPlugin?.transform).toBeTypeOf("function");
+
+    const leftSidebarFile = path.resolve(__dirname, "../components/left-sidebar.tsx");
+    const source = readFileSync(leftSidebarFile, "utf8");
+    const transformed = matchedPlugin?.transform?.(source, leftSidebarFile);
+    expect(transformed?.code).toBeDefined();
+    expect(transformed?.code).toContain(".__closure = {");
+    expect(transformed?.code).toContain("resizeWidth");
+    expect(transformed?.code).toContain(".__workletHash =");
+    expect(transformed?.code).not.toContain("_init_data");
+  });
 });

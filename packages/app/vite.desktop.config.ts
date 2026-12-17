@@ -192,6 +192,10 @@ function unistylesAndReactCompilerPlugin(): Plugin {
       ];
       if (isAppSource) {
         plugins.push(["babel-plugin-react-compiler", { target: "19" }]);
+        // Match babel-preset-expo: run react-native-worklets/plugin last so Reanimated hooks
+        // (useAnimatedStyle / useAnimatedReaction / useDerivedValue) receive `__closure` and
+        // `__workletHash` on web/Electron, while omitting native-only `__initData` source blobs.
+        plugins.push(["react-native-worklets/plugin", { omitNativeOnlyData: true }]);
       }
 
       const result = transformSync(source, {
