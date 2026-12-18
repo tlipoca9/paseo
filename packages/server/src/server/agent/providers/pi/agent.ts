@@ -394,12 +394,22 @@ async function renderTextOnlyImageHint(image: { data: string; mimeType: string }
   }
 }
 
+function fallbackEmptyPromptText(imageCount: number): string {
+  if (imageCount === 1) {
+    return "See attached image.";
+  }
+  if (imageCount > 1) {
+    return "See attached images.";
+  }
+  return "(empty message)";
+}
+
 async function convertPromptInput(
   prompt: AgentPromptInput,
   options: { model: PiModel | null | undefined },
 ): Promise<PiPromptPayload> {
   if (typeof prompt === "string") {
-    return { text: prompt };
+    return { text: prompt.trim().length > 0 ? prompt : fallbackEmptyPromptText(0) };
   }
 
   const textParts: string[] = [];
@@ -408,7 +418,9 @@ async function convertPromptInput(
 
   for (const block of prompt) {
     if (block.type === "text") {
-      textParts.push(block.text);
+      if (block.text.length > 0) {
+        textParts.push(block.text);
+      }
       continue;
     }
 
@@ -428,8 +440,9 @@ async function convertPromptInput(
     textParts.push(renderPromptAttachmentAsText(block));
   }
 
+  const joinedText = textParts.join("\n\n");
   const payload: PiPromptPayload = {
-    text: textParts.join("\n\n"),
+    text: joinedText.trim().length > 0 ? joinedText : fallbackEmptyPromptText(images.length),
   };
   if (images.length > 0) {
     payload.images = images;

@@ -2854,6 +2854,45 @@ describe("PiRpcAgentSession", () => {
     ]);
   });
 
+  test("supplies fallback text when forwarding image-only or empty prompts to Pi", async () => {
+    const { pi, session } = await createSession();
+    const fakeSession = pi.latestSession();
+    fakeSession.setModelResult = {
+      provider: "google-ai-ultra",
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      input: ["text", "image"],
+    };
+
+    await session.setModel("google-ai-ultra/gemini-4-neon");
+    await session.startTurn([
+      { type: "text", text: "" },
+      { type: "image", data: ONE_BY_ONE_PNG_BASE64, mimeType: "image/png" },
+    ]);
+    fakeSession.emit({ type: "agent_end" });
+    await session.startTurn([
+      { type: "image", data: ONE_BY_ONE_PNG_BASE64, mimeType: "image/png" },
+      { type: "image", data: ONE_BY_ONE_PNG_BASE64, mimeType: "image/png" },
+    ]);
+    fakeSession.emit({ type: "agent_end" });
+    await session.startTurn("   ");
+
+    expect(fakeSession.prompts).toEqual([
+      {
+        message: "See attached image.",
+        imageCount: 1,
+      },
+      {
+        message: "See attached images.",
+        imageCount: 2,
+      },
+      {
+        message: "(empty message)",
+        imageCount: 0,
+      },
+    ]);
+  });
+
   test("requests session reload when settings change after Stop retires Pi", async () => {
     const { pi, session } = await createSession();
     try {
