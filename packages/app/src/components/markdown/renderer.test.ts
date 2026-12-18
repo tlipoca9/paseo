@@ -1461,3 +1461,43 @@ describe("web Markdown parser preload", () => {
     expect(ast?.children?.map((node) => node.type)).toEqual(["Heading", "Paragraph"]);
   });
 });
+
+describe("LaTeX math parsing and KaTeX loading", () => {
+  it("parses inline and display LaTeX math while leaving lone currency amounts literal", async () => {
+    await preloadMarkdownParser();
+    const md = [
+      "分段常数函数 $B_R(t)$ 和复杂度 $O(N)$，费用 $100。",
+      "",
+      String.raw`$$\int_{W_{\text{start}}}^{W_{\text{end}}} B_R(t)\,dt = \sum_{e} \Delta_e$$`,
+    ].join("\n");
+    const tree = await parseMarkdown(md, { latexMath: true, hardSoftBreaks: true });
+
+    const types: string[] = [];
+    const collect = (node: { type?: string; children?: unknown[] }) => {
+      if (node.type) types.push(node.type);
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          if (child && typeof child === "object") collect(child as { type?: string; children?: unknown[] });
+        }
+      }
+    };
+    collect(tree);
+
+    expect(types.filter((t) => t === "LatexMathInline")).toHaveLength(2);
+    expect(types.filter((t) => t === "LatexMathDisplay")).toHaveLength(1);
+    expect(types).not.toContain("Emphasis");
+  });
+
+  it("loads KaTeX via ESM dynamic import and renders MathML", async () => {
+    const { loadKaTeX } = await import("react-native-enriched-markdown/src/web/katex");
+    const katex = await loadKaTeX();
+    expect(katex).not.toBeNull();
+    const rendered = katex!.renderToString(String.raw`\int_0^1 B_R(t)\,dt`, {
+      output: "mathml",
+      displayMode: true,
+      throwOnError: false,
+      trust: false,
+    });
+    expect(rendered).toContain("<math");
+  });
+});
