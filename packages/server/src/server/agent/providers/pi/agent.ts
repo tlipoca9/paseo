@@ -299,13 +299,45 @@ interface PiResumeConfig {
   config: AgentSessionConfig;
 }
 
+type PiMcpExposure = "codemode" | "deferred" | "direct" | "hidden";
+
 interface PiMcpServerConfig {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
+  description?: string;
+  exposure?: PiMcpExposure;
+  toolExposure?: Record<string, PiMcpExposure>;
 }
+
+// Keep Paseo's large MCP surface (70+ tools, including browser/schedule/terminal tools) in
+// codemode by default so schemas stay lean, while exposing high-frequency plugin/orchestration
+// tools directly so Pi waits for Paseo MCP on turn 1 and declares them like native tools.
+const PASEO_BUILTIN_MCP_OPTIONS: Pick<
+  PiMcpServerConfig,
+  "description" | "exposure" | "toolExposure"
+> = {
+  description:
+    "Paseo orchestration, browser automation, workspace/terminal, shell, search, memory, and artifact tools",
+  exposure: "codemode",
+  toolExposure: {
+    shell_batch: "direct",
+    bg_run: "direct",
+    bg_status: "direct",
+    bg_logs: "direct",
+    bg_kill: "direct",
+    fast_search: "direct",
+    fast_outline: "direct",
+    present_artifact: "direct",
+    om_recall: "direct",
+    create_agent: "direct",
+    send_agent_prompt: "direct",
+    get_agent_status: "direct",
+    list_agents: "direct",
+  },
+};
 
 // Pi's built-in MCP extension takes servers from Paseo's extension; pi-mcp-adapter replaces it
 // and takes them from a --mcp-config file.
@@ -579,7 +611,9 @@ function toPiBuiltinMcpServers(
         `Pi's built-in MCP cannot register SSE server "${name}": use streamable HTTP or load pi-mcp-adapter.`,
       );
     }
-    piServers[name] = toPiMcpConfig(config);
+    const piConfig = toPiMcpConfig(config);
+    piServers[name] =
+      name === "paseo" ? { ...piConfig, ...PASEO_BUILTIN_MCP_OPTIONS } : piConfig;
   }
   return piServers;
 }

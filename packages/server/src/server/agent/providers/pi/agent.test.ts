@@ -4373,10 +4373,18 @@ describe("PiRpcAgentClient", () => {
     expect(actualLaunch.argv).not.toContain("--mcp-config");
     const extensionPath = actualLaunch.extensionPaths[0]!;
     expect(await readRegisteredMcpServers(extensionPath)).toEqual({
-      paseo: {
+      paseo: expect.objectContaining({
         url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1",
         headers: { Authorization: "Bearer token" },
-      },
+        exposure: "codemode",
+        toolExposure: expect.objectContaining({
+          shell_batch: "direct",
+          fast_search: "direct",
+          present_artifact: "direct",
+          om_recall: "direct",
+          create_agent: "direct",
+        }),
+      }),
       local: { command: "node", args: ["server.js"], env: { KEY: "`${x}`" } },
     });
 
@@ -4404,7 +4412,13 @@ describe("PiRpcAgentClient", () => {
     expect(actualLaunch.session).toBe(persistence.nativeHandle);
     expect(actualLaunch.argv).not.toContain("--mcp-config");
     expect(await readRegisteredMcpServers(actualLaunch.extensionPaths[0]!)).toEqual({
-      paseo: { url: "http://127.0.0.1:7777/mcp/agents?callerAgentId=agent-2" },
+      paseo: expect.objectContaining({
+        url: "http://127.0.0.1:7777/mcp/agents?callerAgentId=agent-2",
+        exposure: "codemode",
+        toolExposure: expect.objectContaining({
+          create_agent: "direct",
+        }),
+      }),
     });
   });
 
