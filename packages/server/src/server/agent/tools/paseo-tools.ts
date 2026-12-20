@@ -11,7 +11,13 @@ import {
   type HostOperations,
   type ToolHosts,
 } from "../host-operations/index.js";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { AgentDirectory } from "../directory.js";
+import {
+  isModelInProviderAllowlist,
+  normalizeAllowlistModelIds,
+  resolveAllowedProviderModels,
+} from "../model-allowlist.js";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { z } from "zod";
@@ -1044,6 +1050,132 @@ function createToolCatalog(
     return parentAgent;
   };
 
+  const formatProviderModelLabel = (
+    provider: string,
+    model: string | null | undefined,
+  ): string => {
+    const p = provider.trim();
+    const m = typeof model === "string" ? model.trim() : "";
+    return m ? `${p}/${m}` : p;
+  };
+
+  const getCallerModelSpec = (): { provider: string; model: string | null } | null => {
+    const caller = resolveCallerAgent();
+    if (!caller) {
+      return null;
+    }
+    const rawModel = caller.runtimeInfo?.model ?? caller.config?.model ?? null;
+    const model =
+      typeof rawModel === "string" && rawModel.trim().length > 0 ? rawModel.trim() : null;
+    return {
+      provider: caller.provider.trim(),
+      model,
+    };
+  };
+
+  const resolveProviderAllowlist = async (provider: string, cwd?: string): Promise<string[]> => {
+    const configured = daemonConfigStore?.get().providers?.[provider]?.shownModels;
+    if (configured !== undefined) {
+      return normalizeAllowlistModelIds(configured);
+    }
+    if (typeof providerSnapshotManager.getProvider === "function") {
+      const entry = await providerSnapshotManager
+        .getProvider({ provider, ...(cwd ? { cwd } : {}), wait: true })
+        .catch(() => undefined);
+      if (entry?.shownModels !== undefined) {
+        return normalizeAllowlistModelIds(entry.shownModels);
+      }
+    }
+    if (typeof providerSnapshotManager.listProviders === "function") {
+      const entries = await providerSnapshotManager
+        .listProviders({ ...(cwd ? { cwd } : {}), wait: true })
+        .catch(() => []);
+      const matched = entries.find((item) => item.provider === provider);
+      if (matched?.shownModels !== undefined) {
+        return normalizeAllowlistModelIds(matched.shownModels);
+      }
+    }
+    return [];
+  };
+
+  const assertAgentScopedModelAllowed = async (params: {
+    provider: string;
+    model: string | null;
+    cwd?: string;
+    action: string;
+    allowCallerMatch?: boolean;
+  }): Promise<void> => {
+    if (!callerAgentId) {
+      return;
+    }
+    const normalizedProvider = params.provider.trim();
+    const normalizedModel =
+      typeof params.model === "string" && params.model.trim().length > 0
+        ? params.model.trim()
+        : null;
+    const callerSpec = getCallerModelSpec();
+    const matchesCaller =
+      params.allowCallerMatch !== false &&
+      callerSpec !== null &&
+      normalizedProvider === callerSpec.provider &&
+      ((callerSpec.model !== null && normalizedModel === callerSpec.model) ||
+        (callerSpec.model === null && normalizedModel === null));
+    if (matchesCaller) {
+      return;
+    }
+
+    const allowedModels = await resolveProviderAllowlist(normalizedProvider, params.cwd);
+    const callerHint = callerSpec
+      ? ` Omit provider to inherit your current model ("${formatProviderModelLabel(callerSpec.provider, callerSpec.model)}"), or choose a model from an allowed list.`
+      : "";
+    if (allowedModels.length === 0) {
+      throw new PaseoToolInputError(
+        `Model "${formatProviderModelLabel(normalizedProvider, normalizedModel)}" is not allowed for ${params.action}: provider "${normalizedProvider}" has an empty allowed-models list (empty allowlist denies all models).${callerHint}`,
+      );
+    }
+    if (!normalizedModel || !isModelInProviderAllowlist({ shownModels: allowedModels }, normalizedModel)) {
+      throw new PaseoToolInputError(
+        `Model "${formatProviderModelLabel(normalizedProvider, normalizedModel)}" is not in provider "${normalizedProvider}"'s allowed models list (${allowedModels.join(", ")}).${callerHint}`,
+      );
+    }
+  };
+
+  const resolveEffectiveCreateAgentProvider = (
+    rawProvider: string | undefined,
+  ): { provider: string; model: string | null; formatted: string } => {
+    const trimmed = rawProvider?.trim();
+    const callerSpec = getCallerModelSpec();
+    if (!trimmed) {
+      if (!callerSpec) {
+        throw new PaseoToolInputError("provider is required outside an agent-scoped session");
+      }
+      return {
+        provider: callerSpec.provider,
+        model: callerSpec.model,
+        formatted: formatProviderModelLabel(callerSpec.provider, callerSpec.model),
+      };
+    }
+    if (!trimmed.includes("/")) {
+      if (callerSpec && trimmed === callerSpec.provider) {
+        return {
+          provider: callerSpec.provider,
+          model: callerSpec.model,
+          formatted: formatProviderModelLabel(callerSpec.provider, callerSpec.model),
+        };
+      }
+      throw new PaseoToolInputError(
+        "provider must be provider/model (or omit provider to inherit your current provider and model)",
+      );
+    }
+    const parsed = resolveRequiredProviderModel(trimmed);
+    const model = parsed.model?.trim() || null;
+    return {
+      provider: parsed.provider,
+      model,
+      formatted: formatProviderModelLabel(parsed.provider, model),
+    };
+  };
+
   const workspaceBackgroundIntent = (background: boolean | undefined) => {
     const caller = resolveCallerAgent();
     return {
@@ -1163,11 +1295,15 @@ function createToolCatalog(
         })
       : null;
     const resolvedProvider = resolvedProviderModel?.provider ?? callerAgent.provider;
+    const callerModel = callerAgent.runtimeInfo?.model ?? callerAgent.config.model;
     let resolvedModel: string | undefined;
     if (resolvedProviderModel?.model) {
       resolvedModel = resolvedProviderModel.model;
-    } else if (!hasProviderOverride && callerAgent.config.model) {
-      resolvedModel = callerAgent.config.model;
+    } else if (
+      callerModel &&
+      (!hasProviderOverride || resolvedProvider === callerAgent.provider)
+    ) {
+      resolvedModel = callerModel;
     }
     return {
       provider: resolvedProvider,
@@ -1266,7 +1402,7 @@ function createToolCatalog(
   }
   const ProviderModelInputSchema = AgentProviderEnum.trim()
     .refine((value) => value.includes("/"), {
-      message: "provider must be provider/model, for example codex/gpt-5.4",
+      message: "provider must be provider/model",
     })
     .refine(
       (value) => {
@@ -1280,7 +1416,7 @@ function createToolCatalog(
           return false;
         }
       },
-      { message: "provider must be provider/model, for example codex/gpt-5.4" },
+      { message: "provider must be provider/model" },
     );
   const ProviderOrProviderModelInputSchema = AgentProviderEnum.trim()
     .min(1, "provider is required")
@@ -1296,12 +1432,22 @@ function createToolCatalog(
           return false;
         }
       },
-      { message: "provider must be provider or provider/model, for example codex/gpt-5.4" },
+      { message: "provider must be provider or provider/model" },
     );
   const CreateAgentSettingsInputSchema = z
     .object({
-      modeId: z.string().optional().describe("Session mode to configure before the first run."),
-      thinkingOptionId: z.string().optional().describe("Thinking option ID."),
+      modeId: z
+        .string()
+        .optional()
+        .describe(
+          'Session mode to configure before the first run. Omit to inherit your current mode (do not downgrade read-only or review subagents to "auto", which can bounce permission prompts back via notifyOnFinish).',
+        ),
+      thinkingOptionId: z
+        .string()
+        .optional()
+        .describe(
+          'Thinking option ID. Omit for subagents to use the default "medium" thinking; pass another level only when explicitly requested.',
+        ),
       features: z
         .record(z.string(), z.unknown())
         .optional()
@@ -1392,9 +1538,7 @@ function createToolCatalog(
       .min(1, "Title is required")
       .max(60, "Title must be 60 characters or fewer")
       .describe("Short descriptive title (<= 60 chars) summarizing the agent's focus."),
-    provider: ProviderModelInputSchema.describe(
-      "Required provider/model pair, for example codex/gpt-5.4.",
-    ),
+    provider: ProviderModelInputSchema.describe("Required provider/model pair."),
     labels: z.record(z.string(), z.string()).optional().describe("Labels to set on the agent"),
     settings: CreateAgentSettingsInputSchema.optional().describe(
       "Initial runtime settings for the new agent.",
@@ -1411,6 +1555,9 @@ function createToolCatalog(
         "Hide the agent from the UI. Inherits your visibility when omitted. Omit unless the user asks for a specific value.",
       ),
   };
+  const agentScopedProviderField = ProviderOrProviderModelInputSchema.optional().describe(
+    "Optional. Omit to inherit your exact provider and model (recommended). Any non-inherited provider/model must be in that provider's configured allowed-models list (empty allowlist denies all).",
+  );
   const legacyCreateAgentPlacementFields = {
     relationship: AgentRelationshipInputSchema.describe(
       "Whether the created agent is a subagent under you or a detached root agent.",
@@ -1431,6 +1578,7 @@ function createToolCatalog(
   };
   const agentToAgentInputSchema = {
     ...canonicalCreateAgentFields,
+    provider: agentScopedProviderField,
     notifyOnFinish: z
       .boolean()
       .optional()
@@ -1451,6 +1599,7 @@ function createToolCatalog(
   };
   const legacyAgentToAgentInputSchema = {
     ...commonCreateAgentFields,
+    provider: agentScopedProviderField,
     ...legacyCreateAgentPlacementFields,
     notifyOnFinish: agentToAgentInputSchema.notifyOnFinish,
   };
@@ -1517,7 +1666,7 @@ function createToolCatalog(
     scope === "agent" ? agentToAgentSendAgentPromptInputSchema : topLevelSendAgentPromptInputSchema;
   const inspectProviderInputSchema = {
     provider: ProviderOrProviderModelInputSchema.describe(
-      "Provider ID, optionally with a model ID (for example codex or codex/gpt-5.4).",
+      "Provider ID, optionally with a model ID (provider or provider/model).",
     ),
     cwd: z
       .string()
@@ -1829,7 +1978,9 @@ function createToolCatalog(
     {
       title: "Create agent",
       description:
-        "Create an agent. Agent-scoped creation defaults to your workspace and creates your subagent. Top-level creation without workspaceId creates a new local workspace. Requires provider/model (for example codex/gpt-5.4) and an initial prompt. For a different provider, set settings.modeId from inspect_provider within your mode ceiling; omitting modeId or targeting providers with no modes requires an unattended caller or user. Do not guess; call list_providers and list_models first if uncertain.",
+        scope === "agent"
+          ? "Create an agent. Agent-scoped creation defaults to your workspace and creates a visible subagent under you (omit background and provider to inherit your visibility and exact provider/model; omit settings.modeId to inherit your mode; omit settings.thinkingOptionId for default medium thinking unless explicitly requested). Any non-inherited provider/model must be in that provider's configured allowed-models list (empty allowlist denies all)."
+          : "Create an agent. Top-level creation without workspaceId creates a new local workspace. Requires provider/model and an initial prompt. Call list_providers and list_models first if uncertain.",
       inputSchema: createAgentInputSchema,
       outputSchema: {
         agentId: z.string(),
@@ -1850,9 +2001,17 @@ function createToolCatalog(
         resolvedArgs.kind === "agent-scoped"
           ? parsedArgs.notifyOnFinish
           : (resolvedArgs.parsedArgs.notifyOnFinish ?? false);
-      const selectedProvider = resolveRequiredProviderModel(parsedArgs.provider).provider;
+      const effectiveProvider = resolveEffectiveCreateAgentProvider(parsedArgs.provider);
+      const selectedProvider = effectiveProvider.provider;
       const createConfig = resolveCreateAgentConfig(selectedProvider, settings.systemPrompt);
       callerPolicy.assertMutableLabels(parsedArgs.labels);
+      await assertAgentScopedModelAllowed({
+        provider: selectedProvider,
+        model: effectiveProvider.model,
+        cwd: resolvedArgs.cwd,
+        action: "create_agent",
+        allowCallerMatch: true,
+      });
       await callerPolicy.assertWithinCeiling({
         provider: selectedProvider,
         cwd: resolvedArgs.cwd,
@@ -1878,7 +2037,7 @@ function createToolCatalog(
         },
         {
           kind: "mcp",
-          provider: parsedArgs.provider,
+          provider: effectiveProvider.formatted,
           title: parsedArgs.title,
           initialPrompt: parsedArgs.initialPrompt,
           config: createConfig,
@@ -1906,7 +2065,7 @@ function createToolCatalog(
       const currentSnapshot = agentManager.getAgent(snapshot.id) ?? snapshot;
       const guidance =
         callerAgentId && notifyOnFinish && initialPromptStarted
-          ? "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
+          ? "You will get notified when the created agent finishes, errors, or needs permission. Do not poll, sleep, or schedule timers while waiting; end your turn or continue with unrelated work until the notification arrives."
           : "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
       const response = {
         content: [],
@@ -2191,7 +2350,7 @@ function createToolCatalog(
   }
 
   const PROMPTED_AGENT_NOTIFICATION_GUIDANCE =
-    "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
+    "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll, sleep, or schedule timers while waiting; end your turn or continue with unrelated work until the notification arrives.";
 
   registerTool(
     "send_agent_prompt",
@@ -2568,6 +2727,48 @@ function createToolCatalog(
         modeId: settings?.modeId,
         featurePatch: settings?.features,
       });
+      if (callerAgentId && settings?.model !== undefined) {
+        const targetAgent = agentManager.getAgent(agentId);
+        const rawParentId = targetAgent?.labels?.[PARENT_AGENT_ID_LABEL];
+        const targetParentId =
+          typeof rawParentId === "string" && rawParentId.trim().length > 0
+            ? rawParentId.trim()
+            : null;
+        const requestedModel =
+          typeof settings.model === "string" && settings.model.trim().length > 0
+            ? settings.model.trim()
+            : null;
+        if (targetParentId) {
+          const parentAgent = agentManager.getAgent(targetParentId) ?? resolveCallerAgent();
+          const expectedModel =
+            parentAgent?.runtimeInfo?.model ?? parentAgent?.config?.model ?? null;
+          const normalizedExpected =
+            typeof expectedModel === "string" && expectedModel.trim().length > 0
+              ? expectedModel.trim()
+              : null;
+          if (requestedModel === null || (normalizedExpected && requestedModel !== normalizedExpected)) {
+            throw new PaseoToolInputError(
+              `Subagents cannot switch models via update_agent; keep the inherited parent model${normalizedExpected ? ` ("${normalizedExpected}")` : ""} and adjust only settings.thinkingOptionId.`,
+            );
+          }
+        } else if (targetAgent) {
+          const currentModel =
+            targetAgent.runtimeInfo?.model ?? targetAgent.config?.model ?? null;
+          const normalizedCurrent =
+            typeof currentModel === "string" && currentModel.trim().length > 0
+              ? currentModel.trim()
+              : null;
+          if (requestedModel !== normalizedCurrent) {
+            await assertAgentScopedModelAllowed({
+              provider: targetAgent.provider,
+              model: requestedModel,
+              cwd: targetAgent.cwd,
+              action: "update_agent",
+              allowCallerMatch: false,
+            });
+          }
+        }
+      }
       if (settings?.modeId !== undefined) {
         await agentManager.setAgentMode(agentId, settings.modeId);
       }
@@ -3018,7 +3219,9 @@ function createToolCatalog(
             .describe("IANA time zone for the cron cadence. For example: America/New_York."),
           name: z.string().optional(),
           provider: (scope === "agent" ? AgentProviderEnum.optional() : AgentProviderEnum).describe(
-            "Provider, or provider/model (for example: codex or codex/gpt-5.4). Defaults to the caller's provider in an agent-scoped session.",
+            scope === "agent"
+              ? "Optional. Omit to inherit your exact provider and model. Any non-inherited provider/model must be in that provider's allowed-models list (empty allowlist denies all)."
+              : "Provider, or provider/model.",
           ),
           cwd: z.string().optional(),
           isolation: z.enum(["local", "worktree"]).optional(),
@@ -3052,6 +3255,13 @@ function createToolCatalog(
 
       const expiresAt = buildScheduleExpiry(expiresIn);
       const target = resolveNewAgentScheduleTarget({ provider, cwd, isolation, archiveOnFinish });
+      await assertAgentScopedModelAllowed({
+        provider: target.config.provider,
+        model: target.config.model ?? null,
+        cwd: target.config.cwd,
+        action: "create_schedule",
+        allowCallerMatch: true,
+      });
       await callerPolicy.assertWithinCeiling({
         provider: target.config.provider,
         cwd: target.config.cwd,
@@ -3502,7 +3712,10 @@ function createToolCatalog(
     "list_models",
     {
       title: "List models",
-      description: "List models for an agent provider.",
+      description:
+        scope === "agent"
+          ? "List allowed models for an agent provider (filtered to that provider's configured shownModels allowlist; empty allowlist returns an empty list)."
+          : "List models for an agent provider.",
       inputSchema: {
         provider: AgentProviderEnum,
       },
@@ -3516,6 +3729,20 @@ function createToolCatalog(
         provider,
         wait: true,
       });
+      if (scope === "agent") {
+        const allowlist = await resolveProviderAllowlist(provider);
+        const filtered = resolveAllowedProviderModels({
+          models,
+          shownModels: allowlist,
+        });
+        return {
+          content: [],
+          structuredContent: ensureValidJson({
+            provider,
+            models: filtered,
+          }),
+        };
+      }
       return {
         content: [],
         structuredContent: ensureValidJson({
@@ -3544,6 +3771,36 @@ function createToolCatalog(
     },
     async () => {
       const profiles = daemonConfigStore?.get().agentProfiles ?? [];
+      if (scope === "agent") {
+        const callerSpec = getCallerModelSpec();
+        const allowlistCache = new Map<string, string[]>();
+        const filteredProfiles = [];
+        for (const profile of profiles) {
+          const profileProvider = profile.provider.trim();
+          const profileModel = profile.model?.trim() || null;
+          const matchesCaller =
+            callerSpec !== null &&
+            profileProvider === callerSpec.provider &&
+            ((callerSpec.model !== null && profileModel === callerSpec.model) ||
+              (callerSpec.model === null && profileModel === null));
+          if (matchesCaller) {
+            filteredProfiles.push(profile);
+            continue;
+          }
+          let allowlist = allowlistCache.get(profileProvider);
+          if (allowlist === undefined) {
+            allowlist = await resolveProviderAllowlist(profileProvider);
+            allowlistCache.set(profileProvider, allowlist);
+          }
+          if (profileModel && isModelInProviderAllowlist({ shownModels: allowlist }, profileModel)) {
+            filteredProfiles.push(profile);
+          }
+        }
+        return {
+          content: [],
+          structuredContent: ensureValidJson({ profiles: filteredProfiles }),
+        };
+      }
       return {
         content: [],
         structuredContent: ensureValidJson({ profiles }),

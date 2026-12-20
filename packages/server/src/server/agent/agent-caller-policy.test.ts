@@ -171,7 +171,12 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-async function createHarness(options: { openCodeDefaults?: ProviderOptions } = {}) {
+async function createHarness(
+  options: {
+    openCodeDefaults?: ProviderOptions;
+    shownModelsByProvider?: Record<string, string[] | undefined>;
+  } = {},
+) {
   const logger = createTestLogger();
   const workdir = await mkdtemp(join(tmpdir(), "agent-caller-policy-test-"));
   const agentStorage = new AgentStorage(join(workdir, "agents"), logger);
@@ -227,8 +232,55 @@ async function createHarness(options: { openCodeDefaults?: ProviderOptions } = {
     ],
   };
 
+  const defaultShownModels: Record<string, string[] | undefined> =
+    options.shownModelsByProvider ?? {
+      claude: ["sonnet", "opus", "haiku"],
+      codex: ["gpt-5.4", "gpt-5.4-mini"],
+      opencode: ["model", "gpt-5.4"],
+      "custom-acp": ["default"],
+      pi: ["default"],
+    };
+
   providerStub.listRegisteredProviderIds.mockReturnValue(Object.keys(clients));
   providerStub.hasProvider.mockImplementation((provider) => provider in clients);
+  providerStub.getProvider.mockImplementation(async ({ provider }) => ({
+    provider,
+    status: "ready",
+    enabled: true,
+    modes: customModes[provider] ?? [],
+    models: (defaultShownModels[provider] ?? []).map((id) => ({
+      provider,
+      id,
+      label: id,
+    })),
+    ...(defaultShownModels[provider] !== undefined
+      ? { shownModels: defaultShownModels[provider] }
+      : {}),
+  }));
+  providerStub.listModels.mockImplementation(async ({ provider }) => [
+    { provider, id: "unlisted-model", label: "Unlisted Model" },
+    ...(defaultShownModels[provider] ?? []).map((id) => ({
+      provider,
+      id,
+      label: id,
+    })),
+  ]);
+  providerStub.listProviders.mockImplementation(async () =>
+    Object.keys(clients).map((provider) => ({
+      provider,
+      status: "ready" as const,
+      enabled: true,
+      modes: customModes[provider] ?? [],
+      models: (defaultShownModels[provider] ?? []).map((id) => ({
+        provider,
+        id,
+        label: id,
+      })),
+      ...(defaultShownModels[provider] !== undefined
+        ? { shownModels: defaultShownModels[provider] }
+        : {}),
+    })),
+  );
   providerStub.classifyMode.mockImplementation((input) =>
     realSnapshots.hasProvider(input.provider)
       ? realSnapshots.classifyMode(input)
@@ -253,6 +305,7 @@ async function createHarness(options: { openCodeDefaults?: ProviderOptions } = {
   const spawn = (
     provider: keyof typeof clients,
     opts: {
+      model?: string;
       modeId?: string;
       parentId?: string;
       labels?: Record<string, string>;
@@ -263,6 +316,7 @@ async function createHarness(options: { openCodeDefaults?: ProviderOptions } = {
       {
         provider,
         cwd: workdir,
+        ...(opts.model ? { model: opts.model } : {}),
         ...(opts.modeId ? { modeId: opts.modeId } : {}),
         ...(opts.providerOptions ? { providerOptions: opts.providerOptions } : {}),
       },
@@ -278,12 +332,17 @@ async function createHarness(options: { openCodeDefaults?: ProviderOptions } = {
 
   const catalogFor = (
     callerAgentId?: string,
-    extra?: { scheduleService?: ScheduleService; serverId?: string },
+    extra?: {
+      scheduleService?: ScheduleService;
+      serverId?: string;
+      daemonConfigStore?: Parameters<typeof createPaseoToolCatalog>[0]["daemonConfigStore"];
+    },
   ) =>
     createPaseoToolCatalog({
       agentManager,
       agentStorage,
       providerSnapshotManager: providerStub.manager,
+      daemonConfigStore: extra?.daemonConfigStore,
       callerAgentId,
       serverId: extra?.serverId,
       scheduleService: extra?.scheduleService,
@@ -1009,5 +1068,172 @@ describe("agent MCP caller authorization policy", () => {
         settings: { modeId: "plan", features: { auto_accept: false } },
       }),
     ).resolves.toMatchObject({ structuredContent: expect.objectContaining({ type: "opencode" }) });
+  });
+
+  it("inherits caller provider/model by default and enforces shownModels allowlist (empty = deny all)", async () => {
+    const h = await createHarness({
+      shownModelsByProvider: {
+        claude: ["opus"],
+        codex: [], // empty allowlist denies all non-inherited models
+        pi: undefined, // omitted allowlist denies all non-inherited models
+        opencode: ["allowed-model"],
+      },
+    });
+    const parent = await h.spawn("codex", {
+      model: "gpt-6.2-sol",
+      modeId: "full-access",
+    });
+    const child = await h.spawn("codex", {
+      model: "gpt-6.2-sol",
+      modeId: "full-access",
+      parentId: parent.id,
+    });
+    const createdSchedules: Array<Record<string, unknown>> = [];
+    const scheduleService = {
+      createOrReplace: vi.fn(async (input: Record<string, unknown>) => {
+        createdSchedules.push(input);
+        return {
+          id: "sch_1",
+          name: "Inherited schedule",
+          prompt: String(input.prompt),
+          cadence: input.cadence,
+          target: input.target,
+          status: "active",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          nextRunAt: null,
+          lastRunAt: null,
+          runCount: 0,
+        } as unknown as StoredSchedule;
+      }),
+    } as unknown as ScheduleService;
+
+    const daemonConfigStore = {
+      get: () => ({
+        providers: {
+          claude: { shownModels: ["opus"] },
+          codex: { shownModels: [] },
+          opencode: { shownModels: ["allowed-model"] },
+        },
+        agentProfiles: [
+          {
+            id: "p_inherited",
+            name: "Inherited Codex",
+            provider: "codex",
+            model: "gpt-6.2-sol",
+          },
+          {
+            id: "p_blocked_codex",
+            name: "Blocked Codex",
+            provider: "codex",
+            model: "gpt-5.4",
+          },
+          {
+            id: "p_allowed_claude",
+            name: "Allowed Claude",
+            provider: "claude",
+            model: "opus",
+          },
+        ],
+      }),
+    } as unknown as Parameters<typeof createPaseoToolCatalog>[0]["daemonConfigStore"];
+
+    const catalog = h.catalogFor(parent.id, { scheduleService, daemonConfigStore });
+
+    // 1. Omitting provider in create_agent inherits parent's exact provider/model (even though codex shownModels is empty)
+    const inherited = await catalog.executeTool("create_agent", {
+      title: "Inherited subagent",
+      initialPrompt: "Investigate",
+      settings: { thinkingOptionId: "low" },
+    });
+    const inheritedId = (inherited.structuredContent as { agentId: string }).agentId;
+    expect(h.agentManager.getAgent(inheritedId)?.provider).toBe("codex");
+    expect(h.agentManager.getAgent(inheritedId)?.config.model).toBe("gpt-6.2-sol");
+    expect(h.agentManager.getAgent(inheritedId)?.config.thinkingOptionId).toBe("low");
+
+    // 2. Non-inherited model on a provider with empty/omitted shownModels is rejected
+    await expect(
+      catalog.executeTool("create_agent", {
+        provider: "codex/gpt-5.4",
+        title: "Blocked model",
+        initialPrompt: "Investigate",
+      }),
+    ).rejects.toThrow(/empty allowed-models list/);
+    await expect(
+      catalog.executeTool("create_agent", {
+        provider: "pi/cursor/gpt-5.4-mini",
+        title: "Blocked omitted allowlist",
+        initialPrompt: "Investigate",
+      }),
+    ).rejects.toThrow(/empty allowed-models list/);
+
+    // 3. Unlisted model on a provider with non-empty shownModels is rejected; allowlisted model succeeds
+    await expect(
+      catalog.executeTool("create_agent", {
+        provider: "claude/sonnet",
+        title: "Unlisted claude model",
+        initialPrompt: "Investigate",
+      }),
+    ).rejects.toThrow(/not in provider "claude"'s allowed models list/);
+    await expect(
+      catalog.executeTool("create_agent", {
+        provider: "claude/opus",
+        title: "Allowlisted claude model",
+        initialPrompt: "Investigate",
+        settings: { modeId: "bypassPermissions" },
+      }),
+    ).resolves.toMatchObject({ structuredContent: expect.objectContaining({ type: "claude" }) });
+
+    // 4. update_agent cannot switch or clear a subagent's model, and cannot switch self to unallowlisted model
+    await expect(
+      catalog.executeTool("update_agent", {
+        agentId: child.id,
+        settings: { model: "gpt-5.4" },
+      }),
+    ).rejects.toThrow(/Subagents cannot switch models via update_agent/);
+    await expect(
+      catalog.executeTool("update_agent", {
+        agentId: child.id,
+        settings: { model: null },
+      }),
+    ).rejects.toThrow(/Subagents cannot switch models via update_agent/);
+    await expect(
+      catalog.executeTool("update_agent", {
+        agentId: parent.id,
+        settings: { model: "gpt-5.4" },
+      }),
+    ).rejects.toThrow(/empty allowed-models list/);
+
+    // 5. create_schedule inherits caller's exact provider/model when omitted, and rejects unallowlisted override
+    await catalog.executeTool("create_schedule", {
+      prompt: "Check status",
+      cron: "0 9 * * *",
+    });
+    expect(createdSchedules[0]?.target).toMatchObject({
+      type: "new-agent",
+      config: expect.objectContaining({ provider: "codex", model: "gpt-6.2-sol" }),
+    });
+    await expect(
+      catalog.executeTool("create_schedule", {
+        prompt: "Check status",
+        cron: "0 9 * * *",
+        provider: "codex/gpt-5.4",
+      }),
+    ).rejects.toThrow(/empty allowed-models list/);
+
+    // 6. list_models in agent scope strictly filters by shownModels (empty -> [])
+    const codexModels = await catalog.executeTool("list_models", { provider: "codex" });
+    expect(codexModels.structuredContent).toEqual({ provider: "codex", models: [] });
+    const claudeModels = await catalog.executeTool("list_models", { provider: "claude" });
+    expect(claudeModels.structuredContent).toEqual({
+      provider: "claude",
+      models: [{ provider: "claude", id: "opus", label: "opus" }],
+    });
+
+    // 7. list_profiles in agent scope excludes profiles blocked by empty/non-matching allowlist
+    const profiles = await catalog.executeTool("list_profiles", {});
+    expect(
+      (profiles.structuredContent as { profiles: Array<{ id: string }> }).profiles.map((p) => p.id),
+    ).toEqual(["p_inherited", "p_allowed_claude"]);
   });
 });

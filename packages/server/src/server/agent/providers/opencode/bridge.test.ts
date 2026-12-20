@@ -287,7 +287,7 @@ describe("OpenCodeBridge", () => {
       const ajv = new Ajv2020({ useDefaults: true, strict: false });
       const createInput = {
         title: "Bridge child",
-        provider: "codex/gpt-5.4",
+        provider: "codex/gpt-5.4-mini",
         initialPrompt: "Hello",
         notifyOnFinish: false,
       };
@@ -714,7 +714,7 @@ describe("OpenCodeBridge", () => {
         ).rejects.toMatchObject({
           status: 400,
           message: expect.stringContaining(
-            "Invalid tool input: provider: provider must be provider/model, for example codex/gpt-5.4",
+            "Invalid tool input: provider: provider must be provider/model",
           ),
         });
       } finally {

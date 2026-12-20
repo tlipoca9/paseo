@@ -360,6 +360,7 @@ interface ConfigureProviderEntry {
   enabled?: boolean;
   defaultModeId?: string;
   modes?: AgentMode[];
+  shownModels?: string[];
 }
 
 // Builds a ProviderSnapshotEntry for tests that need to configure listProviders /
@@ -375,6 +376,7 @@ function buildSnapshotEntry(entry: ConfigureProviderEntry): ProviderSnapshotEntr
       ...(entry.label !== undefined ? { label: entry.label } : {}),
       ...(entry.description !== undefined ? { description: entry.description } : {}),
       ...(entry.defaultModeId !== undefined ? { defaultModeId: entry.defaultModeId } : {}),
+      ...(entry.shownModels !== undefined ? { shownModels: entry.shownModels } : {}),
       modes: [],
     };
   }
@@ -385,6 +387,7 @@ function buildSnapshotEntry(entry: ConfigureProviderEntry): ProviderSnapshotEntr
     ...(entry.label !== undefined ? { label: entry.label } : {}),
     ...(entry.description !== undefined ? { description: entry.description } : {}),
     ...(entry.defaultModeId !== undefined ? { defaultModeId: entry.defaultModeId } : {}),
+    ...(entry.shownModels !== undefined ? { shownModels: entry.shownModels } : {}),
     modes: entry.modes ?? [],
   };
 }
@@ -425,6 +428,7 @@ function configureOpenCodeProviderStub(
       description: "Anthropic Claude",
       defaultModeId: "default",
       modes: claudeModes,
+      shownModels: ["claude-test-model", "claude-sonnet-4-20250514", "sonnet", "opus", "haiku"],
     }),
     buildSnapshotEntry({
       provider: "codex",
@@ -432,6 +436,7 @@ function configureOpenCodeProviderStub(
       description: "OpenAI Codex",
       defaultModeId: "default",
       modes: codexModes,
+      shownModels: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"],
     }),
     buildSnapshotEntry({
       provider: "opencode",
@@ -439,6 +444,7 @@ function configureOpenCodeProviderStub(
       description: "OpenCode agent",
       defaultModeId: "build",
       modes: opencodeModes,
+      shownModels: ["test-model", "model", "gpt-5.4"],
     }),
   ];
   const customOpenCodeModes: AgentMode[] = [
@@ -3246,7 +3252,7 @@ describe("create_agent MCP tool", () => {
     });
 
     expect(response.structuredContent.guidance).toBe(
-      "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.",
+      "You will get notified when the created agent finishes, errors, or needs permission. Do not poll, sleep, or schedule timers while waiting; end your turn or continue with unrelated work until the notification arrives.",
     );
   });
 
