@@ -827,6 +827,14 @@ export const fr: TranslationResources = {
         changes: "Modifications",
         files: "Fichiers",
       },
+      activityDrawer: {
+        toggle: "Tiroir d’activité",
+        popOut: "Ouvrir dans un onglet",
+        terminal: "Terminal",
+        newTerminal: "Nouveau terminal",
+        moveHere: "Déplacer le terminal ici",
+        empty: "Aucun terminal dans le tiroir.",
+      },
       toasts: {
         copyFailed: "Impossible de copier",
         agentIdCopiedLabel: "ID de l’agent",
@@ -3297,6 +3305,7 @@ export const fr: TranslationResources = {
         showKeyboardShortcuts: "Afficher les raccourcis clavier",
         toggleLeftSidebar: "Afficher/masquer la barre latérale gauche",
         toggleRightSidebar: "Afficher/masquer la barre latérale de l’explorateur",
+        toggleBottomDrawer: "Afficher/masquer le tiroir d’activité",
         toggleBothSidebars: "Afficher/masquer les deux barres latérales",
         toggleSettings: "Afficher/masquer les paramètres",
         toggleFocusMode: "Activer/désactiver le mode focus",

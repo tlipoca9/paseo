@@ -100,6 +100,7 @@ import {
 } from "@/components/sidebar/sidebar-workspace-menu";
 import { useLongPressDragInteraction } from "@/components/sidebar/use-long-press-drag-interaction";
 import { SidebarSectionHeader } from "@/components/sidebar/sidebar-section-header";
+import { SidebarActiveIndicatorHost } from "@/components/sidebar/sidebar-active-indicator";
 import { SidebarGroupToggleRow } from "@/components/sidebar/sidebar-group-toggle-row";
 import {
   createWorkspaceVisibilityPolicy,
@@ -414,6 +415,12 @@ const prBadgeStyles = StyleSheet.create((theme) => ({
     color: theme.colors.foreground,
   },
 }));
+
+const SIDEBAR_ROW_DATASET = { paseoControl: "row" } as const;
+const SIDEBAR_SELECTED_ROW_DATASET = {
+  paseoControl: "row",
+  sidebarSelectedRow: "true",
+} as const;
 
 function ProjectRowTrailingActions({
   projectViewKey,
@@ -1010,6 +1017,7 @@ function ProjectHeaderRow({
         {...dragAttributes}
         {...dragHandleProps?.listeners}
         ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+        dataSet={platformIsWeb ? (selected ? SIDEBAR_SELECTED_ROW_DATASET : SIDEBAR_ROW_DATASET) : undefined}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
       >
@@ -1036,6 +1044,7 @@ function ProjectHeaderRow({
         {...dragAttributes}
         {...dragHandleProps?.listeners}
         ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+        dataSet={platformIsWeb ? (selected ? SIDEBAR_SELECTED_ROW_DATASET : SIDEBAR_ROW_DATASET) : undefined}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
       >
@@ -1143,6 +1152,7 @@ function WorkspaceRowInner({
   return (
     <SidebarWorkspaceRowFrame
       workspace={workspace}
+      isSelected={rowSelected}
       isDragging={isDragging}
       isEditingTitle={isEditingTitle}
       isSelectionMode={isSelectionMode}
@@ -1167,6 +1177,13 @@ function WorkspaceRowInner({
             {...dragAttributes}
             {...(disableDrag ? null : dragHandleProps?.listeners)}
             ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+            dataSet={
+              platformIsWeb
+                ? rowSelected
+                  ? SIDEBAR_SELECTED_ROW_DATASET
+                  : SIDEBAR_ROW_DATASET
+                : undefined
+            }
             style={styles.workspaceRowContainer}
             {...hoverHandlers}
           >
@@ -2242,6 +2259,7 @@ function ProjectModeList({
   );
   const selectionEnabled = isWorkspaceRoute;
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
+  const activeIndicatorKey = `${activeWorkspaceSelectionKey(activeWorkspaceSelection)}:${collapsedProjectKeys.size}`;
   const { pinnedChats, unpinnedProjects } = pinnedGroups;
   const [pinnedChatsExpanded, setPinnedChatsExpanded] = useState(false);
   const togglePinnedChatsExpanded = useCallback(
@@ -2687,7 +2705,9 @@ function ProjectModeList({
           showsVerticalScrollIndicator={false}
           testID="sidebar-project-workspace-list-scroll"
         >
-          {content}
+          <SidebarActiveIndicatorHost activeKey={activeIndicatorKey}>
+            {content}
+          </SidebarActiveIndicatorHost>
         </ScrollView>
       )}
     </View>
@@ -2701,11 +2721,12 @@ const styles = StyleSheet.create((theme) => ({
   list: {
     flex: 1,
   },
+  webIndicatorHost: {
+    position: "relative",
+  },
   listContent: {
-    paddingHorizontal: theme.spacing[2],
-    // Optical inset: aligns the visible Pinned/Workspaces glyph edge with the
-    // Schedules icon across the divider; their layout boxes have different insets.
-    paddingTop: 2,
+    paddingHorizontal: 10,
+    paddingTop: 4,
     // Room for the sidebar toast comes from SidebarToastClearance at the end of the content.
     paddingBottom: theme.spacing[4],
   },
@@ -2775,14 +2796,21 @@ const styles = StyleSheet.create((theme) => ({
     position: "relative",
     minHeight: density.rowHeight,
     paddingVertical: theme.spacing[2],
-    paddingHorizontal: theme.spacing[2],
-    borderRadius: theme.borderRadius.lg,
+    paddingHorizontal: 10,
+    borderRadius: 10,
     marginBottom: theme.spacing[1],
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: theme.spacing[2],
     userSelect: "none",
+    ...(platformIsWeb
+      ? {
+          transitionProperty: "background-color",
+          transitionDuration: "160ms",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      : {}),
   },
   projectRowHovered: {
     backgroundColor: theme.colors.surfaceSidebarHover,
@@ -2902,14 +2930,21 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: density.rowHeight,
     marginBottom: theme.spacing[0.5],
     paddingVertical: theme.spacing[2],
-    paddingLeft: theme.spacing[2],
+    paddingLeft: 10,
     paddingRight: theme.spacing[3],
-    borderRadius: theme.borderRadius.lg,
+    borderRadius: 10,
     flexDirection: "column",
     alignItems: "stretch",
     justifyContent: "center",
     gap: theme.spacing[1],
     userSelect: "none",
+    ...(platformIsWeb
+      ? {
+          transitionProperty: "background-color",
+          transitionDuration: "160ms",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      : {}),
   },
   workspaceRowMain: {
     flexDirection: "row",
@@ -2947,6 +2982,11 @@ const styles = StyleSheet.create((theme) => ({
   },
   sidebarRowSelected: {
     backgroundColor: theme.colors.surfaceSidebarSelected,
+    ...(platformIsWeb && theme.colorScheme === "light"
+      ? {
+          boxShadow: "0 1px 2px rgba(24, 20, 14, 0.05)",
+        }
+      : {}),
   },
   workspaceRowContainer: {
     position: "relative",

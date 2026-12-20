@@ -47,6 +47,13 @@ export interface PluginWorkspaceLayout {
     toggle(): void;
   };
 
+  /** Optional floating bottom activity drawer (`Cmd+J`). Undefined on hosts without a bottom drawer. */
+  readonly drawer?: {
+    show(tabId?: string): void;
+    hide(): void;
+    toggle(tabId?: string): void;
+  };
+
   /** Returns the same object until the layout changes. */
   get(): PluginWorkspaceLayoutState;
   /**

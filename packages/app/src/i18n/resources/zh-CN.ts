@@ -820,6 +820,14 @@ export const zhCN: TranslationResources = {
         changes: "变更",
         files: "文件",
       },
+      activityDrawer: {
+        toggle: "终端面板",
+        popOut: "弹出为标签页",
+        terminal: "终端",
+        newTerminal: "新建终端",
+        moveHere: "把当前终端收进底栏",
+        empty: "打开工作区目录后即可启动终端。",
+      },
       toasts: {
         copyFailed: "复制失败",
         agentIdCopiedLabel: "Agent ID",
@@ -3187,6 +3195,7 @@ export const zhCN: TranslationResources = {
         showKeyboardShortcuts: "显示键盘快捷键",
         toggleLeftSidebar: "切换左侧边栏",
         toggleRightSidebar: "切换侧边面板",
+        toggleBottomDrawer: "切换终端面板",
         toggleBothSidebars: "切换两侧边栏",
         toggleSettings: "切换设置",
         toggleFocusMode: "切换专注模式",

@@ -45,6 +45,7 @@ export type KeyboardActionId =
   | "sidebar.toggle.left"
   | "sidebar.toggle.right"
   | "sidebar.toggle.both"
+  | "drawer.toggle.bottom"
   | "settings.toggle"
   | "command-center.toggle"
   | "command-center.files"

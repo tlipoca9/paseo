@@ -12,7 +12,10 @@ export function SidebarSeparator({ testID }: { testID?: string } = {}) {
 
 const styles = StyleSheet.create((theme) => ({
   line: {
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.border,
+    height: 1,
+    marginHorizontal: 12,
+    marginVertical: 4,
+    backgroundColor: theme.colors.border,
+    opacity: 0.45,
   },
 }));

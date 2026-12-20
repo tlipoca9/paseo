@@ -6,6 +6,7 @@
 import type { PluginWorkspaceLayout, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import type { PluginWorkspaceLayoutSource } from "@getpaseo/plugin/client/host";
 import { replaceEqualDeep } from "@tanstack/react-query";
+import { normalizeDrawerTabId, useBottomDrawerStore } from "@/stores/bottom-drawer-store";
 import type { InstalledPlugin } from "../types";
 import {
   closePane,
@@ -70,6 +71,24 @@ function createHandle(
       show: () => showExplorer(require()),
       hide: () => hideExplorer(require()),
       toggle: () => toggleExplorer(require()),
+    }),
+    drawer: Object.freeze({
+      show: (tabId?: string) => {
+        const workspace = require();
+        useBottomDrawerStore
+          .getState()
+          .open(workspace.key, tabId ? normalizeDrawerTabId(caller.pluginId, tabId) : undefined);
+      },
+      hide: () => {
+        const workspace = require();
+        useBottomDrawerStore.getState().close(workspace.key);
+      },
+      toggle: (tabId?: string) => {
+        const workspace = require();
+        useBottomDrawerStore
+          .getState()
+          .toggle(workspace.key, tabId ? normalizeDrawerTabId(caller.pluginId, tabId) : undefined);
+      },
     }),
     get,
     subscribe(listener) {

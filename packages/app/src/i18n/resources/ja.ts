@@ -827,6 +827,14 @@ export const ja: TranslationResources = {
         changes: "変更",
         files: "ファイル",
       },
+      activityDrawer: {
+        toggle: "アクティビティドロワー",
+        popOut: "タブで開く",
+        terminal: "ターミナル",
+        newTerminal: "新しいターミナル",
+        moveHere: "開いているターミナルをここへ移動",
+        empty: "ドロワーにターミナルがありません。",
+      },
       toasts: {
         copyFailed: "コピーに失敗しました",
         agentIdCopiedLabel: "エージェントID",
@@ -3255,6 +3263,7 @@ export const ja: TranslationResources = {
         showKeyboardShortcuts: "キーボードショートカットを表示",
         toggleLeftSidebar: "左サイドバーを切り替え",
         toggleRightSidebar: "サイドパネルを切り替え",
+        toggleBottomDrawer: "アクティビティドロワーを切り替え",
         toggleBothSidebars: "両方のサイドバーを切り替え",
         toggleSettings: "設定を切り替え",
         toggleFocusMode: "フォーカスモードを切り替え",

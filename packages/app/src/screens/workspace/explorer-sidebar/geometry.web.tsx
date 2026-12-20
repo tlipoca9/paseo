@@ -36,6 +36,8 @@ export function useExplorerGeometry({
   return {
     frameStyle: inlineUnistylesStyle({ width: overlay ? undefined : requestedWidth }),
     panelStyle: undefined,
+    dockWidth: overlay ? undefined : requestedWidth,
+    isResizing: previewWidth !== null,
     resizeHandle: (
       <View style={styles.resize}>
         <ResizeHandle

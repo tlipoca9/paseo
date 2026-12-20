@@ -828,6 +828,14 @@ export const ru: TranslationResources = {
         changes: "Изменения",
         files: "Файлы",
       },
+      activityDrawer: {
+        toggle: "Панель активности",
+        popOut: "Открыть во вкладке",
+        terminal: "Терминал",
+        newTerminal: "Новый терминал",
+        moveHere: "Перенести терминал сюда",
+        empty: "В панели пока нет терминала.",
+      },
       toasts: {
         copyFailed: "Не удалось скопировать",
         agentIdCopiedLabel: "ID агента",
@@ -3282,6 +3290,7 @@ export const ru: TranslationResources = {
         showKeyboardShortcuts: "Показать сочетания клавиш",
         toggleLeftSidebar: "Переключить левую боковую панель",
         toggleRightSidebar: "Переключить боковую панель",
+        toggleBottomDrawer: "Переключить панель активности",
         toggleBothSidebars: "Переключить обе боковые панели",
         toggleSettings: "Переключить настройки",
         toggleFocusMode: "Переключить режим фокусировки",

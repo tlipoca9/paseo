@@ -822,6 +822,14 @@ export const ko: TranslationResources = {
         changes: "변경 사항",
         files: "파일",
       },
+      activityDrawer: {
+        toggle: "활동 서랍",
+        popOut: "탭으로 열기",
+        terminal: "터미널",
+        newTerminal: "새 터미널",
+        moveHere: "열린 터미널을 여기로 이동",
+        empty: "서랍에 열린 터미널이 없습니다.",
+      },
       toasts: {
         copyFailed: "복사 실패",
         agentIdCopiedLabel: "에이전트 ID",
@@ -3244,6 +3252,7 @@ export const ko: TranslationResources = {
         showKeyboardShortcuts: "키보드 단축키 표시",
         toggleLeftSidebar: "왼쪽 사이드바 토글",
         toggleRightSidebar: "사이드 패널 토글",
+        toggleBottomDrawer: "활동 서랍 토글",
         toggleBothSidebars: "양쪽 사이드바 토글",
         toggleSettings: "설정 토글",
         toggleFocusMode: "집중 모드 토글",

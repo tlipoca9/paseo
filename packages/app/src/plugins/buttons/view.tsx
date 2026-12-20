@@ -7,6 +7,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import {
   useCallback,
   useMemo,
+  useState,
   useSyncExternalStore,
   type ReactElement,
   type ReactNode,
@@ -33,6 +34,7 @@ import {
 } from "@/components/ui/icon-button-chrome";
 import { composerPillStyles } from "@/composer/pill-styles";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import { useToast } from "@/contexts/toast-context";
 import { useHostRuntimeClient, useHosts } from "@/runtime/host-runtime";
 import type { Theme } from "@/styles/theme";
@@ -81,8 +83,16 @@ function ButtonEnvironment({ view, children }: { view: ButtonView; children: Rea
   );
 }
 
-function ButtonIcon({ view, icon }: { view: ButtonView; icon: PluginButtonIcon }) {
-  const color = view.props.theme.colors.foregroundMuted;
+function ButtonIcon({
+  view,
+  icon,
+  active = false,
+}: {
+  view: ButtonView;
+  icon: PluginButtonIcon;
+  active?: boolean;
+}) {
+  const color = active ? view.props.theme.colors.foreground : view.props.theme.colors.foregroundMuted;
   const size = view.entry.placement === "composer" ? 14 : 16;
   const Icon = pluginIconComponent(icon);
   return (
@@ -255,22 +265,30 @@ function ButtonControl({ view }: { view: ButtonView }) {
   let label = button.label;
   if (composer) label = button.label ?? button.title;
   else if (props.layout.compact) label = undefined;
+  const [hovered, setHovered] = useState(false);
+  const handleHoverIn = useCallback(() => setHovered(true), []);
+  const handleHoverOut = useCallback(() => setHovered(false), []);
+  const isHighlighted = !disabled && (hovered || entry.open);
   const press = useCallback(() => pressButton(view, []), [view]);
   const setOpen = useCallback(
     (open: boolean) => pluginButtonStore.setOpen(entry.key, open),
     [entry.key],
   );
   const buttonStyle = useCallback(
-    ({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) =>
+    ({ hovered: pointerHovered, pressed }: { hovered?: boolean; pressed: boolean }) =>
       composer
         ? [
             composerPillStyles.body,
             styles.button,
-            (hovered || pressed || entry.open) && styles.active,
+            (hovered || pointerHovered || pressed || entry.open) && composerPillStyles.bodyActive,
             disabled && styles.disabled,
           ]
-        : headerButtonStyle(props.layout.compact, { hovered, pressed, open: entry.open }, disabled),
-    [composer, disabled, entry.open, props.layout.compact],
+        : headerButtonStyle(
+            props.layout.compact,
+            { hovered: hovered || pointerHovered, pressed, open: entry.open },
+            disabled,
+          ),
+    [composer, disabled, entry.open, hovered, props.layout.compact],
   );
   const contents = (
     <>
@@ -279,16 +297,25 @@ function ButtonControl({ view }: { view: ButtonView }) {
           <LoadingSpinner size={14} color={props.theme.colors.foregroundMuted} />
         </View>
       ) : (
-        <ButtonIcon view={view} icon={button.icon} />
+        <ButtonIcon view={view} icon={button.icon} active={isHighlighted} />
       )}
       {label ? (
-        <Text numberOfLines={1} style={composer ? styles.composerLabel : styles.label}>
+        <Text
+          numberOfLines={1}
+          style={[
+            composer ? styles.composerLabel : styles.label,
+            isHighlighted && styles.labelActive,
+          ]}
+        >
           {label}
         </Text>
       ) : null}
       {chevron ? (
         <View testID="plugin-button-chevron">
-          <Chevron size={12} color={props.theme.colors.foregroundMuted} />
+          <Chevron
+            size={12}
+            color={isHighlighted ? props.theme.colors.foreground : props.theme.colors.foregroundMuted}
+          />
         </View>
       ) : null}
     </>
@@ -297,12 +324,15 @@ function ButtonControl({ view }: { view: ButtonView }) {
     () => ({ busy: entry.pending, disabled }),
     [entry.pending, disabled],
   );
+  const webMotionDataSet = isWeb ? { paseoControl: "button" } : undefined;
   const trigger = expanded ? (
     <MenuTrigger
       accessibilityRole="button"
       accessibilityLabel={button.title}
       accessibilityState={accessibilityState}
       disabled={disabled}
+      onHoverIn={handleHoverIn}
+      onHoverOut={handleHoverOut}
       style={buttonStyle}
     >
       {contents}
@@ -312,7 +342,10 @@ function ButtonControl({ view }: { view: ButtonView }) {
       accessibilityRole="button"
       accessibilityLabel={button.title}
       accessibilityState={accessibilityState}
+      dataSet={webMotionDataSet}
       disabled={disabled}
+      onHoverIn={handleHoverIn}
+      onHoverOut={handleHoverOut}
       onPress={press}
       style={buttonStyle}
     >
@@ -677,6 +710,7 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 1,
   },
   label: { fontSize: theme.fontSize.sm, color: theme.colors.foregroundMuted, flexShrink: 1 },
+  labelActive: { color: theme.colors.foreground },
   icon: {
     width: 16,
     height: 16,

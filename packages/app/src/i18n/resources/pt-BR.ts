@@ -825,6 +825,14 @@ export const ptBR: TranslationResources = {
         changes: "Alterações",
         files: "Arquivos",
       },
+      activityDrawer: {
+        toggle: "Gaveta de atividades",
+        popOut: "Abrir como aba",
+        terminal: "Terminal",
+        newTerminal: "Novo terminal",
+        moveHere: "Mover terminal para cá",
+        empty: "Nenhum terminal na gaveta.",
+      },
       toasts: {
         copyFailed: "Falha ao copiar",
         agentIdCopiedLabel: "ID do agente",
@@ -3275,6 +3283,7 @@ export const ptBR: TranslationResources = {
         showKeyboardShortcuts: "Mostrar atalhos de teclado",
         toggleLeftSidebar: "Alternar barra lateral esquerda",
         toggleRightSidebar: "Alternar painel lateral",
+        toggleBottomDrawer: "Alternar gaveta de atividades",
         toggleBothSidebars: "Alternar ambas as barras laterais",
         toggleSettings: "Alternar Configurações",
         toggleFocusMode: "Alternar modo de foco",

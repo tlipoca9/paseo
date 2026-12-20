@@ -2,6 +2,7 @@ import { buildPluginSettingsRoute } from "./settings/routes";
 import { router } from "expo-router";
 import type { PluginPanelLocation } from "@getpaseo/plugin/client";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
+import { pluginDrawerTabId, useBottomDrawerStore } from "@/stores/bottom-drawer-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { buildPluginSurfaceRoute } from "./routes";
 import type { PluginNavigation } from "./actions";
@@ -30,6 +31,10 @@ export function createPluginNavigation(input: {
     },
     openWorkspacePanel(pluginId, panelId, location) {
       if (!workspaceId) throw new Error("No active workspace");
+      if (location === "drawer") {
+        useBottomDrawerStore.getState().open(`${serverId}:${workspaceId}`, pluginDrawerTabId(pluginId, panelId));
+        return;
+      }
       navigateToWorkspace({
         serverId,
         workspaceId,
@@ -39,6 +44,10 @@ export function createPluginNavigation(input: {
     },
     openAgentPanel(pluginId, panelId, agentId, location) {
       if (!workspaceId) throw new Error("No active workspace");
+      if (location === "drawer") {
+        useBottomDrawerStore.getState().open(`${serverId}:${workspaceId}`, pluginDrawerTabId(pluginId, panelId));
+        return;
+      }
       navigateToWorkspace({
         serverId,
         workspaceId,

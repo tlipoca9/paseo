@@ -56,6 +56,7 @@ const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 
 export function SidebarWorkspaceRowFrame({
   workspace,
+  isSelected = false,
   isDragging = false,
   isEditingTitle = false,
   isSelectionMode = false,
@@ -63,6 +64,8 @@ export function SidebarWorkspaceRowFrame({
   children,
 }: {
   workspace: SidebarWorkspaceEntry;
+  /** Active workspace suppresses the hover card so reading is never interrupted. */
+  isSelected?: boolean;
   isDragging?: boolean;
   /** Hover would fade the kebab in over the title being edited and open the hover card. */
   isEditingTitle?: boolean;
@@ -96,7 +99,7 @@ export function SidebarWorkspaceRowFrame({
       workspace={workspace}
       prHint={workspace.prHint}
       isDragging={isDragging}
-      disabled={contextMenuOpen || isEditingTitle || isSelectionMode || showArchiveIndicator}
+      disabled={isSelected || contextMenuOpen || isEditingTitle || isSelectionMode || showArchiveIndicator}
     >
       {children({
         isHovered: isHovered && !contextMenuOpen && !isDragging && !isEditingTitle,
@@ -157,14 +160,16 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   // The workspace carries label names; their colors live in its host's catalog, so the row is
   // where the two meet — the meta line is handed finished definitions.
   const labels = useWorkspaceLabelDefinitions(workspace.serverId, workspace.labels);
+  const isSelectedBackdrop = backdrop === "surfaceSidebarSelected";
   const workspaceBranchTextStyle = useMemo(
     () => [
       styles.workspaceBranchText,
+      isSelectedBackdrop && styles.workspaceBranchTextSelected,
       (isHovered || isBulkSelected) && styles.workspaceBranchTextHovered,
       isCreating && styles.workspaceBranchTextCreating,
       showArchiveIndicator && styles.workspaceBranchTextArchiving,
     ],
-    [isHovered, isBulkSelected, isCreating, showArchiveIndicator],
+    [isSelectedBackdrop, isHovered, isBulkSelected, isCreating, showArchiveIndicator],
   );
   const leadingWrapperStyle = useMemo(
     () => [styles.leadingVisualWrapper, showArchiveIndicator && styles.archivingDimmed],
@@ -723,6 +728,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   workspaceBranchTextHovered: {
     opacity: 1,
+  },
+  workspaceBranchTextSelected: {
+    opacity: 1,
+    fontWeight: theme.fontWeight.medium,
   },
   workspaceBranchTextArchiving: {
     opacity: 0.45,

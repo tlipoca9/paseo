@@ -935,6 +935,8 @@ function VoiceButtonTooltip({
   );
 }
 
+const SEND_BUTTON_MOTION_DATASET = { paseoControl: "send-button" } as const;
+
 function SendButtonTooltip({
   shouldShow,
   canPressLoadingButton,
@@ -983,7 +985,10 @@ function SendButtonTooltip({
         testID={submitButtonTestID}
         style={sendButtonCombinedStyle}
       >
-        <View style={submitLabel ? styles.sendButtonDiscLabeled : styles.sendButtonDisc}>
+        <View
+          dataSet={isWeb ? SEND_BUTTON_MOTION_DATASET : undefined}
+          style={submitLabel ? styles.sendButtonDiscLabeled : styles.sendButtonDisc}
+        >
           <SendButtonContent
             isSubmitLoading={isSubmitLoading}
             submitIcon={submitIcon}
@@ -2590,16 +2595,20 @@ const styles = StyleSheet.create((theme: Theme) => ({
     gap: theme.spacing[3],
     backgroundColor: theme.colors.surface1,
     borderWidth: theme.borderWidth[1],
-    borderColor: theme.colors.borderAccent,
+    borderColor: theme.colors.border,
     borderRadius: COMPOSER_CORNER_RADIUS,
     paddingTop: COMPOSER_PADDING_TOP,
     paddingBottom: COMPOSER_PADDING_BOTTOM,
     paddingHorizontal: COMPOSER_PADDING_HORIZONTAL,
     ...(isWeb
       ? {
-          transitionProperty: "border-color",
+          boxShadow:
+            theme.colorScheme === "dark"
+              ? "0 6px 24px rgba(0, 0, 0, 0.24)"
+              : "0 6px 24px rgba(28, 24, 18, 0.06), 0 1px 2px rgba(28, 24, 18, 0.04)",
+          transitionProperty: "border-color, box-shadow",
           transitionDuration: "200ms",
-          transitionTimingFunction: "ease-in-out",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
         }
       : {}),
   },
@@ -2612,10 +2621,17 @@ const styles = StyleSheet.create((theme: Theme) => ({
   inputWrapperReadOnly: {
     borderStyle: "dotted",
   },
-  // A neutral step up from the resting `borderAccent`, never the accent. There is no hover
-  // step: `surface3` is fainter than the resting border in the pure black theme.
+  // A neutral step up from the resting `border`, never the accent.
   inputWrapperFocused: {
-    borderColor: theme.colors.surface4,
+    borderColor: theme.colors.borderAccent,
+    ...(isWeb
+      ? {
+          boxShadow:
+            theme.colorScheme === "dark"
+              ? "0 10px 30px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.04)"
+              : "0 10px 28px rgba(28, 24, 18, 0.09), 0 0 0 1px rgba(28, 24, 18, 0.05)",
+        }
+      : {}),
   },
   // The band the fullscreen glyph sits in is the input's own padding, so a tap
   // anywhere in it (under the glyph, or where the glyph would be) is a tap on the

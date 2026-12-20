@@ -185,6 +185,8 @@ const styles = StyleSheet.create((theme) => ({
     minWidth: 0,
     minHeight: 0,
     backgroundColor: theme.colors.surfaceSidebar,
+    borderLeftWidth: theme.borderWidth[1],
+    borderLeftColor: theme.colors.border,
   },
   tabRail: {
     position: "relative",
@@ -207,6 +209,7 @@ const styles = StyleSheet.create((theme) => ({
     left: 0,
     height: theme.borderWidth[1],
     backgroundColor: theme.colors.border,
+    opacity: 0.6,
   },
   content: {
     flex: 1,

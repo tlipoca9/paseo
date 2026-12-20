@@ -54,6 +54,8 @@ function ExplorerFrameBase({
           closeGesture={gesture}
           presentation={presentation}
           dockVisible={isOpen}
+          dockWidth={geometry.dockWidth}
+          dockResizing={geometry.isResizing}
           frameStyle={geometry.frameStyle}
           panelStyle={[{ backgroundColor: surfaceColor }, geometry.panelStyle]}
         >

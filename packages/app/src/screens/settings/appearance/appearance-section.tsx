@@ -188,6 +188,7 @@ function MotionFeelRow({
       </View>
       <SegmentedControl<MotionFeel>
         testID="motion-feel-options"
+        surface="recessed"
         value={value}
         onValueChange={onChange}
         options={[

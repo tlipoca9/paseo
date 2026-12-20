@@ -25,6 +25,7 @@ interface WorkspaceExplorerToggleProps {
   tooltipLabel: string;
   accessibilityState: { expanded: boolean };
   mobile: boolean;
+  hasChanges?: boolean;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -34,6 +35,7 @@ function WorkspaceExplorerToggle({
   tooltipLabel,
   accessibilityState,
   mobile,
+  hasChanges = false,
   style,
 }: WorkspaceExplorerToggleProps) {
   return (
@@ -49,11 +51,16 @@ function WorkspaceExplorerToggle({
       accessibilityLabel={label}
       accessibilityState={accessibilityState}
     >
-      <ThemedPanelRight
-        size={iconButtonChromeGlyphSize("large")}
-        strokeWidth={1.5}
-        uniProps={mobile ? mutedIconColorMapping : extraMutedIconColorMapping}
-      />
+      <View style={styles.iconWrap}>
+        <ThemedPanelRight
+          size={iconButtonChromeGlyphSize("large")}
+          strokeWidth={1.5}
+          uniProps={mobile ? mutedIconColorMapping : extraMutedIconColorMapping}
+        />
+        {hasChanges && !accessibilityState.expanded ? (
+          <View pointerEvents="none" testID="workspace-explorer-changes-dot" style={styles.changesDot} />
+        ) : null}
+      </View>
     </HeaderToggleButton>
   );
 }
@@ -63,12 +70,14 @@ export function useWorkspaceExplorerControls({
   compact,
   focusMode,
   expanded,
+  hasChanges = false,
   onToggle,
 }: {
   hasWorkspace: boolean;
   compact: boolean;
   focusMode: boolean;
   expanded: boolean;
+  hasChanges?: boolean;
   onToggle: () => void;
 }) {
   const { t } = useTranslation();
@@ -83,6 +92,7 @@ export function useWorkspaceExplorerControls({
       tooltipLabel: t("workspace.tabs.explorerSidebar.toggle"),
       onPress: onToggle,
       accessibilityState: { expanded },
+      hasChanges,
     };
 
     if (inDesktopTitlebar) {
@@ -133,10 +143,26 @@ export function useWorkspaceExplorerControls({
       ) : null,
       titlebarAction: null,
     };
-  }, [compact, expanded, inDesktopTitlebar, onToggle, t]);
+  }, [compact, expanded, hasChanges, inDesktopTitlebar, onToggle, t]);
 }
 
 const styles = StyleSheet.create((theme) => ({
+  iconWrap: {
+    position: "relative",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  changesDot: {
+    position: "absolute",
+    top: -2,
+    right: -3,
+    width: 6,
+    height: 6,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.accent,
+    borderWidth: 1.5,
+    borderColor: theme.colors.surface0,
+  },
   headerAction: {
     marginRight: { xs: 0, md: -theme.spacing[2] },
   },

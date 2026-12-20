@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/control-geometry";
 import { useContainedControlSize } from "@/components/ui/control-size";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { isWeb } from "@/constants/platform";
 import { useMotionProfile } from "@/styles/motion";
 import type { Theme } from "@/styles/theme";
 
@@ -43,6 +44,8 @@ interface SegmentedControlProps<T extends string> {
   value: T | null;
   onValueChange: (value: T) => void;
   size?: ControlSize;
+  /** `"recessed"` renders a warm capsule track with an elevated sliding indicator. */
+  surface?: "ghost" | "recessed";
   hideLabels?: boolean;
   /** Share the container's width equally between the segments, for a control that heads a surface. */
   fill?: boolean;
@@ -72,12 +75,14 @@ export function SegmentedControl<T extends string>({
   value,
   onValueChange,
   size: sizeProp,
+  surface = "ghost",
   hideLabels = false,
   fill = false,
   wrap = false,
   style,
   testID,
 }: SegmentedControlProps<T>) {
+  const recessed = surface === "recessed";
   const containedSize = useContainedControlSize();
   const size = sizeProp ?? containedSize ?? "md";
   const sizeStyles = {
@@ -159,8 +164,15 @@ export function SegmentedControl<T extends string>({
   }));
 
   const containerStyle = useMemo(
-    () => [styles.container, containerSizeStyle, wrap && styles.containerWrap, style],
-    [containerSizeStyle, style, wrap],
+    () => [
+      styles.container,
+      containerSizeStyle,
+      recessed && styles.containerRecessed,
+      recessed && (size === "sm" ? styles.containerRecessedSm : styles.containerRecessedMd),
+      wrap && styles.containerWrap,
+      style,
+    ],
+    [containerSizeStyle, recessed, size, style, wrap],
   );
 
   return (
@@ -171,6 +183,8 @@ export function SegmentedControl<T extends string>({
           style={[
             styles.slider,
             size === "sm" ? styles.sliderSm : styles.sliderMd,
+            recessed && styles.sliderRecessed,
+            recessed && (size === "sm" ? styles.sliderRecessedSm : styles.sliderRecessedMd),
             sliderAnimatedStyle,
           ]}
         />
@@ -183,11 +197,15 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             option={option}
             isSelected={isSelected}
+            recessed={recessed}
             paintSelectedFill={!usesAnimatedSlider}
             iconSize={iconSize}
             hideLabels={hideLabels}
             fill={fill}
-            segmentSizeStyle={segmentSizeStyle}
+            segmentSizeStyle={[
+              segmentSizeStyle,
+              recessed && (size === "sm" ? styles.segmentRecessedSm : styles.segmentRecessedMd),
+            ]}
             labelSizeStyle={labelSizeStyle}
             currentValue={value}
             onValueChange={onValueChange}
@@ -202,6 +220,7 @@ export function SegmentedControl<T extends string>({
 function SegmentItem<T extends string>({
   option,
   isSelected,
+  recessed,
   paintSelectedFill,
   iconSize,
   hideLabels,
@@ -214,6 +233,7 @@ function SegmentItem<T extends string>({
 }: {
   option: SegmentedControlOption<T>;
   isSelected: boolean;
+  recessed: boolean;
   paintSelectedFill: boolean;
   iconSize: number;
   hideLabels: boolean;
@@ -245,12 +265,12 @@ function SegmentItem<T extends string>({
       styles.segment,
       segmentSizeStyle,
       fill && styles.segmentFill,
-      isSelected && paintSelectedFill && styles.segmentSelected,
-      Boolean(hovered) && !isSelected && styles.segmentHover,
+      isSelected && paintSelectedFill && (recessed ? styles.segmentSelectedRecessed : styles.segmentSelected),
+      Boolean(hovered) && !isSelected && (recessed ? styles.segmentHoverRecessed : styles.segmentHover),
       pressed && !isSelected && styles.segmentPressed,
       option.disabled && styles.segmentDisabled,
     ],
-    [fill, isSelected, option.disabled, paintSelectedFill, segmentSizeStyle],
+    [fill, isSelected, option.disabled, paintSelectedFill, recessed, segmentSizeStyle],
   );
   const accessibilityState = useMemo(
     () => ({ selected: isSelected, disabled: option.disabled }),
@@ -303,6 +323,21 @@ const styles = StyleSheet.create((theme) => {
       backgroundColor: "transparent",
       gap: theme.spacing[1],
     },
+    containerRecessed: {
+      backgroundColor:
+        theme.colorScheme === "dark" ? theme.colors.surfaceCode : theme.colors.surface2,
+      padding: 3,
+      gap: 2,
+      alignSelf: "flex-start",
+    },
+    containerRecessedSm: {
+      borderRadius: 10,
+      minHeight: 32,
+    },
+    containerRecessedMd: {
+      borderRadius: 12,
+      minHeight: 38,
+    },
     slider: {
       position: "absolute",
       top: 0,
@@ -315,6 +350,24 @@ const styles = StyleSheet.create((theme) => {
     },
     sliderMd: {
       borderRadius: geometry.segmentedSegmentMd.borderRadius,
+    },
+    sliderRecessed: {
+      backgroundColor:
+        theme.colorScheme === "dark" ? theme.colors.surface2 : theme.colors.surface1,
+      ...(isWeb
+        ? {
+            boxShadow:
+              theme.colorScheme === "dark"
+                ? "0 1px 3px rgba(0, 0, 0, 0.34)"
+                : "0 1px 3px rgba(24, 20, 14, 0.09)",
+          }
+        : {}),
+    },
+    sliderRecessedSm: {
+      borderRadius: 7,
+    },
+    sliderRecessedMd: {
+      borderRadius: 9,
     },
     containerWrap: {
       flexWrap: "wrap",
@@ -332,13 +385,23 @@ const styles = StyleSheet.create((theme) => {
       alignItems: "center",
       justifyContent: "center",
       flexShrink: 0,
-      gap: theme.spacing[1],
+      gap: 6,
     },
     segmentSm: {
       ...geometry.segmentedSegmentSm,
     },
     segmentMd: {
       ...geometry.segmentedSegmentMd,
+    },
+    segmentRecessedSm: {
+      borderRadius: 7,
+      minHeight: 26,
+      paddingHorizontal: 10,
+    },
+    segmentRecessedMd: {
+      borderRadius: 9,
+      minHeight: 32,
+      paddingHorizontal: 12,
     },
     segmentFill: {
       flexGrow: 1,
@@ -349,8 +412,16 @@ const styles = StyleSheet.create((theme) => {
     segmentSelected: {
       backgroundColor: theme.colors.surface3,
     },
+    segmentSelectedRecessed: {
+      backgroundColor:
+        theme.colorScheme === "dark" ? theme.colors.surface2 : theme.colors.surface1,
+    },
     segmentHover: {
       backgroundColor: theme.colors.surface2,
+    },
+    segmentHoverRecessed: {
+      backgroundColor:
+        theme.colorScheme === "dark" ? "rgba(255, 255, 255, 0.04)" : "rgba(0, 0, 0, 0.04)",
     },
     segmentPressed: {
       backgroundColor: theme.colors.surface3,
@@ -374,6 +445,7 @@ const styles = StyleSheet.create((theme) => {
     },
     labelSelected: {
       color: theme.colors.foreground,
+      fontWeight: theme.fontWeight.medium,
     },
     tooltipText: {
       fontSize: theme.fontSize.base,

@@ -194,7 +194,13 @@ export const SHORTCUT_HELP_ROW_ORDER: Record<ShortcutSectionId, readonly string[
     "workspace-pane-move-tab-down",
     "workspace-pane-close",
   ],
-  layout: ["toggle-left-sidebar", "toggle-right-sidebar", "toggle-both-sidebars", "toggle-focus"],
+  layout: [
+    "toggle-left-sidebar",
+    "toggle-right-sidebar",
+    "toggle-bottom-drawer",
+    "toggle-both-sidebars",
+    "toggle-focus",
+  ],
   "agent-input": [
     "focus-message-input",
     "toggle-model-picker",
@@ -241,6 +247,7 @@ const SHORTCUT_HELP_LABEL_KEYS: Record<string, string> = {
   "show-shortcuts": "settings.shortcuts.help.showKeyboardShortcuts",
   "toggle-left-sidebar": "settings.shortcuts.help.toggleLeftSidebar",
   "toggle-right-sidebar": "settings.shortcuts.help.toggleRightSidebar",
+  "toggle-bottom-drawer": "settings.shortcuts.help.toggleBottomDrawer",
   "toggle-both-sidebars": "settings.shortcuts.help.toggleBothSidebars",
   "toggle-settings": "settings.shortcuts.help.toggleSettings",
   "toggle-focus": "settings.shortcuts.help.toggleFocusMode",
@@ -1030,6 +1037,30 @@ const SHORTCUT_BINDINGS: readonly ShortcutBinding[] = [
     action: "sidebar.toggle.right",
     combo: "Ctrl+`",
     when: { commandCenter: false },
+  },
+
+  // --- Bottom activity drawer ---
+  {
+    id: "drawer-toggle-bottom-cmd-j-mac",
+    action: "drawer.toggle.bottom",
+    combo: "Cmd+J",
+    when: { mac: true, commandCenter: false },
+    help: {
+      id: "toggle-bottom-drawer",
+      section: "layout",
+      label: "Toggle activity drawer",
+    },
+  },
+  {
+    id: "drawer-toggle-bottom-ctrl-shift-j-non-mac",
+    action: "drawer.toggle.bottom",
+    combo: "Ctrl+Shift+J",
+    when: { mac: false, commandCenter: false, terminal: false },
+    help: {
+      id: "toggle-bottom-drawer",
+      section: "layout",
+      label: "Toggle activity drawer",
+    },
   },
 
   // --- Toggle both sidebars ---

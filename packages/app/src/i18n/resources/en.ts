@@ -819,6 +819,14 @@ export const en = {
         changes: "Changes",
         files: "Files",
       },
+      activityDrawer: {
+        toggle: "Terminal panel",
+        popOut: "Open as tab",
+        terminal: "Terminal",
+        newTerminal: "New terminal",
+        moveHere: "Move terminal here",
+        empty: "Open a workspace folder to start a terminal.",
+      },
       toasts: {
         copyFailed: "Copy failed",
         agentIdCopiedLabel: "Agent ID",
@@ -3378,6 +3386,7 @@ export const en = {
         showKeyboardShortcuts: "Show keyboard shortcuts",
         toggleLeftSidebar: "Toggle left sidebar",
         toggleRightSidebar: "Toggle Explorer sidebar",
+        toggleBottomDrawer: "Toggle terminal panel",
         toggleBothSidebars: "Toggle both sidebars",
         toggleSettings: "Toggle settings",
         toggleFocusMode: "Toggle focus mode",

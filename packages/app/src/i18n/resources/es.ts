@@ -827,6 +827,14 @@ export const es: TranslationResources = {
         changes: "Cambios",
         files: "Archivos",
       },
+      activityDrawer: {
+        toggle: "Panel de actividad",
+        popOut: "Abrir como pestaña",
+        terminal: "Terminal",
+        newTerminal: "Nuevo terminal",
+        moveHere: "Mover terminal aquí",
+        empty: "No hay ningún terminal en el panel.",
+      },
       toasts: {
         copyFailed: "Copia fallida",
         agentIdCopiedLabel: "AgentID",
@@ -3295,6 +3303,7 @@ export const es: TranslationResources = {
         showKeyboardShortcuts: "Mostrar atajos de teclado",
         toggleLeftSidebar: "Alternar barra lateral izquierda",
         toggleRightSidebar: "Alternar panel lateral",
+        toggleBottomDrawer: "Alternar panel de actividad",
         toggleBothSidebars: "Alternar ambas barras laterales",
         toggleSettings: "Alternar configuración",
         toggleFocusMode: "Alternar modo de enfoque",

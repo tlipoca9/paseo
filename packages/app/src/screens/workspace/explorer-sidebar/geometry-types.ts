@@ -12,4 +12,6 @@ export interface ExplorerGeometry {
   frameStyle: ComponentProps<typeof MobilePanelOverlay>["frameStyle"];
   panelStyle: StyleProp<ViewStyle>;
   resizeHandle: ReactNode;
+  dockWidth?: number;
+  isResizing?: boolean;
 }

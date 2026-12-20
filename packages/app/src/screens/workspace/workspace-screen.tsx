@@ -152,6 +152,16 @@ import {
 import { useDesktopBrowserNewTabRequests } from "@/desktop/browser/new-tab-requests";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import { useWorkspaceExplorerControls } from "@/screens/workspace/workspace-explorer-toggle";
+import { WorkspaceActivityToggle } from "@/screens/workspace/workspace-activity-toggle";
+import { BottomActivitySheet } from "@/screens/workspace/bottom-activity-sheet";
+import { useVisibleWorkspaceDiffStat } from "@/composer/workspace-diff-stat";
+import { useWorkspacePluginActivity } from "@/plugins/activity-indicators";
+import {
+  CLOSED_BOTTOM_DRAWER_STATE,
+  TERMINAL_DRAWER_TAB_ID,
+  useBottomDrawerStore,
+} from "@/stores/bottom-drawer-store";
+import { getResolvedMotionProfile, MOTION_EASINGS } from "@/styles/motion";
 import { WindowChromeRegion } from "@/utils/desktop-window";
 import {
   resolveWorkspaceHeaderRenderState,
@@ -952,6 +962,12 @@ function useWorkspaceTerminalTabActions({
       if (!persistenceKey) {
         return;
       }
+      if (destination.kind === "drawer") {
+        const drawerStore = useBottomDrawerStore.getState();
+        drawerStore.claimTerminal(persistenceKey, terminalId);
+        drawerStore.open(persistenceKey, TERMINAL_DRAWER_TAB_ID);
+        return;
+      }
       if (destination.kind === "replace") {
         replaceWorkspaceTabTarget(persistenceKey, destination.tabId, {
           kind: "terminal",
@@ -1443,6 +1459,7 @@ function WorkspaceScreenContent({
         .catch(() => undefined);
     }
   }, [normalizedServerId, visibleAgentIds]);
+
   useLayoutEffect(() => {
     if (!persistenceKey || !viewedTimelineSync) {
       return;
@@ -1547,6 +1564,17 @@ function WorkspaceScreenContent({
     [openWorkspaceTabFocused, openWorkspaceTabInBackground, persistenceKey],
   );
 
+  const claimedDrawerTerminalIds = useBottomDrawerStore((state) =>
+    persistenceKey
+      ? (state.byWorkspace[persistenceKey] ?? CLOSED_BOTTOM_DRAWER_STATE).claimedTerminalIds
+      : CLOSED_BOTTOM_DRAWER_STATE.claimedTerminalIds,
+  );
+  const tabStandaloneTerminalIds = useMemo(() => {
+    if (claimedDrawerTerminalIds.length === 0) return standaloneTerminalIds;
+    const claimed = new Set(claimedDrawerTerminalIds);
+    return standaloneTerminalIds.filter((id) => !claimed.has(id));
+  }, [claimedDrawerTerminalIds, standaloneTerminalIds]);
+
   useLayoutEffect(() => {
     if (!isRouteFocused) {
       return;
@@ -1573,7 +1601,7 @@ function WorkspaceScreenContent({
         agentsHydrated: hasHydratedAgents && !isArchiveUndoRunning,
         terminalsHydrated: terminalsQuery.isSuccess,
         knownTerminalIds,
-        standaloneTerminalIds,
+        standaloneTerminalIds: tabStandaloneTerminalIds,
         hasActivePendingTerminalCreate:
           createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
         hasActivePendingDraftCreate: hasActivePendingDraftCreateInWorkspace,
@@ -1592,7 +1620,7 @@ function WorkspaceScreenContent({
     persistenceKey,
     reconcileWorkspaceTabs,
     knownTerminalIds,
-    standaloneTerminalIds,
+    tabStandaloneTerminalIds,
     terminalsQuery.isSuccess,
     uiTabs,
     workspaceAgentVisibility,
@@ -2393,10 +2421,19 @@ function WorkspaceScreenContent({
     ],
   );
 
+  const handleToggleBottomDrawer = useCallback(() => {
+    if (!persistenceKey || isMobile) return;
+    useBottomDrawerStore.getState().toggle(persistenceKey);
+  }, [isMobile, persistenceKey]);
+
   const handleWorkspaceSidebarAction = useCallback(
     (action: KeyboardActionDefinition): boolean => {
       if (action.id === "sidebar.toggle.right") {
         handleToggleExplorerSidebar();
+        return true;
+      }
+      if (action.id === "drawer.toggle.bottom") {
+        handleToggleBottomDrawer();
         return true;
       }
       if (action.id !== "sidebar.toggle.both") {
@@ -2417,7 +2454,7 @@ function WorkspaceScreenContent({
       });
       return true;
     },
-    [handleToggleExplorerSidebar, isMobile, persistenceKey],
+    [handleToggleBottomDrawer, handleToggleExplorerSidebar, isMobile, persistenceKey],
   );
 
   const handleWorkspacePaneAction = useCallback(
@@ -2636,7 +2673,7 @@ function WorkspaceScreenContent({
       serverId: normalizedServerId,
       workspaceId: normalizedWorkspaceId,
     }),
-    actions: ["sidebar.toggle.right", "sidebar.toggle.both"] as const,
+    actions: ["sidebar.toggle.right", "sidebar.toggle.both", "drawer.toggle.bottom"] as const,
     enabled: workspaceActionsEnabled,
     priority: 100,
     isActive: () => true,
@@ -2967,11 +3004,154 @@ function WorkspaceScreenContent({
     workspaceKey: persistenceKey,
   });
 
+  const desktopContentHostRef = useRef<View>(null);
+  const previousContentSwitchKeyRef = useRef<string | null>(null);
+  const desktopContentSwitchKey = `${persistenceKey ?? ""}:${activeTabId ?? ""}`;
+  useLayoutEffect(() => {
+    if (!isWeb) return;
+    const prev = previousContentSwitchKeyRef.current;
+    previousContentSwitchKeyRef.current = desktopContentSwitchKey;
+    if (!prev || prev === desktopContentSwitchKey) return;
+    const motion = getResolvedMotionProfile();
+    if (motion.reduced) return;
+    const node = desktopContentHostRef.current as unknown as HTMLElement | null;
+    if (!node || typeof node.animate !== "function") return;
+    const anim = node.animate([{ opacity: 0.88 }, { opacity: 1 }], {
+      duration: 95,
+      easing: MOTION_EASINGS.silk,
+    });
+    return () => anim.cancel();
+  }, [desktopContentSwitchKey]);
+
+  const [centerContentHeight, setCenterContentHeight] = useState<number>(0);
+  const handleCenterContentLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      const nextHeight = Math.round(event.nativeEvent.layout.height);
+      if (nextHeight > 0) setCenterContentHeight(nextHeight);
+    },
+    [],
+  );
+
+  const openTabTerminalIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const tab of uiTabs) {
+      if (tab.target.kind === "terminal") {
+        ids.add(tab.target.terminalId);
+      }
+    }
+    return ids;
+  }, [uiTabs]);
+
+  const drawerTerminalIds = useMemo(
+    () => liveTerminalIds.filter((id) => !openTabTerminalIds.has(id)),
+    [liveTerminalIds, openTabTerminalIds],
+  );
+
+  const dockableOpenTerminal = useMemo(() => {
+    if (activeTabDescriptor?.target.kind === "terminal") {
+      return {
+        tabId: activeTabDescriptor.tabId,
+        terminalId: activeTabDescriptor.target.terminalId,
+      };
+    }
+    const openTerminalTab = uiTabs.find((tab) => tab.target.kind === "terminal");
+    if (openTerminalTab?.target.kind === "terminal") {
+      return {
+        tabId: openTerminalTab.tabId,
+        terminalId: openTerminalTab.target.terminalId,
+      };
+    }
+    return null;
+  }, [activeTabDescriptor, uiTabs]);
+
+  const handleCreateDrawerTerminal = useCallback(() => {
+    createTerminal({ destination: { kind: "drawer" } });
+  }, [createTerminal]);
+
+  const handleCloseDrawerTerminal = useCallback(
+    (terminalId: string) => {
+      if (!persistenceKey || !terminalId) return;
+      useBottomDrawerStore.getState().releaseTerminal(persistenceKey, terminalId);
+      if (client) {
+        void client
+          .killTerminal(terminalId)
+          .catch(() => undefined)
+          .finally(() => {
+            void queryClient.invalidateQueries({ queryKey: terminalsQueryKey });
+          });
+      }
+    },
+    [client, persistenceKey, queryClient, terminalsQueryKey],
+  );
+
+  const handleDockOpenTerminal = useCallback(
+    (tabId: string, terminalId: string) => {
+      if (!persistenceKey) return;
+      const drawerStore = useBottomDrawerStore.getState();
+      drawerStore.claimTerminal(persistenceKey, terminalId);
+      // Remove only the layout tab so the daemon PTY keeps running seamlessly in the drawer.
+      useWorkspaceLayoutStore.getState().closeTab(persistenceKey, tabId);
+      drawerStore.open(persistenceKey, TERMINAL_DRAWER_TAB_ID);
+    },
+    [persistenceKey],
+  );
+
+  const workspaceDiffStat = useVisibleWorkspaceDiffStat(normalizedServerId, normalizedWorkspaceId);
+  const drawerAgentId = useMemo(() => {
+    if (activeTabDescriptor?.target.kind === "agent") {
+      return activeTabDescriptor.target.agentId;
+    }
+    const fallbackAgentTab = uiTabs.find((tab) => tab.target.kind === "agent");
+    return fallbackAgentTab?.target.kind === "agent" ? fallbackAgentTab.target.agentId : null;
+  }, [activeTabDescriptor, uiTabs]);
+  const drawerBackgroundWorkCount = useSessionStore((state) => {
+    if (!drawerAgentId) return 0;
+    const session = state.sessions[normalizedServerId];
+    const agent = session?.agents.get(drawerAgentId) ?? session?.agentDetails.get(drawerAgentId);
+    return agent?.backgroundWork?.count ?? 0;
+  });
+  const workspacePluginActivity = useWorkspacePluginActivity(
+    normalizedServerId,
+    normalizedWorkspaceId,
+    drawerAgentId,
+  );
+  const isBottomDrawerOpen = useBottomDrawerStore((state) =>
+    persistenceKey ? (state.byWorkspace[persistenceKey] ?? CLOSED_BOTTOM_DRAWER_STATE).open : false,
+  );
+  const activityDrawerTone =
+    workspacePluginActivity.tone !== "idle"
+      ? workspacePluginActivity.tone
+      : drawerBackgroundWorkCount > 0
+        ? "running"
+        : "idle";
+  const handleToggleActivityButton = useCallback(() => {
+    if (!persistenceKey || isMobile) return;
+    useBottomDrawerStore.getState().toggle(persistenceKey);
+  }, [isMobile, persistenceKey]);
+  const handlePopOutDrawerTarget = useCallback(
+    (target: WorkspaceTabTarget) => {
+      if (!persistenceKey) return;
+      openWorkspaceTabFocused(persistenceKey, target);
+    },
+    [openWorkspaceTabFocused, persistenceKey],
+  );
+  const handleOpenDrawerWorkspaceFile = useCallback(
+    (request: WorkspaceFileOpenRequest) => {
+      handleOpenWorkspaceFileFromPane({
+        request,
+        paneId: focusedPaneId,
+        parentTabId: activeTabId ?? "",
+      });
+    },
+    [activeTabId, focusedPaneId, handleOpenWorkspaceFileFromPane],
+  );
+
   const explorerControls = useWorkspaceExplorerControls({
     hasWorkspace: !!workspaceDirectory,
     compact: isMobile,
     focusMode: desktopFocusModeEnabled,
     expanded: isExplorerSidebarShowing,
+    hasChanges: Boolean(workspaceDiffStat),
     onToggle: handleToggleExplorerSidebar,
   });
   const headerRight = useMemo(
@@ -3005,6 +3185,13 @@ function WorkspaceScreenContent({
               workspaceId={normalizedWorkspaceId}
               cwd={workspaceDirectory}
             />
+            {!isMobile && persistenceKey ? (
+              <WorkspaceActivityToggle
+                expanded={isBottomDrawerOpen}
+                tone={activityDrawerTone}
+                onPress={handleToggleActivityButton}
+              />
+            ) : null}
             {workspaceActionsInBar ? null : explorerControls.headerAction}
           </>
         ) : null}
@@ -3020,6 +3207,11 @@ function WorkspaceScreenContent({
       scriptActions,
       handleViewScriptTerminal,
       handleOpenUrlInBrowserTab,
+      isMobile,
+      persistenceKey,
+      isBottomDrawerOpen,
+      activityDrawerTone,
+      handleToggleActivityButton,
       explorerControls.headerAction,
       workspaceActionsInBar,
     ],
@@ -3060,6 +3252,7 @@ function WorkspaceScreenContent({
     () =>
       showScreenHeader ? (
         <ScreenHeader
+          borderless={!isMobile}
           left={
             <>
               <SidebarMenuToggle />
@@ -3406,8 +3599,29 @@ function WorkspaceScreenContent({
           ) : null}
         </AdaptiveWorkspaceChrome>
       )}
-      <View style={styles.centerContent}>
-        <View style={styles.content}>{desktopContent}</View>
+      <View style={styles.centerContent} onLayout={handleCenterContentLayout}>
+        <View ref={desktopContentHostRef} style={styles.content}>
+          {desktopContent}
+        </View>
+        {persistenceKey && !desktopFocusModeEnabled ? (
+          <BottomActivitySheet
+            workspaceKey={persistenceKey}
+            serverId={normalizedServerId}
+            workspaceId={normalizedWorkspaceId}
+            workspaceDirectory={workspaceDirectory}
+            activeAgentId={drawerAgentId}
+            drawerTerminalIds={drawerTerminalIds}
+            dockableOpenTerminal={dockableOpenTerminal}
+            isCreatingTerminal={createTerminalDisabled}
+            maxContainerHeight={centerContentHeight || undefined}
+            isWorkspaceFocused={isRouteFocused}
+            onCreateDrawerTerminal={handleCreateDrawerTerminal}
+            onCloseDrawerTerminal={handleCloseDrawerTerminal}
+            onDockOpenTerminal={handleDockOpenTerminal}
+            onPopOutTarget={handlePopOutDrawerTarget}
+            onOpenWorkspaceFile={handleOpenDrawerWorkspaceFile}
+          />
+        ) : null}
       </View>
     </DesktopCenterColumnChrome>
   );
@@ -3807,8 +4021,10 @@ const styles = StyleSheet.create((theme) => ({
     paddingVertical: theme.spacing[1],
   },
   centerContent: {
+    position: "relative",
     flex: 1,
     minHeight: 0,
+    flexDirection: "column",
   },
   tab: {
     paddingHorizontal: theme.spacing[3],

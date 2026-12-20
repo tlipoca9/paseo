@@ -11,6 +11,7 @@ import { createPluginClientStateSource } from "./client-state/source";
 import type { PluginClientRuntime } from "./evaluate";
 import { createPluginNavigation } from "./navigation";
 import { pluginButtonStore } from "./buttons";
+import { pluginActivityStore } from "./activity-indicators";
 import type { InstalledPlugin } from "./types";
 import { pluginWorkspaceLayoutSource } from "./workspace-layout";
 
@@ -33,6 +34,9 @@ export function createPluginClientRuntime(
     },
     addHeaderButton(contribution) {
       return pluginButtonStore.addHeaderButton(installation, contribution);
+    },
+    addActivityIndicator(contribution) {
+      return pluginActivityStore.add(installation, contribution);
     },
     workspaceLayout: (workspaceId) => pluginWorkspaceLayoutSource(installation).layout(workspaceId),
     openPanel(panelId, options) {

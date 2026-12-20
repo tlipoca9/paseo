@@ -25,6 +25,8 @@ interface HeaderToggleButtonProps extends Omit<PressableProps, "style" | "onPres
   children: ReactNode | ((state: HeaderToggleButtonState) => ReactNode);
 }
 
+const ICON_BUTTON_MOTION_DATASET = { paseoControl: "icon-button" } as const;
+
 export function HeaderToggleButton({
   onPress,
   tooltipLabel,
@@ -57,6 +59,7 @@ export function HeaderToggleButton({
       <TooltipTrigger
         {...props}
         {...ariaExpandedProps}
+        dataSet={isWeb ? ICON_BUTTON_MOTION_DATASET : undefined}
         disabled={disabled}
         onPress={onPress}
         style={combinedStyle}

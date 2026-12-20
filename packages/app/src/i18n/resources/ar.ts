@@ -820,6 +820,14 @@ export const ar: TranslationResources = {
         changes: "التغييرات",
         files: "ملفات",
       },
+      activityDrawer: {
+        toggle: "درج النشاط",
+        popOut: "فتح في علامة تبويب",
+        terminal: "الطرفية",
+        newTerminal: "طرفية جديدة",
+        moveHere: "نقل الطرفية إلى هنا",
+        empty: "لا توجد طرفية في الدرج بعد.",
+      },
       toasts: {
         copyFailed: "فشل النسخ",
         agentIdCopiedLabel: "AgentID",
@@ -3261,6 +3269,7 @@ export const ar: TranslationResources = {
         showKeyboardShortcuts: "إظهار اختصارات لوحة المفاتيح",
         toggleLeftSidebar: "تبديل الشريط الجانبي الأيسر",
         toggleRightSidebar: "تبديل اللوحة الجانبية",
+        toggleBottomDrawer: "تبديل درج النشاط",
         toggleBothSidebars: "تبديل كلا الشريطين الجانبيين",
         toggleSettings: "تبديل الإعدادات",
         toggleFocusMode: "تبديل وضع التركيز",

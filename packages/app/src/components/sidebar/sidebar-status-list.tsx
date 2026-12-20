@@ -70,6 +70,7 @@ import {
   SidebarWorkspaceMenu,
 } from "@/components/sidebar/sidebar-workspace-menu";
 import { SidebarSectionHeader } from "@/components/sidebar/sidebar-section-header";
+import { SidebarActiveIndicatorHost } from "@/components/sidebar/sidebar-active-indicator";
 import { SidebarGroupToggleRow } from "@/components/sidebar/sidebar-group-toggle-row";
 import { selectSidebarGroupVisibility } from "@/components/sidebar/sidebar-group-visibility";
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
@@ -152,6 +153,9 @@ export function SidebarStatusWorkspaceList({
 }: StatusWorkspaceListProps) {
   const { t } = useTranslation();
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
+  const activeIndicatorKey = activeWorkspaceSelection
+    ? `${activeWorkspaceSelection.serverId}:${activeWorkspaceSelection.workspaceId}`
+    : null;
   const collapsedWorkspaceGroupKeys = useSidebarCollapsedSectionsStore(
     (state) => state.collapsedWorkspaceGroupKeys,
   );
@@ -363,7 +367,9 @@ export function SidebarStatusWorkspaceList({
           showsVerticalScrollIndicator={false}
           testID="sidebar-status-list-scroll"
         >
-          {content}
+          <SidebarActiveIndicatorHost activeKey={activeIndicatorKey}>
+            {content}
+          </SidebarActiveIndicatorHost>
         </ScrollView>
       )}
     </View>
@@ -448,6 +454,9 @@ function StatusGroupRows({
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
 }) {
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
+  const activeIndicatorKey = activeWorkspaceSelection
+    ? `${activeWorkspaceSelection.serverId}:${activeWorkspaceSelection.workspaceId}`
+    : null;
   const toggleWorkspacesExpanded = useCallback(
     () => onToggleWorkspacesExpanded(group.key),
     [group.key, onToggleWorkspacesExpanded],
@@ -649,6 +658,9 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   dragHandleProps?: DraggableListDragHandleProps;
 }) {
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
+  const activeIndicatorKey = activeWorkspaceSelection
+    ? `${activeWorkspaceSelection.serverId}:${activeWorkspaceSelection.workspaceId}`
+    : null;
   const selected =
     activeWorkspaceSelection?.serverId === workspace.serverId &&
     activeWorkspaceSelection?.workspaceId === workspace.workspaceId;
@@ -958,6 +970,7 @@ function StatusWorkspaceRowInnerContent({
   return (
     <SidebarWorkspaceRowFrame
       workspace={workspace}
+      isSelected={rowSelected}
       isDragging={isDragging}
       isEditingTitle={isEditingTitle}
       isSelectionMode={isSelectionMode}
@@ -1000,6 +1013,13 @@ function StatusWorkspaceRowInnerContent({
             {...dragAttributes}
             {...(disableDrag ? null : dragHandleProps?.listeners)}
             ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+            dataSet={
+              platformIsWeb
+                ? rowSelected
+                  ? STATUS_SELECTED_ROW_DATASET
+                  : STATUS_ROW_DATASET
+                : undefined
+            }
             style={styles.workspaceRowContainer}
             {...hoverHandlers}
           >
@@ -1209,6 +1229,12 @@ function getStatusWorkspaceRowStyle({
   ];
 }
 
+const STATUS_ROW_DATASET = { paseoControl: "row" } as const;
+const STATUS_SELECTED_ROW_DATASET = {
+  paseoControl: "row",
+  sidebarSelectedRow: "true",
+} as const;
+
 const styles = StyleSheet.create((theme) => ({
   container: {
     flex: 1,
@@ -1216,10 +1242,12 @@ const styles = StyleSheet.create((theme) => ({
   list: {
     flex: 1,
   },
+  webIndicatorHost: {
+    position: "relative",
+  },
   listContent: {
-    paddingHorizontal: theme.spacing[2],
-    // Keep status mode's Pinned/Workspaces boundary identical to project mode.
-    paddingTop: 2,
+    paddingHorizontal: 10,
+    paddingTop: 4,
     // Room for the sidebar toast comes from SidebarToastClearance at the end of the content.
     paddingBottom: theme.spacing[4],
   },
@@ -1234,14 +1262,21 @@ const styles = StyleSheet.create((theme) => ({
   statusGroupRow: {
     minHeight: density.rowHeight,
     paddingVertical: theme.spacing[2],
-    paddingHorizontal: theme.spacing[2],
-    borderRadius: theme.borderRadius.lg,
-    marginBottom: theme.spacing[2],
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    marginBottom: theme.spacing[1],
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: theme.spacing[2],
     userSelect: "none",
+    ...(platformIsWeb
+      ? {
+          transitionProperty: "background-color",
+          transitionDuration: "160ms",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      : {}),
   },
   statusGroupRowHovered: {
     backgroundColor: theme.colors.surfaceSidebarHover,
@@ -1285,14 +1320,21 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: density.rowHeight,
     marginBottom: theme.spacing[0.5],
     paddingVertical: theme.spacing[2],
-    paddingLeft: theme.spacing[2],
+    paddingLeft: 10,
     paddingRight: theme.spacing[3],
-    borderRadius: theme.borderRadius.lg,
+    borderRadius: 10,
     flexDirection: "column",
     alignItems: "stretch",
     justifyContent: "flex-start",
     gap: theme.spacing[1],
     userSelect: "none",
+    ...(platformIsWeb
+      ? {
+          transitionProperty: "background-color",
+          transitionDuration: "160ms",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      : {}),
   },
   workspaceRowHovered: {
     backgroundColor: theme.colors.surfaceSidebarHover,
@@ -1310,5 +1352,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   sidebarRowSelected: {
     backgroundColor: theme.colors.surfaceSidebarSelected,
+    ...(platformIsWeb && theme.colorScheme === "light"
+      ? {
+          boxShadow: "0 1px 2px rgba(24, 20, 14, 0.05)",
+        }
+      : {}),
   },
 }));

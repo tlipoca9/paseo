@@ -406,8 +406,9 @@ function HoverCardSurface({
     >
       <FloatingSurface
         ref={contentRef}
-        entering={FadeIn.duration(80)}
-        exiting={FadeOut.duration(80)}
+        entering={isWeb ? undefined : FadeIn.duration(80)}
+        exiting={isWeb ? undefined : FadeOut.duration(80)}
+        dataSet={isWeb && position ? { paseoPopoverEnter: "true" } : undefined}
         collapsable={false}
         onLayout={place}
         role={role}

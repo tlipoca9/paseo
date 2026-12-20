@@ -63,6 +63,13 @@ export function panelLocations(
   const locations: PluginPanelLocation[] = [];
   if (panelTargetSupportsHost(serverId, target, "main")) locations.push("workspace");
   if (panelTargetSupportsHost(serverId, target, "explorer")) locations.push("explorer");
+  if (target.kind === "plugin") {
+    const panel = pluginRegistry
+      .getSnapshot()
+      .find((plugin) => plugin.serverId === serverId && plugin.id === target.pluginId)
+      ?.workspacePanels.find((candidate) => candidate.id === target.panelId);
+    if (panel?.locations.includes("drawer")) locations.push("drawer");
+  }
   return locations;
 }
 

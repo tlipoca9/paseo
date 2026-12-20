@@ -543,8 +543,7 @@ export function TooltipContent({
         <View pointerEvents="box-none" style={frame.holder}>
           <FloatingSurface
             pointerEvents="none"
-            entering={FadeIn.duration(80)}
-            exiting={FadeOut.duration(80)}
+            dataSet={position ? { paseoPopoverEnter: "true" } : undefined}
             collapsable={false}
             role="tooltip"
             testID={testID}

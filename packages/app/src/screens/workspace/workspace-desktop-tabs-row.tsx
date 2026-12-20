@@ -737,6 +737,8 @@ function TabHandleContent({
   );
 }
 
+const TAB_CHIP_MOTION_DATASET = { paseoControl: "chip" } as const;
+
 function TabChip({
   serverId,
   workspaceId,
@@ -825,6 +827,7 @@ function TabChip({
     () => [
       styles.tab,
       isFilled && styles.tabFill(chipBackdrop),
+      isActiveFocused && styles.tabActiveFocused,
       isWeb && isDragging && ({ cursor: "grabbing" } as object),
       {
         minWidth: resolvedTabWidth,
@@ -832,7 +835,7 @@ function TabChip({
         maxWidth: resolvedTabWidth,
       },
     ],
-    [chipBackdrop, isDragging, isFilled, resolvedTabWidth],
+    [chipBackdrop, isActiveFocused, isDragging, isFilled, resolvedTabWidth],
   );
 
   const handleTabPointerEnter = useCallback(() => {
@@ -889,6 +892,7 @@ function TabChip({
             <ContextMenuTrigger
               {...(dragHandleProps?.attributes as object | undefined)}
               {...(dragHandleProps?.listeners as object | undefined)}
+              dataSet={isWeb ? TAB_CHIP_MOTION_DATASET : undefined}
               testID={`workspace-tab-${testIdentity}`}
               triggerRef={dragHandleProps?.setActivatorNodeRef as unknown as undefined}
               style={tabChipStyle}
@@ -1427,7 +1431,11 @@ function ResolvedWorkspaceDesktopTabsRow({
 
   const row = (
     <View
-      style={[styles.tabsContainer, onSidebar && styles.tabsContainerSidebar]}
+      style={[
+        styles.tabsContainer,
+        onSidebar && styles.tabsContainerSidebar,
+        !onSidebar && styles.tabsContainerQuiet,
+      ]}
       testID="workspace-tabs-row"
       onLayout={handleTabsContainerLayout}
     >
@@ -1670,6 +1678,9 @@ const styles = StyleSheet.create((theme) => ({
   tabsContainerSidebar: {
     backgroundColor: theme.colors.surfaceSidebar,
   },
+  tabsContainerQuiet: {
+    borderBottomColor: "transparent",
+  },
   tabsScroll: {
     minWidth: 0,
   },
@@ -1713,11 +1724,28 @@ const styles = StyleSheet.create((theme) => ({
   tab: {
     height: CONTROL_HEIGHTS.sm,
     paddingHorizontal: TAB_CHIP_HORIZONTAL_PADDING,
-    borderRadius: theme.borderRadius.md,
+    borderRadius: theme.borderRadius.lg,
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[1],
     userSelect: "none",
+    ...(isWeb
+      ? {
+          transitionProperty: "background-color, color",
+          transitionDuration: "160ms",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      : {}),
+  },
+  tabActiveFocused: {
+    ...(isWeb
+      ? {
+          boxShadow:
+            theme.colorScheme === "dark"
+              ? "0 1px 2px rgba(0, 0, 0, 0.22)"
+              : "0 1px 2px rgba(24, 20, 14, 0.06)",
+        }
+      : {}),
   },
   tabFill: (backdrop: SurfaceBackdrop) => ({
     backgroundColor: theme.colors[backdrop],
@@ -1794,6 +1822,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   tabLabelActive: {
     color: theme.colors.foreground,
+    fontWeight: theme.fontWeight.medium,
   },
   tabTrailingOverlay: {
     position: "absolute",

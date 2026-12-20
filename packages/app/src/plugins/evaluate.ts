@@ -26,6 +26,7 @@ import {
   type PluginTimelineTransformerContribution,
   type PluginNotificationOpenHandler,
   type PluginButtonRegistration,
+  type PluginActivityIndicatorRegistration,
 } from "@getpaseo/plugin/client";
 import type {
   EvaluatedPlugin,
@@ -46,7 +47,7 @@ import { parsePluginThemeContribution } from "./themes";
 import { evaluatePluginSource } from "./uncaught-errors";
 
 const CONTRIBUTION_ID = /^[a-z][a-z0-9-]*$/;
-const PANEL_LOCATIONS = ["workspace", "explorer"] as const;
+const PANEL_LOCATIONS = ["workspace", "explorer", "drawer"] as const;
 const TIMELINE_ITEM_TYPES = new Set([
   "user_message",
   "assistant_message",
@@ -119,7 +120,10 @@ export type PluginClientRuntime = Pick<
   | "subscribe"
   | "addComposerPill"
   | "addHeaderButton"
-> & { hosts: ReturnType<typeof createPluginHosts> };
+> & {
+  addActivityIndicator?: PluginClientContext["addActivityIndicator"];
+  hosts: ReturnType<typeof createPluginHosts>;
+};
 
 // COMPAT(pluginReactNativeEntrypoint): added in v0.13.0, remove after 2027-04-20
 // The 0.12 entry exposed the reveal hook as well as UI components.
@@ -198,6 +202,24 @@ export function runPluginClientBundle(
   function trackButton(
     registration: PluginButtonRegistration<PluginText>,
   ): PluginButtonRegistration<PluginText> {
+    let active = true;
+    const remove = () => {
+      if (!active) return;
+      active = false;
+      registration.remove();
+      removals.delete(remove);
+    };
+    removals.add(remove);
+    return {
+      update: (patch) => {
+        if (active && !stopped) registration.update(patch);
+      },
+      remove,
+    };
+  }
+  function trackActivityIndicator(
+    registration: PluginActivityIndicatorRegistration<PluginText>,
+  ): PluginActivityIndicatorRegistration<PluginText> {
     let active = true;
     const remove = () => {
       if (!active) return;
@@ -606,6 +628,13 @@ export function runPluginClientBundle(
     addHeaderButton(contribution) {
       if (stopped) throw new Error("Plugin has stopped");
       return trackButton(runtime.addHeaderButton(contribution));
+    },
+    addActivityIndicator(contribution) {
+      if (stopped) throw new Error("Plugin has stopped");
+      if (!runtime.addActivityIndicator) {
+        return { update() {}, remove() {} };
+      }
+      return trackActivityIndicator(runtime.addActivityIndicator(contribution));
     },
   };
   const runtimeRequire = (name: string): unknown => {

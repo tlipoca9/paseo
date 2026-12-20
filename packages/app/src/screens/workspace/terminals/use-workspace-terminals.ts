@@ -21,7 +21,8 @@ import {
 
 export type TerminalTabDestination =
   | { kind: "open"; paneId?: string }
-  | { kind: "replace"; tabId: string };
+  | { kind: "replace"; tabId: string }
+  | { kind: "drawer" };
 
 interface PendingTerminalCreateInput {
   destination: TerminalTabDestination;

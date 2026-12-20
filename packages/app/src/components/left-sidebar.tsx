@@ -312,6 +312,8 @@ function sidebarHostOptionTestID(serverId: string): string {
   return `sidebar-host-row-${serverId}`;
 }
 
+const FOOTER_ICON_MOTION_DATASET = { paseoControl: "icon-button" } as const;
+
 function FooterIconButton({
   buttonRef,
   onPress,
@@ -335,6 +337,7 @@ function FooterIconButton({
       <TooltipTrigger asChild>
         <Pressable
           ref={buttonRef}
+          dataSet={!platformIsNative ? FOOTER_ICON_MOTION_DATASET : undefined}
           style={styles.footerIconButton}
           testID={testID}
           nativeID={testID}
@@ -859,11 +862,14 @@ function DesktopSidebar({
   // nav scroller existed: no strip above it and no divider below it.
   const hasNavRows = useVisibleSidebarNavItems().length > 0;
   const showsDragStrip = hasNavRows && !showsChromeRow && !inTopBand;
+  const desktopDockWidth = divisionLayout?.sidebarWidth ?? visibleSidebarWidth;
   return (
     <MobilePanelOverlay
       panel="agent-list"
       presentation={overlay ? "overlay" : "dock"}
       dockVisible={active}
+      dockWidth={overlay ? undefined : desktopDockWidth}
+      dockResizing={resizePressed}
       closeGesture={closeGesture}
     >
       <Animated.View style={desktopSidebarStyle}>
@@ -1016,7 +1022,8 @@ const styles = StyleSheet.create((theme) => ({
     marginRight: theme.spacing[2] + rightInset,
   }),
   desktopSidebarBorder: (hasDivision: boolean) => ({
-    borderRightWidth: hasDivision ? 0 : 1,
+    borderRightWidth:
+      hasDivision || theme.colors.surfaceSidebar !== theme.colors.surface0 ? 0 : 1,
     borderRightColor: theme.colors.border,
     backgroundColor: theme.colors.surfaceSidebar,
   }),
@@ -1051,8 +1058,7 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.medium,
   },
   footerContainer: {
-    borderTopWidth: 1,
-    borderTopColor: theme.colors.border,
+    borderTopWidth: 0,
   },
   // Buttons sit edge to edge; their own inset spaces the glyphs.
   // As tall as its buttons from the first frame, which places none until the row has measured.

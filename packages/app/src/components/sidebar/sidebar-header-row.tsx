@@ -3,6 +3,7 @@ import { useCallback, useState, type ComponentType, type ReactNode, type Ref } f
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { HEADER_INNER_HEIGHT, HEADER_INNER_HEIGHT_MOBILE } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { Shortcut } from "@/components/ui/shortcut";
 import { density, densityIconBox } from "@/styles/density";
@@ -70,6 +71,7 @@ export function SidebarHeaderRow({
   return (
     <View ref={rowRef} collapsable={false} style={getContainerStyle(variant)}>
       <View
+        dataSet={isWeb ? ROW_MOTION_DATASET : undefined}
         style={[styles.row, isHighlighted && styles.rowHighlighted, isPressed && styles.rowPressed]}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
@@ -116,6 +118,7 @@ export function SidebarHeaderRow({
 }
 
 const SELECTED_STATE = { selected: true } as const;
+const ROW_MOTION_DATASET = { paseoControl: "row" } as const;
 
 const styles = StyleSheet.create((theme) => ({
   container: {
@@ -130,7 +133,7 @@ const styles = StyleSheet.create((theme) => ({
     userSelect: "none",
   },
   containerCompact: {
-    paddingHorizontal: theme.spacing[2],
+    paddingHorizontal: 10,
     justifyContent: "center",
     userSelect: "none",
   },
@@ -145,7 +148,14 @@ const styles = StyleSheet.create((theme) => ({
     // Same row geometry as the settings sidebar items. Shorter than the header
     // strip so the hover highlight clears the strip's bottom separator.
     minHeight: density.tightRowHeight,
-    borderRadius: theme.borderRadius.lg,
+    borderRadius: 10,
+    ...(isWeb
+      ? {
+          transitionProperty: "background-color, transform",
+          transitionDuration: "160ms",
+          transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+        }
+      : {}),
   },
   rowHighlighted: {
     backgroundColor: theme.colors.surfaceSidebarHover,

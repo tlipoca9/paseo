@@ -267,64 +267,114 @@ const lightTerminalAnsi = {
   brightWhite: "#fafafa",
 } as const;
 
-export function buildLightSemanticColors(tint: LightThemeConfig) {
-  const sidebarStates = deriveSurfaceStates(tint.surfaceSidebar, tint.foreground, "light");
+interface SharedSemanticInput {
+  mode: "light" | "dark";
+  surface0: string;
+  surface1: string;
+  surface2: string;
+  surface3: string;
+  surface4: string;
+  surfaceCode: string;
+  surfaceSidebar: string;
+  surfaceSidebarHover?: string;
+  surfaceSidebarSelected?: string;
+  foregroundSidebarHover?: string;
+  foregroundSidebarSelected?: string;
+  surfaceWorkspace: string;
+  interactionHighlight: string;
+  foreground: string;
+  foregroundMuted: string;
+  foregroundExtraMuted: string;
+  border: string;
+  borderAccent: string;
+  accent: string;
+  accentBright: string;
+  accentForeground: string;
+  destructive: string;
+  destructiveForeground: string;
+  popover: string;
+  primary: string;
+  primaryForeground: string;
+  ring: string;
+  selectionBackground: string;
+  terminalBlack: string;
+  terminalBrightBlack: string;
+}
+
+function buildSemanticColors(input: SharedSemanticInput) {
+  const sidebarStates = deriveSurfaceStates(input.surfaceSidebar, input.foreground, input.mode);
+  const isLight = input.mode === "light";
   return {
-    surface0: tint.surface0,
-    surface1: tint.surface1,
-    surface2: tint.surface2,
-    surface3: tint.surface3,
-    surface4: tint.surface4,
-    surfaceCode: tint.surfaceCode ?? tint.surface1,
-    surfaceSidebar: tint.surfaceSidebar,
-    surfaceSidebarHover: tint.surfaceSidebarHover ?? sidebarStates.hover,
-    surfaceSidebarSelected: tint.surfaceSidebarSelected ?? sidebarStates.selected,
-    foregroundSidebarHover: tint.foregroundSidebarHover ?? tint.foregroundExtraMuted,
-    foregroundSidebarSelected: tint.foregroundSidebarSelected ?? tint.foregroundExtraMuted,
-    treeGuide: deriveTreeGuide(tint.surfaceSidebar, tint.foreground, "light"),
-    surfaceWorkspace: tint.surface0,
-    interactionHighlight: "rgba(0, 0, 0, 0.06)",
+    surface0: input.surface0,
+    surface1: input.surface1,
+    surface2: input.surface2,
+    surface3: input.surface3,
+    surface4: input.surface4,
+    surfaceCode: input.surfaceCode,
+    surfaceSidebar: input.surfaceSidebar,
+    surfaceSidebarHover: input.surfaceSidebarHover ?? sidebarStates.hover,
+    surfaceSidebarSelected: input.surfaceSidebarSelected ?? sidebarStates.selected,
+    foregroundSidebarHover: input.foregroundSidebarHover ?? input.foregroundExtraMuted,
+    foregroundSidebarSelected: input.foregroundSidebarSelected ?? input.foregroundExtraMuted,
+    treeGuide: deriveTreeGuide(input.surfaceSidebar, input.foreground, input.mode),
+    surfaceWorkspace: input.surfaceWorkspace,
+    interactionHighlight: input.interactionHighlight,
 
-    foreground: tint.foreground,
-    foregroundMuted: tint.foregroundMuted,
-    foregroundExtraMuted: tint.foregroundExtraMuted,
+    foreground: input.foreground,
+    foregroundMuted: input.foregroundMuted,
+    foregroundExtraMuted: input.foregroundExtraMuted,
 
-    border: tint.border,
-    borderAccent: tint.borderAccent,
+    border: input.border,
+    borderAccent: input.borderAccent,
 
-    accent: tint.accent,
-    accentBright: tint.accentBright,
-    accentForeground: tint.accentForeground ?? tint.surface0,
+    accent: input.accent,
+    accentBright: input.accentBright,
+    accentForeground: input.accentForeground,
 
-    destructive: tint.destructive,
-    destructiveForeground: tint.surface0,
-    success: tint.accent,
+    destructive: input.destructive,
+    destructiveForeground: input.destructiveForeground,
+    success: input.accent,
 
-    background: tint.surface0,
-    popover: tint.surface0,
-    popoverForeground: tint.foreground,
-    primary: tint.primary,
-    primaryForeground: tint.primaryForeground,
-    mutedForeground: tint.foregroundMuted,
-    ring: tint.ring ?? tint.accent,
+    background: input.surface0,
+    popover: input.popover,
+    popoverForeground: input.foreground,
+    primary: input.primary,
+    primaryForeground: input.primaryForeground,
+    mutedForeground: input.foregroundMuted,
+    ring: input.ring,
 
-    ...lightDiffColors,
-    ...lightStatusColors,
-    ...lightStatusTints,
-    ...lightStatusDotColors,
+    ...(isLight ? lightDiffColors : darkDiffColors),
+    ...(isLight ? lightStatusColors : darkStatusColors),
+    ...(isLight ? lightStatusTints : darkStatusTints),
+    ...(isLight ? lightStatusDotColors : darkStatusDotColors),
 
     terminal: {
-      background: tint.surface0,
-      foreground: tint.foreground,
-      cursor: tint.foreground,
-      cursorAccent: tint.surface0,
-      selectionBackground: "rgba(0, 0, 0, 0.15)",
-      selectionForeground: tint.foreground,
-      black: tint.terminalBlack,
-      ...lightTerminalAnsi,
-      brightBlack: tint.terminalBrightBlack,
+      background: input.surface0,
+      foreground: input.foreground,
+      cursor: input.foreground,
+      cursorAccent: input.surface0,
+      selectionBackground: input.selectionBackground,
+      selectionForeground: input.foreground,
+      black: input.terminalBlack,
+      ...(isLight ? lightTerminalAnsi : darkTerminalAnsi),
+      brightBlack: input.terminalBrightBlack,
     },
   };
+}
+
+export function buildLightSemanticColors(tint: LightThemeConfig) {
+  return buildSemanticColors({
+    ...tint,
+    mode: "light",
+    surfaceCode: tint.surfaceCode ?? tint.surface1,
+    surfaceWorkspace: tint.surface0,
+    interactionHighlight: "rgba(0, 0, 0, 0.06)",
+    accentForeground: tint.accentForeground ?? tint.surface0,
+    destructiveForeground: tint.surface0,
+    popover: tint.surface0,
+    ring: tint.ring ?? tint.accent,
+    selectionBackground: "rgba(0, 0, 0, 0.15)",
+  });
 }
 
 type LightTintTuple = readonly [
@@ -450,65 +500,23 @@ const darkTerminalAnsi = {
 
 export function buildDarkSemanticColors(tint: DarkThemeConfig) {
   const foreground = tint.foreground ?? "#fafafa";
-  const ring = tint.ring ?? tint.accent;
-  const sidebarStates = deriveSurfaceStates(tint.surfaceSidebar, foreground, "dark");
-  return {
-    surface0: tint.surface0,
-    surface1: tint.surface1,
-    surface2: tint.surface2,
-    surface3: tint.surface3,
-    surface4: tint.surface4,
+  return buildSemanticColors({
+    ...tint,
+    mode: "dark",
+    foreground,
     surfaceCode: tint.surfaceCode ?? tint.surfaceSidebar,
-    surfaceSidebar: tint.surfaceSidebar,
-    surfaceSidebarHover: tint.surfaceSidebarHover ?? sidebarStates.hover,
-    surfaceSidebarSelected: tint.surfaceSidebarSelected ?? sidebarStates.selected,
-    foregroundSidebarHover: tint.foregroundSidebarHover ?? tint.foregroundExtraMuted,
-    foregroundSidebarSelected: tint.foregroundSidebarSelected ?? tint.foregroundExtraMuted,
-    treeGuide: deriveTreeGuide(tint.surfaceSidebar, foreground, "dark"),
     surfaceWorkspace: tint.surface1,
     interactionHighlight: "rgba(255, 255, 255, 0.08)",
-
-    foreground,
-    foregroundMuted: tint.foregroundMuted,
-    foregroundExtraMuted: tint.foregroundExtraMuted,
-
-    border: tint.border,
-    borderAccent: tint.borderAccent,
-
-    accent: tint.accent,
-    accentBright: tint.accentBright,
     accentForeground: tint.accentForeground ?? "#ffffff",
-
-    destructive: tint.destructive,
     destructiveForeground: "#ffffff",
-    success: tint.accent,
-
-    // Legacy aliases (for gradual migration)
-    background: tint.surface0,
     popover: tint.surface2,
-    popoverForeground: foreground,
     primary: foreground,
     primaryForeground: tint.surface0,
-    mutedForeground: tint.foregroundMuted,
-    ring,
-
-    ...darkDiffColors,
-    ...darkStatusColors,
-    ...darkStatusTints,
-    ...darkStatusDotColors,
-
-    terminal: {
-      background: tint.surface0,
-      foreground,
-      cursor: foreground,
-      cursorAccent: tint.surface0,
-      selectionBackground: "rgba(255, 255, 255, 0.2)",
-      selectionForeground: foreground,
-      black: tint.terminalBlack ?? tint.surfaceSidebar,
-      ...darkTerminalAnsi,
-      brightBlack: tint.terminalBrightBlack ?? tint.surface3,
-    },
-  };
+    ring: tint.ring ?? tint.accent,
+    selectionBackground: "rgba(255, 255, 255, 0.2)",
+    terminalBlack: tint.terminalBlack ?? tint.surfaceSidebar,
+    terminalBrightBlack: tint.terminalBrightBlack ?? tint.surface3,
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -104,9 +104,10 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: theme.spacing[2],
   },
   title: {
-    color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.normal,
+    color: theme.colors.foregroundExtraMuted,
+    fontSize: 11.5,
+    fontWeight: theme.fontWeight.medium,
+    letterSpacing: 0.35,
   },
   actions: {
     flexDirection: "row",

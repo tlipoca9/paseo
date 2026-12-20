@@ -167,7 +167,27 @@ export interface PluginProviderIconProps {
   color?: string;
 }
 
-export type PluginPanelLocation = "workspace" | "explorer";
+export type PluginPanelLocation = "workspace" | "explorer" | "drawer";
+
+export type PluginActivityTone = "idle" | "running" | "attention" | "danger";
+
+export interface PluginActivityIndicatorContribution<Text extends PluginText = string> {
+  id: string;
+  workspaceId: string;
+  agentId?: string;
+  tone: PluginActivityTone;
+  /** Optional drawer panel id (`<panelId>` or `<pluginId>/<panelId>`) to focus when opened. */
+  panelId?: string;
+  /** Optional accessible label describing the quiet activity indicator. */
+  label?: Text;
+}
+
+export interface PluginActivityIndicatorRegistration<Text extends PluginText = string> {
+  update(
+    patch: Partial<Pick<PluginActivityIndicatorContribution<Text>, "tone" | "panelId" | "label">>,
+  ): void;
+  remove(): void;
+}
 
 export interface PluginOpenPanelOptions {
   location?: PluginPanelLocation;
@@ -268,6 +288,9 @@ export interface PluginClientContext extends PluginCommandCapabilities, PluginCl
   addComposerPill(
     contribution: PluginComposerPillContribution<PluginText>,
   ): PluginButtonRegistration<PluginText>;
+  addActivityIndicator(
+    contribution: PluginActivityIndicatorContribution<PluginText>,
+  ): PluginActivityIndicatorRegistration<PluginText>;
   addAttachmentSource(contribution: PluginAttachmentSourceContribution<PluginText>): PluginCleanup;
   addComposerItem(contribution: PluginComposerItemContribution): PluginCleanup;
   addNewWorkspaceItem(contribution: PluginNewWorkspaceItemContribution): PluginCleanup;

@@ -21,7 +21,7 @@ vi.mock("../client-runtime", () => ({
   }),
 }));
 
-function install(locations: readonly ("workspace" | "explorer")[]) {
+function install(locations: readonly ("workspace" | "explorer" | "drawer")[]) {
   const bundle = `(function() {
     return { default: function(plugin) {
       plugin.addWorkspacePanel({
@@ -72,6 +72,10 @@ describe("plugin workspace panel locations", () => {
     expect(() => resolvePluginPanelOpenLocation(workspaceOnly, "explorer")).toThrow(
       "does not support explorer location",
     );
+    pluginRegistry.removeHost("host-1");
+
+    const drawerEnabled = install(["workspace", "drawer"]).workspacePanels[0]!;
+    expect(resolvePluginPanelOpenLocation(drawerEnabled, "drawer")).toBe("drawer");
     pluginRegistry.removeHost("host-1");
   });
 });
