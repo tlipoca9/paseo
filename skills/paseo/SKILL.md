@@ -1,6 +1,6 @@
 ---
 name: paseo
-description: Paseo reference for managing hosts, projects, workspaces, workspace scripts, agents, schedules, and heartbeats.
+description: Manage Paseo hosts, projects, workspaces, scripts, agents, schedules, heartbeats, and MCP CLI tools.
 ---
 
 Paseo is a remote daemon that manages coding agents, terminals. Control it through MCP tools or the CLI.
@@ -76,9 +76,11 @@ paseo script stop <name> [--cwd <path> | --workspace <workspace-id>]
 
 ## Agents
 
-**`create_agent`** — required: `title`, `provider` (`claude/opus`, `codex/gpt-5.4`, …), `initialPrompt`. Optional: `workspaceId`, `notifyOnFinish`, `settings`, `labels`. Returns `{ agentId, workspaceId, … }`.
+**`create_agent`** — required: `title`, `initialPrompt` (and `provider` outside agent-scoped sessions). Optional: `provider`, `workspaceId`, `notifyOnFinish`, `settings`, `labels`. Returns `{ agentId, workspaceId, … }`.
 
-Initial runtime settings live under `settings`: `modeId`, `thinkingOptionId`, and provider-specific `features`. Agent profiles are the preferred source for these values. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }` when creating the agent.
+In agent-scoped sessions, **omit `provider` by default** so the new agent inherits your exact provider and model, adjusting only `settings.thinkingOptionId` when lighter or deeper reasoning is needed. Only specify another `provider/model` when the user explicitly requests it, and only from a provider's configured allowed-models list (`shownModels`; an empty allowlist denies all non-inherited models).
+
+Initial runtime settings live under `settings`: `modeId`, `thinkingOptionId`, and provider-specific `features`. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }` when creating the agent.
 
 Agent-scoped creation always creates your subagent. On your own host, omit `workspaceId` to use your current workspace. On another host, first list or create a workspace with that `serverId`, then pass its `workspaceId` and the same `serverId` to `create_agent`. Placement never changes parentage.
 
@@ -86,7 +88,7 @@ Detach is an explicit user action in the subagents track, not an agent tool. A c
 
 Agent-scoped `create_agent` defaults `notifyOnFinish` to true. Set it to `false` when you want explicit reporting or no completion callback.
 
-**`update_agent`** — `{ agentId, name?, labels?, settings? }`. Use `settings` for runtime changes on an existing agent: `modeId`, `model`, `thinkingOptionId`, and provider-specific `features`. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }`.
+**`update_agent`** — `{ agentId, name?, labels?, settings? }`. Use `settings` for runtime changes on an existing agent: `modeId`, `thinkingOptionId`, and provider-specific `features`. Subagents cannot switch `model` via `update_agent`; adjust only `thinkingOptionId` when changing reasoning effort. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }`.
 
 **`list_agents`** — filter by `cwd`, `statuses`, `sinceHours`, `includeArchived`; set `includeBackground: true` to include agents in background workspaces.
 
@@ -108,9 +110,11 @@ A steer the agent has not read is lost if its turn stops or is interrupted, alon
 
 ## Agent profiles and provider discovery
 
-**`list_profiles`** — named launch bundles configured by the human. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. Pick a named profile the user requested, or the profile whose notes best match the work.
+By default, inherit your own provider and model by omitting `provider` in `create_agent` and `create_schedule` (adjust only `settings.thinkingOptionId`). Only select another model or profile when the user explicitly asks for one.
 
-There is no `profile` parameter on `create_agent`. Materialize the selected profile into the call:
+**`list_profiles`** — named launch bundles configured by the human (filtered in agent-scoped sessions to profiles matching your inherited model or a provider's allowed-models list). Only pick a profile when the user explicitly requests it or when delegating via a profile-based workflow.
+
+There is no `profile` parameter on `create_agent`. Materialize a selected profile into the call:
 
 - combine `provider` and `model` as the `provider/model` value for `create_agent.provider`
 - copy `modeId` to `settings.modeId`
@@ -119,11 +123,9 @@ There is no `profile` parameter on `create_agent`. Materialize the selected prof
 
 Omit absent values. Do not remember a selected profile or infer drift later; a profile is only launch configuration.
 
-If no profile fits, or no profiles are configured, use the provider discovery tools below rather than guessing. Tell the user when you fall back because no configured profile fits.
-
 **`list_providers`** — compact provider availability and modes.
 
-**`list_models`** — full model list for one provider. Use only when you need model IDs or thinking options; the list can be large.
+**`list_models`** — allowed models for one provider (in agent-scoped sessions, filtered strictly to that provider's configured `shownModels` allowlist; an empty allowlist returns an empty list). Never guess unallowlisted models.
 
 **`inspect_provider`** — compact provider capability and feature inspection. Required: `provider`; pass `cwd` when you are not in an agent-scoped session. Optional: `settings` with draft `model`, `modeId`, `thinkingOptionId`, and `features`.
 
@@ -131,7 +133,7 @@ Only set feature IDs returned by `inspect_provider`. For Codex fast mode, look f
 
 ## Schedules and heartbeats
 
-**`create_schedule`** — starts a new agent on a cron cadence. Required: `prompt`, `cron`, `provider`. Optional: `timezone`, `name`, `cwd`, `archiveOnFinish`, `maxRuns`, `expiresIn`. Use when the recurring work should live in fresh agents. Runs archive their workspace when they end; pass `archiveOnFinish: false` when someone reads or answers the run afterward.
+**`create_schedule`** — starts a new agent on a cron cadence. Required: `prompt`, `cron` (and `provider` outside agent-scoped sessions). Optional: `provider` (omit in agent-scoped sessions to inherit your exact provider and model), `timezone`, `name`, `cwd`, `archiveOnFinish`, `maxRuns`, `expiresIn`. Use when the recurring work should live in fresh agents. Runs archive their workspace when they end; pass `archiveOnFinish: false` when someone reads or answers the run afterward.
 
 **`create_heartbeat`** — sends you a prompt on a cron cadence. Required: `prompt`, `cron`. Optional: `timezone`, `name`, `maxRuns`, `expiresIn`. Use for reminders, PR/build babysitting, and status checks that should return to this conversation.
 
@@ -153,14 +155,37 @@ The CLI and tools use the same ownership semantics even where their syntax diffe
 paseo workspace create --isolation worktree --mode branch-off --new-branch fix-x --base origin/main
 paseo workspace create --isolation worktree --mode checkout-branch --branch existing-work
 paseo workspace create --isolation worktree --mode checkout-pr --pr-number 42
-paseo run --provider codex/gpt-5.4 --mode full-access --workspace <workspace-id> "<prompt>"
-paseo run --provider codex/gpt-5.4 --mode full-access --new-workspace worktree --worktree-mode branch-off --new-branch fix-x --base origin/main "<prompt>"
+paseo run --provider <provider>/<model> --mode full-access --workspace <workspace-id> "<prompt>"
+paseo run --provider <provider>/<model> --mode full-access --new-workspace worktree --worktree-mode branch-off --new-branch fix-x --base origin/main "<prompt>"
 paseo send <agent-id> "<follow-up>"
 paseo send <agent-id> --behavior steer "<follow-up that cannot wait>"
 paseo ls
 paseo schedule create --cron "*/15 * * * *" "ping main build"
 paseo heartbeat create --cron "*/15 * * * *" "check the build"
 ```
+
+## Calling Paseo MCP tools from the CLI
+
+Use `paseo mcp` to list, inspect, or invoke any Paseo MCP tool (built-in tools such as `browser_*`, `list_agents`, and plugin tools such as `present_artifact`, `bg_run`, `bg_status`, `om_recall`) from shell commands and Unix pipelines:
+
+```bash
+# Auto-detects the current agent via PASEO_AGENT_ID (including shell and bg_run)
+paseo mcp ls
+paseo mcp ls --group plugin
+paseo mcp inspect present_artifact
+
+# Default output prints raw tool text to stdout (exit 1 on tool error); add --json for the structured envelope
+paseo mcp call list_agents --json
+paseo mcp call bg_status --json
+
+# Pipe raw text or command output into another tool via --stdin-field (or pipe a JSON object directly on stdin)
+git status --short \
+  | paseo mcp call present_artifact --arg title="Git status" --arg kind=markdown --stdin-field content
+```
+
+- Inside a Paseo agent shell, `PASEO_AGENT_ID` is resolved automatically, so agent-scoped and plugin tools work without passing `--agent`.
+- Outside an agent shell, pass `--agent <id-or-prefix>` to target a live agent's plugin tools, or `--no-agent` to restrict to top-level tools.
+- Tool names accept either bare names (`present_artifact`, `browser_list_tabs`) or prefixed names (`mcp__paseo__present_artifact`).
 
 Discover with `paseo --help` and `paseo <cmd> --help`.
 

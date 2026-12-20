@@ -1,6 +1,6 @@
 ---
 name: paseo-committee
-description: Form a committee of two high-reasoning agents to step back, do root cause analysis, and produce a plan. Use when stuck, looping, tunnel-visioning, or facing a hard planning problem.
+description: Spawn two high-reasoning agents to step back, diagnose root causes, and draft a plan.
 user-invocable: true
 ---
 
@@ -12,18 +12,13 @@ Use the user's request and current conversation as input, including any argument
 
 ## Prerequisites
 
-Read the **paseo** skill. Call `list_profiles` before choosing committee members. Do not create committee agents until you have read the configured profiles and their `notes`.
-
-Contrast is the point of a committee, so pick profiles from different provider families when possible. Materialize each profile into `create_agent`.
+Read the **paseo** skill.
 
 ## Composition
 
-Two members with different reasoning styles, selected from configured Agent profiles:
+By default, **inherit your exact provider and model** by omitting `provider` in `create_agent` (you may vary `settings.thinkingOptionId` or framing prompts for independent perspectives).
 
-- one whose notes fit planning, research, or root-cause analysis
-- one contrasting high-reasoning profile from another provider family
-
-If the user names profiles, use those. If fewer than two suitable profiles are configured, use Paseo's provider discovery fallback for the missing member and tell the user. Override the selection only when the user explicitly asks for different members.
+Only use different profiles or models when the user explicitly names them — call `list_profiles` / `list_models` and use only models explicitly allowed by the host's configured allowlist (`shownModels`; an empty allowlist denies all non-inherited models). Never choose an arbitrary model on your own.
 
 ## Hard rules
 

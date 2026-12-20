@@ -1,6 +1,6 @@
 ---
 name: paseo-advisor
-description: Spin up a single agent as an advisor — second opinion on the current task. Use when the user says "advisor", "second opinion", "what does X think", or wants an outside take without delegating the work itself.
+description: Spawn a single advisor agent for a second opinion without delegating execution.
 user-invocable: true
 argument-hint: "[--profile <name>] <question or topic>"
 ---
@@ -17,11 +17,9 @@ Read the **paseo** skill. Call `list_profiles` before choosing the advisor. Do n
 
 ## Picking the advisor
 
-1. **User named a profile** (`--profile UI Work`) → select it by name.
-2. **Otherwise** choose the profile whose `notes` best fit the question. Match the actual work: design and approach, audit and review, or research and root-cause analysis.
-3. **Contrast helps.** When several profiles fit, prefer a different provider family from your own so the second opinion is genuinely fresh.
-
-Materialize the selected profile into `create_agent` as described by the **paseo** skill. If no profile fits, use Paseo's provider discovery fallback.
+1. **Default — inherit your exact provider and model**: omit `provider` in `create_agent` (adjust only `settings.thinkingOptionId` if needed) so you never switch to an unapproved model behind the user's back.
+2. **User named a profile** (`--profile UI Work`) → call `list_profiles` and materialize that profile only if it is allowed by the host's model policy.
+3. Never pick an unlisted or arbitrary model on your own. If a requested profile is disallowed, tell the user instead of falling back to an unrelated model.
 
 ## The briefing
 
