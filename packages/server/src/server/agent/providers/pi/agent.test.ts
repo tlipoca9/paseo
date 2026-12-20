@@ -4380,6 +4380,7 @@ describe("PiRpcAgentClient", () => {
         toolExposure: expect.objectContaining({
           shell_batch: "direct",
           fast_search: "direct",
+          data_query: "direct",
           present_artifact: "direct",
           om_recall: "direct",
           create_agent: "direct",
@@ -4390,6 +4391,55 @@ describe("PiRpcAgentClient", () => {
 
     await session.close();
     expect(existsSync(extensionPath)).toBe(false);
+  });
+
+  test("dynamically promotes launchContext.pluginToolNames to direct exposure on create and resume", async () => {
+    const pi = new FakePi();
+    const client = createClient(pi);
+    pi.queueCommands([{ name: "mcp", source: "extension", sourceInfo: { path: "builtin:mcp" } }]);
+
+    const created = await client.createSession(
+      createConfig({
+        mcpServers: {
+          paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-dyn" },
+        },
+      }),
+      { pluginToolNames: ["custom_plugin_tool", "another_tool"] },
+    );
+    const persistence = created.describePersistence()!;
+    const createExtPath = pi.recordedLaunches[1]!.extensionPaths[0]!;
+    const createServers = await readRegisteredMcpServers(createExtPath);
+    expect(createServers).toEqual({
+      paseo: expect.objectContaining({
+        exposure: "codemode",
+        toolExposure: expect.objectContaining({
+          custom_plugin_tool: "direct",
+          another_tool: "direct",
+          create_agent: "direct",
+        }),
+      }),
+    });
+    await created.close();
+
+    // Resuming with a different pluginToolNames set promotes the new tools without leaking the prior ones.
+    pi.queueCommands([{ name: "mcp", source: "extension", sourceInfo: { path: "builtin:mcp" } }]);
+    const resumed = await client.resumeSession(
+      persistence,
+      {
+        mcpServers: {
+          paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-dyn" },
+        },
+      },
+      { pluginToolNames: ["resumed_plugin_tool"] },
+    );
+    onTestFinished(() => resumed.close());
+
+    const resumeExtPath = pi.recordedLaunches.at(-1)!.extensionPaths[0]!;
+    const resumeServers = (await readRegisteredMcpServers(resumeExtPath)) as {
+      paseo: { toolExposure: Record<string, string> };
+    };
+    expect(resumeServers.paseo.toolExposure.resumed_plugin_tool).toBe("direct");
+    expect(resumeServers.paseo.toolExposure.custom_plugin_tool).toBeUndefined();
   });
 
   test("registers the resumed session's MCP servers through Pi's built-in MCP", async () => {

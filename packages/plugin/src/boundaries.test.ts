@@ -578,13 +578,21 @@ describe("lifecycle hook SDK types", () => {
         server.addHook("workspace.create.before", async () => {});
         server.addHook("agent.open.before", async () => {});
         server.addHook("agent.open.before", async ({ request }) => {
-          const { metadata, ...withoutMetadata } = request;
+          const { metadata, model, ...withoutMetadata } = request;
+          void model;
+          // @ts-expect-error The agent's model is read-only.
+          request.model = "other-model";
           return withoutMetadata;
         });
         server.addHook("agent.create.before", async ({ request }) => {
           const workspace: string | null = request.workspaceId;
+          const labels: Readonly<Record<string, string>> | undefined = request.labels;
+          void workspace;
+          void labels;
           // @ts-expect-error The agent's workspace is read-only.
           request.workspaceId = "wks_other";
+          // @ts-expect-error The agent's labels are read-only.
+          request.labels = {};
         });
         // Results built before workspaceId existed still typecheck; the daemon keeps the id.
         server.addHook("agent.create.before", async ({ request }) => ({ config: request.config, env: request.env }));

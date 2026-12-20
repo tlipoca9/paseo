@@ -132,6 +132,8 @@ export interface PluginSessionOpenRequest {
   agentId: string;
   workspaceId: string | null;
   provider: string;
+  /** Resolved model configured for this session, or `null` when none is specified. */
+  readonly model?: string | null;
   cwd: string;
   reason: "create" | "resume" | "refresh" | "import";
   purpose: "interactive" | "history";
@@ -264,6 +266,8 @@ export interface PluginHookRequests {
     metadata?: Record<string, JsonValue>;
     /** The workspace the agent is created in, which `config.cwd` alone does not identify. */
     readonly workspaceId: string | null;
+    /** Labels attached to the new agent (for example `paseo.parent-agent-id` on subagents). */
+    readonly labels?: Readonly<Record<string, string>>;
   };
   "agent.open.before": PluginSessionOpenRequest;
   "agent.handoff.before": PluginAgentHandoffRequest;
@@ -278,12 +282,14 @@ type PluginHookRequestResults = Omit<
   "agent.open.before" | "agent.create.before"
 > & {
   // Read-only fields added after the first SDK stay optional in a result; omitted means unchanged.
-  "agent.open.before": Omit<PluginSessionOpenRequest, "metadata" | "background"> & {
+  "agent.open.before": Omit<PluginSessionOpenRequest, "metadata" | "background" | "model"> & {
     readonly background?: boolean;
+    readonly model?: string | null;
     metadata?: Readonly<Record<string, JsonValue>>;
   };
-  "agent.create.before": Omit<PluginHookRequests["agent.create.before"], "workspaceId"> & {
+  "agent.create.before": Omit<PluginHookRequests["agent.create.before"], "workspaceId" | "labels"> & {
     readonly workspaceId?: string | null;
+    readonly labels?: Readonly<Record<string, string>>;
   };
 };
 

@@ -28,7 +28,12 @@ import {
   type TimelineSubscription,
 } from "./connection/index.js";
 import { CreationClient } from "./creation/index.js";
-import type { CreationSnapshot, QueuedAgentMessagePayload } from "@getpaseo/protocol/messages";
+import type {
+  CreationSnapshot,
+  McpToolsCallPayload,
+  McpToolsListPayload,
+  QueuedAgentMessagePayload,
+} from "@getpaseo/protocol/messages";
 import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
 import {
   type CollectionState,
@@ -7465,6 +7470,52 @@ export class DaemonClientCore {
       responseType: "plugin.list.response",
     });
     return payload.plugins;
+  }
+
+  async listMcpTools(options?: {
+    callerAgentId?: string;
+    group?: string;
+    query?: string;
+    names?: string[];
+    includeSchemas?: boolean;
+  }): Promise<McpToolsListPayload> {
+    const requestId = this.createRequestId();
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: {
+        type: "mcp.tools.list.request",
+        requestId,
+        ...(options?.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        ...(options?.group ? { group: options.group } : {}),
+        ...(options?.query ? { query: options.query } : {}),
+        ...(options?.names && options.names.length > 0 ? { names: options.names } : {}),
+        ...(options?.includeSchemas !== undefined
+          ? { includeSchemas: options.includeSchemas }
+          : {}),
+      },
+      responseType: "mcp.tools.list.response",
+    });
+  }
+
+  async callMcpTool(options: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    callerAgentId?: string;
+    timeoutMs?: number;
+  }): Promise<McpToolsCallPayload> {
+    const requestId = this.createRequestId();
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: {
+        type: "mcp.tools.call.request",
+        requestId,
+        name: options.name,
+        ...(options.arguments ? { arguments: options.arguments } : {}),
+        ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+      },
+      responseType: "mcp.tools.call.response",
+      timeout: options.timeoutMs ?? 120_000,
+    });
   }
 
   async getPluginLogs(pluginId: string): Promise<PluginLogEntry[]> {

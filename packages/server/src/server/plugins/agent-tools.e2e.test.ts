@@ -174,6 +174,7 @@ test("session hooks attach tools only to matching agents over MCP, with validate
       labels: { x: "y" },
       reason: "create",
     });
+    expect(h.launches.at(-1)!.context!.pluginToolNames).toEqual(["plugin_echo"]);
     const mcpA = await h.mcp();
     const listed = (await mcpA.listTools()).tools.find((tool) => tool.name === "plugin_echo");
     expect(listed).toMatchObject({
@@ -185,6 +186,7 @@ test("session hooks attach tools only to matching agents over MCP, with validate
       },
     });
     const b = await h.create();
+    expect(h.launches.at(-1)!.context!.pluginToolNames).toBeUndefined();
     const mcpB = await h.mcp();
     expect((await mcpB.listTools()).tools.map((tool) => tool.name)).not.toContain("plugin_echo");
     const invalid = await mcpA.callTool({ name: "plugin_echo", arguments: { text: "" } });
@@ -357,6 +359,7 @@ test.each([false, true])(
     try {
       await h.create({ x: "y" });
       expect(h.launches.at(-1)!.context!.paseoTools).toBeUndefined();
+      expect(h.launches.at(-1)!.context!.pluginToolNames).toBeUndefined();
       expect(h.launches.at(-1)!.config.mcpServers?.paseo).toBeUndefined();
     } finally {
       await h.close();
@@ -370,6 +373,7 @@ test("disabledTools filters plugin tool names", async () => {
   try {
     await h.create({ x: "y" });
     expect(h.launches.at(-1)!.context!.paseoTools!.getTool("plugin_echo")).toBeUndefined();
+    expect(h.launches.at(-1)!.context!.pluginToolNames).toBeUndefined();
   } finally {
     await h.close();
   }
@@ -1866,6 +1870,63 @@ test("session-open MCP configs are validated before a provider launches", async 
   try {
     await expect(h.create()).rejects.toThrow(/Plugin tools-test.*agent.open.before/s);
     expect(h.launches).toHaveLength(0);
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+
+test("daemon RPC mcp.tools.list and mcp.tools.call expose built-in and plugin tools with validation", async () => {
+  const h = await setup();
+  try {
+    const a = await h.create({ x: "y" });
+
+    const topLevel = await h.client.listMcpTools({ group: "plugin" });
+    expect(topLevel.error).toBeUndefined();
+    expect(topLevel.tools.map((t) => t.name)).not.toContain("plugin_echo");
+
+    const agentScoped = await h.client.listMcpTools({
+      callerAgentId: a.id,
+      group: "plugin",
+      includeSchemas: true,
+    });
+    expect(agentScoped.error).toBeUndefined();
+    const echoTool = agentScoped.tools.find((t) => t.name === "plugin_echo");
+    expect(echoTool).toMatchObject({
+      name: "plugin_echo",
+      group: "plugin",
+      scope: "agent",
+      inputSchema: {
+        type: "object",
+        required: ["text"],
+      },
+    });
+
+    const callRes = await h.client.callMcpTool({
+      callerAgentId: a.id,
+      name: "mcp__paseo__plugin_echo",
+      arguments: { text: "via-rpc" },
+    });
+    expect(callRes.isError).not.toBe(true);
+    expect(callRes.tool).toBe("plugin_echo");
+    expect(JSON.parse(String(callRes.content[0]?.text ?? "{}"))).toMatchObject({
+      agent: { id: a.id },
+      input: { text: "via-rpc" },
+    });
+
+    const badArgs = await h.client.callMcpTool({
+      callerAgentId: a.id,
+      name: "plugin_echo",
+      arguments: { text: "" },
+    });
+    expect(badArgs.isError).toBe(true);
+    expect(String(badArgs.content[0]?.text ?? "")).toContain("Expected inputSchema:");
+
+    const builtIn = await h.client.callMcpTool({
+      name: "list_agents",
+      arguments: {},
+    });
+    expect(builtIn.isError).not.toBe(true);
+    expect(builtIn.tool).toBe("list_agents");
   } finally {
     await h.close();
   }

@@ -777,6 +777,12 @@ export interface AgentLaunchContext {
    * AgentSessionConfig; providers may adapt it to their native tool surface.
    */
   paseoTools?: PaseoToolCatalog;
+  /**
+   * Runtime-only names of enabled plugin-contributed agent tools attached for
+   * this launch (never persisted). Providers that expose Paseo MCP tools via
+   * per-tool exposure rules can promote them directly.
+   */
+  pluginToolNames?: readonly string[];
   /** True while Paseo voice mode is active for this session launch (never persisted). */
   voiceToolsEnabled?: boolean;
 }

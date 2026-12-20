@@ -170,7 +170,11 @@ import {
 } from "./agent-extensions.js";
 import { resolveCreateAgentTitles } from "./create-agent-title.js";
 import type { PaseoToolCatalogFactory } from "./tools/types.js";
-import { isPaseoToolPolicyEnabled, resolveEffectivePaseoToolPolicy } from "./paseo-tool-policy.js";
+import {
+  isPaseoToolEnabled,
+  isPaseoToolPolicyEnabled,
+  resolveEffectivePaseoToolPolicy,
+} from "./paseo-tool-policy.js";
 import {
   ProviderSubagentStore,
   type ProviderSubagentDescriptor,
@@ -1797,6 +1801,29 @@ export class AgentManager {
   }
 
   /**
+   * Builds the effective Paseo MCP tool catalog (including refreshed plugin tools when
+   * `callerAgentId` is provided) for daemon RPC and CLI invocations.
+   */
+  async getToolCatalog(options?: { callerAgentId?: string }) {
+    if (!this.paseoToolCatalogFactory) {
+      throw new Error("Paseo tool catalog is unavailable");
+    }
+    const callerAgentId = options?.callerAgentId?.trim() || undefined;
+    if (callerAgentId) {
+      const agent = this.getAgent(callerAgentId);
+      if (!agent || agent.lifecycle === "closed") {
+        throw new Error(`Agent is not live: ${callerAgentId}`);
+      }
+      await this.refreshPluginTools(callerAgentId);
+      return await this.paseoToolCatalogFactory({
+        callerAgentId,
+        paseoToolPolicy: this.getPaseoToolPolicy(callerAgentId),
+      });
+    }
+    return await this.paseoToolCatalogFactory({});
+  }
+
+  /**
    * Paseo's own tool names for the agent, including the ones its provider disables. The catalog also lists the
    * agent's plugin tools; the plugin session owner settles those names between plugins itself.
    */
@@ -2680,6 +2707,7 @@ export class AgentManager {
         env: options.env,
         metadata: options.metadata ?? {},
         workspaceId: options.workspaceId ?? null,
+        labels: options.labels ?? {},
       });
       // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. A plugin written
       // against the previous SDK edits `config.featureValues`.
@@ -2715,6 +2743,7 @@ export class AgentManager {
         reason: "create",
         purpose: "interactive",
         workspaceId: options.workspaceId ?? null,
+        model: storedConfig.model ?? null,
         title: options.initialTitle ?? storedConfig.title ?? null,
         background: options.background,
         labels: options.labels ?? {},
@@ -2845,6 +2874,7 @@ export class AgentManager {
         reason: "resume",
         purpose,
         workspaceId,
+        model: storedConfig.model ?? null,
         title: record?.title ?? mergedConfig.title ?? null,
         background: options?.background,
         ...agentEntityData(record ?? options),
@@ -3012,6 +3042,7 @@ export class AgentManager {
         reason: "import",
         purpose: "interactive",
         workspaceId: input.workspaceId,
+        model: storedConfig.model ?? null,
         labels: input.labels ?? {},
         approveProjectResources: true,
       },
@@ -3658,6 +3689,7 @@ export class AgentManager {
           reason: "create",
           purpose: "interactive",
           workspaceId: source.workspaceId ?? null,
+          model: storedConfig.model ?? null,
           title: source.persistedTitle,
           background: source.background,
           labels: source.labels,
@@ -3880,6 +3912,7 @@ export class AgentManager {
         reason: "refresh",
         purpose: "interactive",
         workspaceId: existing.workspaceId,
+        model: storedConfig.model ?? null,
         title: await this.resolveInitialPersistedTitle(agentId, existing.config, null),
         background: existing.background,
         labels: existing.labels,
@@ -8181,6 +8214,7 @@ export class AgentManager {
         reason: "refresh",
         purpose: "interactive",
         workspaceId: agent.workspaceId,
+        model: storedConfig.model ?? null,
         title: await this.resolveInitialPersistedTitle(agent.id, agent.config, null),
         background: agent.background,
         labels: agent.labels,
@@ -9772,6 +9806,7 @@ export class AgentManager {
       reason: PluginSessionOpenRequest["reason"];
       purpose: PluginSessionOpenRequest["purpose"];
       workspaceId?: string | null;
+      model?: string | null;
       title?: string | null;
       background?: boolean;
       labels?: Record<string, string>;
@@ -9788,6 +9823,7 @@ export class AgentManager {
       const request = {
         agentId,
         provider: client.provider,
+        model: opening?.model ?? null,
         cwd,
         workspaceId: opening?.workspaceId ?? null,
         reason: opening?.reason ?? "resume",
@@ -9861,10 +9897,16 @@ export class AgentManager {
     const generalEnabled = this.paseoToolsEnabled && isPaseoToolPolicyEnabled(paseoToolPolicy);
     const useNativeTools =
       (generalEnabled || voiceActive) && client.capabilities.supportsNativePaseoTools;
-    if (
-      this.paseoToolCatalogFactory &&
-      (useNativeTools || this.getPluginTools(agentId).length > 0)
-    ) {
+    const pluginTools = this.getPluginTools(agentId);
+    if (generalEnabled && pluginTools.length > 0) {
+      const enabledPluginToolNames = pluginTools
+        .filter((tool) => isPaseoToolEnabled(paseoToolPolicy, tool.name))
+        .map((tool) => tool.name);
+      if (enabledPluginToolNames.length > 0) {
+        context.pluginToolNames = enabledPluginToolNames;
+      }
+    }
+    if (this.paseoToolCatalogFactory && (useNativeTools || pluginTools.length > 0)) {
       // Building the catalog checks the plugin tools against Paseo's own names.
       const catalog = await this.paseoToolCatalogFactory({
         callerAgentId: agentId,

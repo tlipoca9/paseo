@@ -313,14 +313,16 @@ interface PiMcpServerConfig {
 }
 
 // Keep Paseo's large MCP surface (70+ tools, including browser/schedule/terminal tools) in
-// codemode by default so schemas stay lean, while exposing high-frequency plugin/orchestration
-// tools directly so Pi waits for Paseo MCP on turn 1 and declares them like native tools.
+// codemode by default so schemas stay lean, while exposing core orchestration tools and all
+// plugin-contributed agent tools directly so Pi waits for Paseo MCP on turn 1 and declares them
+// like native tools. Plugin tools attached at session open are also promoted dynamically from
+// `launchContext.pluginToolNames`.
 const PASEO_BUILTIN_MCP_OPTIONS: Pick<
   PiMcpServerConfig,
   "description" | "exposure" | "toolExposure"
 > = {
   description:
-    "Paseo orchestration, browser automation, workspace/terminal, shell, search, memory, and artifact tools",
+    "Paseo orchestration, browser automation, workspace/terminal, shell, search, data query, memory, and artifact tools",
   exposure: "codemode",
   toolExposure: {
     shell_batch: "direct",
@@ -330,6 +332,7 @@ const PASEO_BUILTIN_MCP_OPTIONS: Pick<
     bg_kill: "direct",
     fast_search: "direct",
     fast_outline: "direct",
+    data_query: "direct",
     present_artifact: "direct",
     om_recall: "direct",
     create_agent: "direct",
@@ -338,6 +341,26 @@ const PASEO_BUILTIN_MCP_OPTIONS: Pick<
     list_agents: "direct",
   },
 };
+
+function resolvePaseoBuiltinMcpOptions(
+  pluginToolNames?: readonly string[],
+): Pick<PiMcpServerConfig, "description" | "exposure" | "toolExposure"> {
+  if (!pluginToolNames || pluginToolNames.length === 0) {
+    return PASEO_BUILTIN_MCP_OPTIONS;
+  }
+  const toolExposure: Record<string, PiMcpExposure> = {
+    ...PASEO_BUILTIN_MCP_OPTIONS.toolExposure,
+  };
+  for (const toolName of pluginToolNames) {
+    if (toolName) {
+      toolExposure[toolName] = "direct";
+    }
+  }
+  return {
+    ...PASEO_BUILTIN_MCP_OPTIONS,
+    toolExposure,
+  };
+}
 
 // Pi's built-in MCP extension takes servers from Paseo's extension; pi-mcp-adapter replaces it
 // and takes them from a --mcp-config file.
@@ -598,6 +621,7 @@ function toPiMcpAdapterConfig(
 
 function toPiBuiltinMcpServers(
   servers: Record<string, McpServerConfig>,
+  pluginToolNames?: readonly string[],
 ): Record<string, PiMcpServerConfig> {
   const piServers: Record<string, PiMcpServerConfig> = {};
   for (const [name, config] of Object.entries(servers)) {
@@ -613,7 +637,9 @@ function toPiBuiltinMcpServers(
     }
     const piConfig = toPiMcpConfig(config);
     piServers[name] =
-      name === "paseo" ? { ...piConfig, ...PASEO_BUILTIN_MCP_OPTIONS } : piConfig;
+      name === "paseo"
+        ? { ...piConfig, ...resolvePaseoBuiltinMcpOptions(pluginToolNames) }
+        : piConfig;
   }
   return piServers;
 }
@@ -2854,6 +2880,7 @@ export class PiRpcAgentClient implements AgentClient {
       { cwd: config.cwd, env: mcpEnv, wrap },
       config.mcpServers,
       runtime,
+      launchContext?.pluginToolNames,
     );
     const mcpConfigFile = mcp?.kind === "adapter" ? mcp.configFile : null;
     const paseoExtension = createPiPaseoExtensionFile({
@@ -2924,6 +2951,7 @@ export class PiRpcAgentClient implements AgentClient {
       { cwd: processCwd, env: mcpEnv, wrap: launchContext?.wrap },
       resumeConfig.config.mcpServers,
       runtime,
+      launchContext?.pluginToolNames,
     );
     const mcpConfigFile = mcp?.kind === "adapter" ? mcp.configFile : null;
     const paseoExtension = createPiPaseoExtensionFile({
@@ -3126,6 +3154,7 @@ export class PiRpcAgentClient implements AgentClient {
     probe: Pick<PiStartSessionInput, "cwd" | "env" | "wrap">,
     servers: Record<string, McpServerConfig> | undefined,
     runtime: PiRuntime,
+    pluginToolNames?: readonly string[],
   ): Promise<PiMcpInjection | null> {
     if (!servers || Object.keys(servers).length === 0) {
       return null;
@@ -3133,7 +3162,7 @@ export class PiRpcAgentClient implements AgentClient {
     const { env } = probe;
     const mcpSupport = await this.detectMcpSupport(probe, runtime);
     if (mcpSupport === "builtin") {
-      return { kind: "builtin", servers: toPiBuiltinMcpServers(servers) };
+      return { kind: "builtin", servers: toPiBuiltinMcpServers(servers, pluginToolNames) };
     }
     if (mcpSupport === "adapter") {
       return {

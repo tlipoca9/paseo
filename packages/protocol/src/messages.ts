@@ -1767,6 +1767,34 @@ export const PluginListRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const McpToolInfoSchema = z.object({
+  name: z.string(),
+  title: z.string().optional(),
+  description: z.string(),
+  group: z.string(),
+  scope: z.enum(["agent", "top-level", "both"]),
+  inputSchema: z.record(z.string(), z.unknown()).optional(),
+});
+export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
+
+export const McpToolsListRequestSchema = z.object({
+  type: z.literal("mcp.tools.list.request"),
+  requestId: z.string(),
+  callerAgentId: z.string().min(1).optional(),
+  group: z.string().min(1).optional(),
+  query: z.string().min(1).optional(),
+  names: z.array(z.string().min(1)).optional(),
+  includeSchemas: z.boolean().optional(),
+});
+
+export const McpToolsCallRequestSchema = z.object({
+  type: z.literal("mcp.tools.call.request"),
+  requestId: z.string(),
+  callerAgentId: z.string().min(1).optional(),
+  name: z.string().min(1),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+});
+
 export const PluginLogsGetRequestSchema = z.object({
   type: z.literal("plugin.logs.get.request"),
   requestId: z.string(),
@@ -3943,6 +3971,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DiagnosticsRequestSchema,
   PluginCatalogGetRequestSchema,
   PluginListRequestSchema,
+  McpToolsListRequestSchema,
+  McpToolsCallRequestSchema,
   PluginLogsGetRequestSchema,
   PluginDirectoryInstallRequestSchema,
   PluginDirectoryInspectRequestSchema,
@@ -8165,6 +8195,31 @@ export const PluginListResponseSchema = z.object({
   payload: z.object({ requestId: z.string(), plugins: z.array(PluginListItemSchema) }),
 });
 
+export const McpToolsListResponseSchema = z.object({
+  type: z.literal("mcp.tools.list.response"),
+  payload: z.object({
+    requestId: z.string(),
+    callerAgentId: z.string().nullable(),
+    tools: z.array(McpToolInfoSchema),
+    error: z.string().optional(),
+  }),
+});
+export type McpToolsListPayload = z.infer<typeof McpToolsListResponseSchema>["payload"];
+
+export const McpToolsCallResponseSchema = z.object({
+  type: z.literal("mcp.tools.call.response"),
+  payload: z.object({
+    requestId: z.string(),
+    tool: z.string(),
+    callerAgentId: z.string().nullable(),
+    content: z.array(z.record(z.string(), z.unknown())),
+    structuredContent: z.unknown().optional(),
+    isError: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+export type McpToolsCallPayload = z.infer<typeof McpToolsCallResponseSchema>["payload"];
+
 export const PluginLogsGetResponseSchema = z.object({
   type: z.literal("plugin.logs.get.response"),
   payload: z.object({
@@ -8368,6 +8423,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   BrowserAutomationExecuteRequestSchema,
   PluginCatalogGetResponseSchema,
   PluginListResponseSchema,
+  McpToolsListResponseSchema,
+  McpToolsCallResponseSchema,
   PluginLogsGetResponseSchema,
   PluginDirectoryInstallResponseSchema,
   PluginDirectoryInspectResponseSchema,

@@ -124,6 +124,8 @@ import {
   resolveFirstAgentPromptTitle,
 } from "./agent/create-agent-title.js";
 import { respondToAgentPermission } from "./agent/permission-response.js";
+import { serializePaseoToolInputParameters } from "./agent/tools/paseo-tool-serialization.js";
+import { PaseoToolInputError } from "./agent/tools/types.js";
 import type { VoiceCallerContext, VoiceSpeakHandler } from "./voice-types.js";
 import type { ScriptHealthState } from "./script-health-monitor.js";
 import { spawnWorkspaceScript } from "./worktree-bootstrap.js";
@@ -2141,20 +2143,43 @@ export class Session {
       }
     | undefined {
     const focusedAgentId = this.getClientActivity()?.focusedAgentId;
-    if (!focusedAgentId) {
-      return undefined;
+    if (focusedAgentId) {
+      const focused = this.agentManager.getAgent(focusedAgentId);
+      if (focused && focused.cwd === cwd && !focused.config?.internal) {
+        return {
+          provider: focused.provider,
+          model: focused.runtimeInfo?.model ?? focused.config.model ?? null,
+          thinkingOptionId:
+            focused.runtimeInfo?.thinkingOptionId ?? focused.config.thinkingOptionId ?? null,
+        };
+      }
     }
 
-    const agent = this.agentManager.getAgent(focusedAgentId);
-    if (!agent || agent.cwd !== cwd) {
+    if (typeof this.agentManager.listAgents !== "function") {
       return undefined;
     }
-
+    let listed: ReturnType<AgentManager["listAgents"]>;
+    try {
+      listed = this.agentManager.listAgents();
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(listed)) {
+      return undefined;
+    }
+    const matching = listed.filter((agent) => agent.cwd === cwd && !agent.config?.internal);
+    if (matching.length === 0) {
+      return undefined;
+    }
+    const latest = [...matching].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0];
+    if (!latest) {
+      return undefined;
+    }
     return {
-      provider: agent.provider,
-      model: agent.runtimeInfo?.model ?? agent.config.model ?? null,
+      provider: latest.provider,
+      model: latest.runtimeInfo?.model ?? latest.config.model ?? null,
       thinkingOptionId:
-        agent.runtimeInfo?.thinkingOptionId ?? agent.config.thinkingOptionId ?? null,
+        latest.runtimeInfo?.thinkingOptionId ?? latest.config.thinkingOptionId ?? null,
     };
   }
 
@@ -3171,6 +3196,7 @@ export class Session {
       this.dispatchPluginDirectoryMessage(msg) ??
       this.dispatchPluginMessage(msg) ??
       this.dispatchPluginRpcMessage(msg) ??
+      this.dispatchMcpToolsMessage(msg) ??
       this.dispatchHostServiceMessage(msg) ??
       this.dispatchMiscMessage(msg);
     if (promise) await promise;
@@ -3273,6 +3299,184 @@ export class Session {
           });
       default:
         return undefined;
+    }
+  }
+
+  private dispatchMcpToolsMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (msg.type === "mcp.tools.list.request") {
+      return this.handleMcpToolsListRequest(msg);
+    }
+    if (msg.type === "mcp.tools.call.request") {
+      return this.handleMcpToolsCallRequest(msg);
+    }
+    return undefined;
+  }
+
+  private stripMcpToolPrefix(name: string): string {
+    const trimmed = name.trim();
+    if (trimmed.startsWith("mcp__paseo__")) return trimmed.slice("mcp__paseo__".length);
+    if (trimmed.startsWith("mcp_paseo_")) return trimmed.slice("mcp_paseo_".length);
+    if (trimmed.startsWith("paseo.")) return trimmed.slice("paseo.".length);
+    return trimmed;
+  }
+
+  private async handleMcpToolsListRequest(
+    msg: Extract<SessionInboundMessage, { type: "mcp.tools.list.request" }>,
+  ): Promise<void> {
+    const callerAgentId = msg.callerAgentId?.trim() || null;
+    try {
+      const catalog = await this.agentManager.getToolCatalog(
+        callerAgentId ? { callerAgentId } : undefined,
+      );
+      const nameFilter =
+        msg.names && msg.names.length > 0
+          ? new Set(msg.names.flatMap((n) => [n.trim(), this.stripMcpToolPrefix(n)]))
+          : null;
+      const groupFilter = msg.group?.trim().toLowerCase() || null;
+      const queryFilter = msg.query?.trim().toLowerCase() || null;
+      const includeSchemas =
+        msg.includeSchemas ?? Boolean(nameFilter || groupFilter || queryFilter);
+
+      const tools = [...catalog.tools.values()]
+        .filter((tool) => this.allowsPermission(tool.permission))
+        .filter((tool) => !groupFilter || tool.group.toLowerCase() === groupFilter)
+        .filter((tool) => !nameFilter || nameFilter.has(tool.name))
+        .filter(
+          (tool) =>
+            !queryFilter ||
+            tool.name.toLowerCase().includes(queryFilter) ||
+            tool.description.toLowerCase().includes(queryFilter) ||
+            (tool.title?.toLowerCase().includes(queryFilter) ?? false),
+        )
+        .sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name))
+        .map((tool) => ({
+          name: tool.name,
+          ...(tool.title ? { title: tool.title } : {}),
+          description: tool.description,
+          group: tool.group,
+          scope: tool.scope,
+          ...(includeSchemas ? { inputSchema: serializePaseoToolInputParameters(tool) } : {}),
+        }));
+
+      this.emit({
+        type: "mcp.tools.list.response",
+        payload: {
+          requestId: msg.requestId,
+          callerAgentId,
+          tools,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "mcp.tools.list.response",
+        payload: {
+          requestId: msg.requestId,
+          callerAgentId,
+          tools: [],
+          error: getErrorMessage(error),
+        },
+      });
+    }
+  }
+
+  private async handleMcpToolsCallRequest(
+    msg: Extract<SessionInboundMessage, { type: "mcp.tools.call.request" }>,
+  ): Promise<void> {
+    const callerAgentId = msg.callerAgentId?.trim() || null;
+    const requestedName = msg.name.trim();
+    const normalizedName = this.stripMcpToolPrefix(requestedName);
+
+    try {
+      const catalog = await this.agentManager.getToolCatalog(
+        callerAgentId ? { callerAgentId } : undefined,
+      );
+      const target = catalog.getTool(requestedName) ?? catalog.getTool(normalizedName);
+      if (!target) {
+        const scopeHint = callerAgentId
+          ? ""
+          : " (Pass --agent <id> or run inside a Paseo agent shell with PASEO_AGENT_ID for agent-scoped and plugin tools.)";
+        this.emit({
+          type: "mcp.tools.call.response",
+          payload: {
+            requestId: msg.requestId,
+            tool: normalizedName,
+            callerAgentId,
+            isError: true,
+            content: [{ type: "text", text: `Unknown Paseo MCP tool: "${requestedName}".${scopeHint}` }],
+            error: `Unknown Paseo MCP tool: "${requestedName}".${scopeHint}`,
+          },
+        });
+        return;
+      }
+
+      if (!this.allowsPermission(target.permission)) {
+        const denied = `Session is not authorized to call Paseo tool "${target.name}" (requires ${target.permission}).`;
+        this.emit({
+          type: "mcp.tools.call.response",
+          payload: {
+            requestId: msg.requestId,
+            tool: target.name,
+            callerAgentId,
+            isError: true,
+            content: [{ type: "text", text: denied }],
+            error: denied,
+          },
+        });
+        return;
+      }
+
+      const controller = new AbortController();
+      try {
+        const result = await catalog.executeTool(target.name, msg.arguments ?? {}, {
+          signal: controller.signal,
+        });
+        this.emit({
+          type: "mcp.tools.call.response",
+          payload: {
+            requestId: msg.requestId,
+            tool: target.name,
+            callerAgentId,
+            content: result.content,
+            ...(result.structuredContent !== undefined
+              ? { structuredContent: result.structuredContent }
+              : {}),
+            ...(result.isError ? { isError: true } : {}),
+          },
+        });
+      } catch (error) {
+        if (error instanceof PaseoToolInputError) {
+          const text = [
+            `Invalid arguments for Paseo tool "${target.name}": ${error.message}`,
+            `Expected inputSchema: ${JSON.stringify(serializePaseoToolInputParameters(target))}`,
+          ].join("\n\n");
+          this.emit({
+            type: "mcp.tools.call.response",
+            payload: {
+              requestId: msg.requestId,
+              tool: target.name,
+              callerAgentId,
+              isError: true,
+              content: [{ type: "text", text }],
+              error: error.message,
+            },
+          });
+          return;
+        }
+        throw error;
+      }
+    } catch (error) {
+      const message = getErrorMessage(error);
+      this.emit({
+        type: "mcp.tools.call.response",
+        payload: {
+          requestId: msg.requestId,
+          tool: normalizedName,
+          callerAgentId,
+          isError: true,
+          content: [{ type: "text", text: message }],
+          error: message,
+        },
+      });
     }
   }
 
@@ -5572,13 +5776,26 @@ export class Session {
         this.agentManager.getAgent(snapshot.id) ?? liveSnapshot,
       );
       if (resolvedIntent.createdDirectoryWorkspace && hasInitialCreationPrompt(msg)) {
+        const createdSelection = {
+          provider: liveSnapshot.provider,
+          model: liveSnapshot.runtimeInfo?.model ?? resolvedIntent.config.model ?? null,
+          thinkingOptionId:
+            liveSnapshot.runtimeInfo?.thinkingOptionId ??
+            resolvedIntent.config.thinkingOptionId ??
+            null,
+        };
         this.workspaceAutoName.scheduleForDirectory(
           {
             workspaceId: resolvedIntent.intent.workspaceId,
             cwd: resolvedIntent.config.cwd,
             firstAgentContext,
           },
-          { currentSelection: this.getFocusedAgentSelectionForCwd(resolvedIntent.config.cwd) },
+          {
+            currentSelection:
+              createdSelection.provider
+                ? createdSelection
+                : this.getFocusedAgentSelectionForCwd(resolvedIntent.config.cwd),
+          },
         );
       }
       this.createAgentLifecycleDispatch.registerAutoArchiveIfRequested({

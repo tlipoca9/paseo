@@ -281,6 +281,12 @@ const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import("./commands/plugin/index.js")).createPluginCommand(),
   },
   {
+    name: "mcp",
+    args: [],
+    description: "List, inspect, and call Paseo MCP tools from the command line",
+    load: async () => (await import("./commands/mcp/index.js")).createMcpCommand(),
+  },
+  {
     name: "speech",
     args: [],
     description: "Speech commands",

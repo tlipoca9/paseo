@@ -524,7 +524,7 @@ test("agent creation hooks change the provider and environment before the sessio
     acknowledgeClose: true,
     hooks: `
   server.addHook("agent.create.before", async ({ request }) => {
-    console.log(JSON.stringify({ hook: "agent.create.before", workspaceId: request.workspaceId }));
+    console.log(JSON.stringify({ hook: "agent.create.before", workspaceId: request.workspaceId, labels: request.labels }));
     return { ...request, config: { ...request.config, provider: "${PROVIDER_ID}", model: "shutdown-model" }, env: { ...request.env, HOOK_CREATE: "created" } };
   });
   server.addHook("agent.open.before", async ({ request }) => {
@@ -565,6 +565,7 @@ test("agent creation hooks change the provider and environment before the sessio
       cwd: directory,
       workspaceId,
       title: "Hook test",
+      labels: { "paseo.parent-agent-id": "parent-1" },
       systemPrompt: "Saved instructions",
     });
     expect(agent.provider).toBe(PROVIDER_ID);
@@ -584,10 +585,18 @@ test("agent creation hooks change the provider and environment before the sessio
           });
       })
       .toMatchObject([
-        { hook: "agent.create.before", workspaceId },
+        {
+          hook: "agent.create.before",
+          workspaceId,
+          labels: { "paseo.parent-agent-id": "parent-1" },
+        },
         {
           hook: "agent.open.before",
-          request: { agentId: agent.id, env: { HOOK_CREATE: "created" } },
+          request: {
+            agentId: agent.id,
+            model: "shutdown-model",
+            env: { HOOK_CREATE: "created" },
+          },
         },
         {
           hook: "provider.open",

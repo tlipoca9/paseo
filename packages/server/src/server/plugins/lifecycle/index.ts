@@ -107,14 +107,19 @@ const beforeSchemas = {
     env: true,
     metadata: true,
   })
-    // A plugin built before the field may omit it from its result; it can't change it.
-    .extend({ workspaceId: z.string().nullable().optional() })
+    // A plugin built before the fields may omit them from its result; it can't change them.
+    .extend({
+      workspaceId: z.string().nullable().optional(),
+      labels: z.record(z.string(), z.string()).optional(),
+    })
     .strict(),
   "agent.open.before": z
     .object({
       agentId: z.string(),
       workspaceId: z.string().nullable(),
       provider: z.string(),
+      // Optional so a plugin that returns its own object keeps working; omitted means unchanged.
+      model: z.string().nullable().optional(),
       cwd: z.string(),
       reason: z.enum(["create", "resume", "refresh", "import"]),
       purpose: z.enum(["interactive", "history"]),
@@ -366,6 +371,7 @@ function changesSessionOpenTarget(previous: SessionOpenRequest, next: SessionOpe
     previous.agentId !== next.agentId ||
     previous.workspaceId !== next.workspaceId ||
     previous.provider !== next.provider ||
+    (next.model !== undefined && previous.model !== next.model) ||
     previous.cwd !== next.cwd ||
     previous.reason !== next.reason ||
     previous.purpose !== next.purpose ||
@@ -415,6 +421,7 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
     return {
       ...withWrap(result, keepSelectedWrap(name, previous.wrap, next.wrap)),
       background: previous.background,
+      ...(previous.model !== undefined ? { model: previous.model } : {}),
       metadata: previous.metadata,
       ...(next.appendSystemPrompt === undefined && previous.appendSystemPrompt !== undefined
         ? { appendSystemPrompt: previous.appendSystemPrompt }
@@ -430,11 +437,15 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
     if ((next.workspaceId ?? previous.workspaceId ?? null) !== (previous.workspaceId ?? null)) {
       throw new Error("agent.create.before hooks cannot change the workspace");
     }
+    if (next.labels !== undefined && !isDeepStrictEqual(previous.labels ?? {}, next.labels)) {
+      throw new Error("agent.create.before hooks cannot change agent labels");
+    }
     // Omitted means unchanged: the next hook sees what this one was handed.
     return {
       ...result,
       metadata: next.metadata ?? previous.metadata,
       workspaceId: previous.workspaceId ?? null,
+      ...(previous.labels !== undefined ? { labels: previous.labels } : {}),
     };
   }
   if (name === "workspace.create.before") {

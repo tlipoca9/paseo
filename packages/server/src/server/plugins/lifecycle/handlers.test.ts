@@ -589,13 +589,14 @@ test.each(["terminal.create.before", "command.run.before"] as const)(
   },
 );
 
-test("agent creation hooks keep the workspace, including from plugins that omit it", async () => {
+test("agent creation hooks keep the workspace and labels, including from plugins that omit them", async () => {
   const request = {
     config: { provider: "claude", cwd: "/work/a" },
     metadata: { "issues.id": "ENG-1" },
     workspaceId: "wks_a",
+    labels: { "paseo.parent-agent-id": "parent-1" },
   };
-  // A result built before either field existed keeps both.
+  // A result built before these fields existed keeps them.
   await expect(
     validateBeforeResult("agent.create.before", request, { config: request.config }),
   ).resolves.toEqual(request);
@@ -608,6 +609,40 @@ test("agent creation hooks keep the workspace, including from plugins that omit 
   await expect(
     validateBeforeResult("agent.create.before", request, { ...request, workspaceId: "wks_b" }),
   ).rejects.toThrow("agent.create.before hooks cannot change the workspace");
+  await expect(
+    validateBeforeResult("agent.create.before", request, {
+      ...request,
+      labels: { "paseo.parent-agent-id": "other-parent" },
+    }),
+  ).rejects.toThrow("agent.create.before hooks cannot change agent labels");
+});
+
+test("agent open hooks keep model read-only, including from plugins that omit it", async () => {
+  const request = {
+    agentId: "agent-1",
+    workspaceId: "wks_a",
+    provider: "pi",
+    model: "cursor/gemini-4-neon@1m",
+    cwd: "/work/a",
+    reason: "create" as const,
+    purpose: "interactive" as const,
+    title: "Worker",
+    background: false,
+    labels: {},
+    metadata: {},
+    tools: [],
+    env: {},
+    mcpServers: {},
+  };
+  const { model: _omitted, ...withoutModel } = request;
+  await expect(
+    validateBeforeResult("agent.open.before", request, withoutModel),
+  ).resolves.toEqual(request);
+  await expect(
+    validateBeforeResult("agent.open.before", request, { ...request, model: "other-model" }),
+  ).rejects.toThrow(
+    "agent.open.before hooks can only change env, tools, mcpServers, appendSystemPrompt, and wrap",
+  );
 });
 
 test("agent.turn.finish.before validates decisions and stops at the first non-finish decision", async () => {
