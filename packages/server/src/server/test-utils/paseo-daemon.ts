@@ -16,6 +16,7 @@ import { createTestAgentClients } from "./fake-agent-client.js";
 import type { PushNotifications, PushNotificationSender } from "../push/index.js";
 import type { AgentProfile } from "@getpaseo/protocol/messages";
 import type { TailscaleNetwork } from "../listeners.js";
+import { resolveSkillTargets, type SkillTargets } from "../orchestration-skills/index.js";
 
 interface TestPaseoDaemonOptions {
   daemonVersion?: string;
@@ -26,6 +27,7 @@ interface TestPaseoDaemonOptions {
   listen?: string;
   listenPort?: number;
   getTailscaleNetwork?: () => TailscaleNetwork;
+  resolveSkillTargets?: () => SkillTargets;
   logger?: Parameters<typeof createPaseoDaemon>[1];
   mcpEnabled?: boolean;
   mcpDebug?: boolean;
@@ -119,6 +121,8 @@ export async function createTestPaseoDaemon(
     const logger = options.logger ?? pino({ level: "silent" });
     const daemon = await createPaseoDaemon(config, logger, {
       getTailscaleNetwork: options.getTailscaleNetwork,
+      resolveSkillTargets:
+        options.resolveSkillTargets ?? (() => resolveSkillTargets(paseoHomeRoot)),
       builtinPlugins: options.builtinPlugins ?? new BuiltinPluginLoader(undefined, []),
       lazyTerminalWorker: options.lazyTerminalWorker ?? true,
       serverFeatureOverrides: {

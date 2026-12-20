@@ -162,7 +162,11 @@ import {
   resolveDaemonToolsFromMutableConfig,
   type ResolvedDaemonToolsConfig,
 } from "./tools-config.js";
-import { createOrchestrationSkills } from "./orchestration-skills/index.js";
+import {
+  createOrchestrationSkills,
+  resolveSkillTargets,
+  type SkillTargets,
+} from "./orchestration-skills/index.js";
 import {
   resolveReloadableConfig,
   resolveListenAddress,
@@ -485,6 +489,7 @@ export interface PaseoDaemonDependencies {
   builtinPlugins?: BuiltinPluginLoader;
   lazyTerminalWorker?: boolean;
   speechService?: SpeechService;
+  resolveSkillTargets?: () => SkillTargets;
   getTailscaleNetwork?: () => TailscaleNetwork;
   hubRelationshipRemote?: HubRelationshipRemote;
   hubRelationshipClock?: HubRelationshipClock;
@@ -729,7 +734,13 @@ async function assemblePaseoDaemon({
       },
     },
   });
-  const orchestrationSkills = createOrchestrationSkills(daemonConfigStore);
+  const orchestrationSkills = createOrchestrationSkills(
+    daemonConfigStore,
+    dependencies.resolveSkillTargets ??
+      (process.env.VITEST
+        ? () => resolveSkillTargets(path.join(config.paseoHome, ".skills-home"))
+        : undefined),
+  );
   void orchestrationSkills.autoUpdate().catch((error) => {
     logger.error({ err: error }, "Failed to maintain orchestration skills at startup");
   });
