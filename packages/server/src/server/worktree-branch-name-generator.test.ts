@@ -204,7 +204,7 @@ describe("generateBranchNameFromFirstAgentContext", () => {
     expect(firstCall.prompt).toContain("Review flaky checkout");
   });
 
-  test("uses the current selection as the final provider fallback", async () => {
+  test("inherits the current selection first with lowered thinking", async () => {
     const structured = createStructuredGenerator({
       title: "Focused task",
       branch: "focused-branch",
@@ -225,6 +225,12 @@ describe("generateBranchNameFromFirstAgentContext", () => {
                 id: "selected-model",
                 label: "Selected Model",
                 isDefault: true,
+                thinkingOptions: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High" },
+                ],
+                defaultThinkingOptionId: "high",
               },
             ],
           },
@@ -233,7 +239,7 @@ describe("generateBranchNameFromFirstAgentContext", () => {
       currentSelection: {
         provider: "focused-provider",
         model: "selected-model",
-        thinkingOptionId: "medium",
+        thinkingOptionId: "high",
       },
       firstAgentContext: { prompt: "Fix the login flow" },
       logger: createLogger(),
@@ -246,7 +252,7 @@ describe("generateBranchNameFromFirstAgentContext", () => {
       throw new Error("expected structured generation call");
     }
     expect(firstCall.providers).toEqual([
-      { provider: "focused-provider", model: "selected-model", thinkingOptionId: "medium" },
+      { provider: "focused-provider", model: "selected-model", thinkingOptionId: "low" },
     ]);
   });
 

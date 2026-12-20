@@ -5,6 +5,11 @@ import type {
 } from "./agent-sdk-types.js";
 import type { StructuredGenerationProvider } from "./agent-response-loop.js";
 import type { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import {
+  findProviderModelDefinition,
+  resolveAllowedProviderModels,
+  selectLightweightThinkingOptionId,
+} from "./model-allowlist.js";
 
 export interface StructuredGenerationDaemonConfig {
   metadataGeneration?: {
@@ -22,13 +27,13 @@ export interface StructuredGenerationProviderIdentifier {
   thinkingOptionId?: string;
 }
 
+/**
+ * Retained for API compatibility with existing server exports. Automatic mode no
+ * longer scans arbitrary unallowlisted models by substring; it inherits the active
+ * agent first (with lowered thinking) and falls back only to configured `shownModels`.
+ */
 export const DEFAULT_STRUCTURED_GENERATION_PROVIDERS: readonly StructuredGenerationProviderIdentifier[] =
-  [
-    { modelSubstring: "haiku" },
-    { modelSubstring: "gpt-5.4-mini", thinkingOptionId: "low" },
-    { modelSubstring: "minimax-m3" },
-    { modelSubstring: "nemotron-3-super" },
-  ] as const;
+  [] as const;
 
 export interface ResolveStructuredGenerationProvidersOptions {
   cwd: string;
@@ -43,7 +48,10 @@ export interface ResolveStructuredGenerationProvidersOptions {
 
 /**
  * A non-empty configured list means Manual: only those models are tried, in order.
- * An empty list means Automatic: built-in defaults, then the current selection.
+ * An empty list means Automatic:
+ * 1. Inherit the current/main agent's exact provider and model, lowering only thinking.
+ * 2. Fall back strictly to models listed in enabled providers' `shownModels` allowlists
+ *    (an empty or omitted allowlist denies all fallback models for that provider).
  */
 export async function resolveStructuredGenerationProviders(
   options: ResolveStructuredGenerationProvidersOptions,
@@ -72,14 +80,7 @@ export async function resolveStructuredGenerationProviders(
     return dedupeProviders(providers);
   }
 
-  for (const identifier of DEFAULT_STRUCTURED_GENERATION_PROVIDERS) {
-    const resolved = resolveByModelSubstring(modelEntries, identifier);
-    if (resolved) {
-      providers.push(resolved);
-    }
-  }
-
-  const currentSelection = resolveCurrentSelection(
+  const currentSelection = resolveCurrentSelectionForMetadata(
     options.currentSelection,
     modelEntries,
     entriesByProvider,
@@ -88,10 +89,46 @@ export async function resolveStructuredGenerationProviders(
     providers.push(currentSelection);
   }
 
+  const orderedEntries = orderEntriesPreferringProvider(
+    modelEntries,
+    currentSelection?.provider ?? options.currentSelection?.provider ?? null,
+  );
+  for (const entry of orderedEntries) {
+    const allowedModels = resolveAllowedProviderModels(entry);
+    for (const model of allowedModels) {
+      const thinkingOptionId = selectLightweightThinkingOptionId(model);
+      providers.push({
+        provider: entry.provider,
+        model: model.id,
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      });
+    }
+  }
+
   return dedupeProviders(providers);
 }
 
-function resolveCurrentSelection(
+function orderEntriesPreferringProvider(
+  entries: readonly ProviderSnapshotEntry[],
+  preferredProvider: string | null | undefined,
+): ProviderSnapshotEntry[] {
+  const normalized = preferredProvider?.trim();
+  if (!normalized) {
+    return [...entries];
+  }
+  const preferred: ProviderSnapshotEntry[] = [];
+  const rest: ProviderSnapshotEntry[] = [];
+  for (const entry of entries) {
+    if (entry.provider === normalized) {
+      preferred.push(entry);
+    } else {
+      rest.push(entry);
+    }
+  }
+  return [...preferred, ...rest];
+}
+
+function resolveCurrentSelectionForMetadata(
   selection: ResolveStructuredGenerationProvidersOptions["currentSelection"],
   readyEntries: readonly ProviderSnapshotEntry[],
   entriesByProvider: ReadonlyMap<AgentProvider, ProviderSnapshotEntry>,
@@ -105,37 +142,46 @@ function resolveCurrentSelection(
     return null;
   }
 
-  const normalized = resolveConfiguredCandidate(
-    {
-      provider,
-      ...(selection.model ? { model: selection.model } : {}),
-      ...(selection.thinkingOptionId ? { thinkingOptionId: selection.thinkingOptionId } : {}),
-    },
-    readyEntries,
-    entriesByProvider,
-  );
-  if (normalized) {
-    return normalized;
-  }
-
   const explicitModel = selection.model?.trim();
+  const topLevelEntry = entriesByProvider.get(provider);
+
   if (explicitModel) {
+    if (topLevelEntry) {
+      const modelDef = findProviderModelDefinition(topLevelEntry, explicitModel);
+      const thinkingOptionId = selectLightweightThinkingOptionId(modelDef);
+      return {
+        provider,
+        model: modelDef?.id ?? explicitModel,
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      };
+    }
+
+    const nestedMatch = resolveNestedProviderModel(provider, explicitModel, readyEntries);
+    if (nestedMatch) {
+      const thinkingOptionId = selectLightweightThinkingOptionId(nestedMatch.model);
+      return {
+        provider: nestedMatch.provider,
+        model: nestedMatch.model.id,
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      };
+    }
+
+    // Preserve explicit main-agent selection even if its provider snapshot is currently unavailable.
     return {
       provider,
       model: explicitModel,
-      ...(selection.thinkingOptionId ? { thinkingOptionId: selection.thinkingOptionId } : {}),
     };
   }
 
-  const model = selectDefaultModel(entriesByProvider.get(provider)?.models ?? []);
-  if (!model) {
-    return { provider };
+  // Provider-only selection with no explicit model: only pick from that provider's allowlist.
+  const firstAllowed = resolveAllowedProviderModels(topLevelEntry)[0] ?? null;
+  if (!firstAllowed) {
+    return null;
   }
-
-  const thinkingOptionId = resolveThinkingOptionId(model, selection.thinkingOptionId);
+  const thinkingOptionId = selectLightweightThinkingOptionId(firstAllowed);
   return {
     provider,
-    model: model.id,
+    model: firstAllowed.id,
     ...(thinkingOptionId ? { thinkingOptionId } : {}),
   };
 }
@@ -216,33 +262,6 @@ function resolveNestedProviderModel(
       ) {
         return { provider: entry.provider, model };
       }
-    }
-  }
-
-  return null;
-}
-
-function resolveByModelSubstring(
-  entries: readonly ProviderSnapshotEntry[],
-  identifier: StructuredGenerationProviderIdentifier,
-): StructuredGenerationProvider | null {
-  const needle = identifier.modelSubstring.trim().toLowerCase();
-  if (!needle) {
-    return null;
-  }
-
-  for (const entry of entries) {
-    for (const model of entry.models ?? []) {
-      const haystacks = [model.id, model.label].map((value) => value.toLowerCase());
-      if (!haystacks.some((value) => value.includes(needle))) {
-        continue;
-      }
-      const thinkingOptionId = resolveThinkingOptionId(model, identifier.thinkingOptionId);
-      return {
-        provider: entry.provider,
-        model: model.id,
-        ...(thinkingOptionId ? { thinkingOptionId } : {}),
-      };
     }
   }
 

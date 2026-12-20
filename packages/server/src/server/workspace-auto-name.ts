@@ -115,6 +115,7 @@ export class WorkspaceAutoName {
       firstAgentContext: input.firstAgentContext,
       generateBranchNameFromContext: ({ firstAgentContext }) => {
         return this.generateFromContext({
+          workspaceId: input.workspace.workspaceId,
           cwd: input.workspace.cwd,
           firstAgentContext,
           currentSelection: input.currentSelection,
@@ -127,6 +128,7 @@ export class WorkspaceAutoName {
 
     if (!generated) {
       generated = await this.generateFromContext({
+        workspaceId: input.workspace.workspaceId,
         cwd: input.workspace.cwd,
         firstAgentContext: input.firstAgentContext,
         currentSelection: input.currentSelection,
@@ -159,6 +161,7 @@ export class WorkspaceAutoName {
     currentSelection: CurrentSelection;
   }): Promise<void> {
     const generated = await this.generateFromContext({
+      workspaceId: input.workspaceId,
       cwd: input.cwd,
       firstAgentContext: input.firstAgentContext,
       currentSelection: input.currentSelection,
@@ -194,18 +197,61 @@ export class WorkspaceAutoName {
     });
   }
 
+  private resolveSelectionForWorkspace(input: {
+    workspaceId?: string;
+    cwd: string;
+    currentSelection: CurrentSelection;
+  }): CurrentSelection {
+    if (input.currentSelection?.provider) {
+      return input.currentSelection;
+    }
+    if (typeof this.agentManager?.listAgents !== "function") {
+      return undefined;
+    }
+    let listed: ReturnType<AgentManager["listAgents"]>;
+    try {
+      listed = this.agentManager.listAgents();
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(listed)) {
+      return undefined;
+    }
+    const candidates = listed.filter((agent) => !agent.config?.internal);
+    const byWorkspace = input.workspaceId
+      ? candidates.filter((agent) => agent.workspaceId === input.workspaceId)
+      : [];
+    const pool =
+      byWorkspace.length > 0 ? byWorkspace : candidates.filter((agent) => agent.cwd === input.cwd);
+    if (pool.length === 0) {
+      return undefined;
+    }
+    const latest = [...pool].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0];
+    if (!latest) {
+      return undefined;
+    }
+    return {
+      provider: latest.provider,
+      model: latest.runtimeInfo?.model ?? latest.config.model ?? null,
+      thinkingOptionId:
+        latest.runtimeInfo?.thinkingOptionId ?? latest.config.thinkingOptionId ?? null,
+    };
+  }
+
   private generateFromContext(input: {
+    workspaceId?: string;
     cwd: string;
     firstAgentContext: FirstAgentContext;
     currentSelection: CurrentSelection;
   }): Promise<GeneratedWorkspaceName | null> {
+    const resolvedSelection = this.resolveSelectionForWorkspace(input);
     return this.generateWorkspaceName({
       agentManager: this.agentManager,
       cwd: input.cwd,
       workspaceGitService: this.workspaceGitService,
       providerSnapshotManager: this.providerSnapshotManager,
       daemonConfig: this.readDaemonConfig(),
-      currentSelection: input.currentSelection ?? undefined,
+      currentSelection: resolvedSelection ?? undefined,
       firstAgentContext: input.firstAgentContext,
       logger: this.logger,
     });
