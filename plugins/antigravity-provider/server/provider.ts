@@ -9,6 +9,9 @@ import type {
 import { z } from "zod";
 import { mapToolCall } from "./tool-calls.js";
 
+const nativeSession = z.object({
+  data: z.object({ sessionId: z.string().min(1) }),
+});
 const legacySession = z.object({
   version: z.literal(1),
   data: z.object({ conversationId: z.string().min(1) }),
@@ -53,10 +56,13 @@ const antigravity: AcpTransformer = {
   sessionOpen({ persistence, systemPrompt, agentMetadata }) {
     // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
     const saved = legacySession.safeParse(persistence);
+    const isResuming = saved.success || nativeSession.safeParse(persistence).success;
     return {
       sessionId: saved.success ? saved.data.data.conversationId : undefined,
+      // agy persists _meta.antigravity.systemPrompt.append on session/new and appends another
+      // acp_system_prompt entry if passed again on session/load.
       metadata:
-        systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
+        !isResuming && systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
           ? { antigravity: { systemPrompt: { append: systemPrompt } } }
           : undefined,
     };
