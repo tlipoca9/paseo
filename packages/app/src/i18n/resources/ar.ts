@@ -3122,12 +3122,24 @@ export const ar: TranslationResources = {
         options: {
           light: "ضوء",
           dark: "مظلم",
+          warmDark: "داكن دافئ",
+          paperLight: "ورقي فاتح",
+          lumenTwilight: "غسق Lumen",
           zinc: "الزنك",
           midnight: "منتصف الليل",
           claude: "كلود",
           ghostty: "شبحي",
           pureBlack: "أسود خالص",
           auto: "نظام",
+        },
+      },
+      motion: {
+        title: "إحساس الحركة",
+        description: "يتحكم في النوابض والانتقالات وظهور النص التدريجي",
+        options: {
+          calm: "هادئ",
+          lively: "حيوي",
+          reduced: "مخفف",
         },
       },
       detailLevel: {

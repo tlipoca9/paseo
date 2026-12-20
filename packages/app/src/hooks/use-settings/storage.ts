@@ -31,6 +31,7 @@ import {
   THEME_OPTIONS,
   type ThemePreference,
 } from "@/styles/theme";
+import { DEFAULT_MOTION_FEEL, type MotionFeel } from "@/styles/motion";
 import { z } from "zod";
 import { APP_SETTINGS_KEY, LEGACY_SETTINGS_KEY } from "./keys";
 import { migrateAppSettings } from "./migrations";
@@ -77,7 +78,8 @@ export const DEFAULT_CODE_FONT_SIZE = 12; // == FONT_SIZE.code
 export const MIN_CODE_FONT_SIZE = 9;
 export const MAX_CODE_FONT_SIZE = 22; // line-height 1.5×22=33 stays safe
 export const MAX_FONT_FAMILY_LENGTH = 200;
-export { DEFAULT_CONTENT_MAX_WIDTH };
+export { DEFAULT_CONTENT_MAX_WIDTH, DEFAULT_MOTION_FEEL };
+export type { MotionFeel };
 const WIDE_CONTENT_MAX_WIDTH = 1200;
 const legacyContentMaxWidthSchema = clampedNumber(600, 4000);
 const contentWidthPresetSchema = z.enum(["default", "wide", "full"]);
@@ -88,6 +90,7 @@ export interface AppSettings {
   theme: ThemePreference;
   /** Which contributed theme `theme: "plugin"` selects. */
   pluginThemeId: string | null;
+  motionFeel: MotionFeel;
   language: AppLanguage;
   sendBehavior: SendBehavior;
   serviceUrlBehavior: ServiceUrlBehavior;
@@ -152,6 +155,7 @@ export interface Settings extends AppSettings {
 export const DEFAULT_CLIENT_SETTINGS: AppSettings = {
   theme: DEFAULT_THEME_PREFERENCE,
   pluginThemeId: null,
+  motionFeel: DEFAULT_MOTION_FEEL,
   language: "system",
   sendBehavior: "steer",
   serviceUrlBehavior: "ask",
@@ -232,6 +236,7 @@ const StoredAppSettingsSchema = z
   .looseObject({
     theme: ThemePreferenceSchema.catch(DEFAULT_THEME_PREFERENCE),
     pluginThemeId: z.string().nullable().catch(null),
+    motionFeel: z.enum(["calm", "lively", "reduced"]).catch(DEFAULT_MOTION_FEEL),
     language: z
       .enum(["system", "ar", "en", "es", "fr", "ja", "ko", "pt-BR", "ru", "zh-CN"])
       .catch("system"),

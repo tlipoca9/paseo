@@ -3114,12 +3114,24 @@ export const ja: TranslationResources = {
         options: {
           light: "ライト",
           dark: "ダーク",
+          warmDark: "ウォームダーク",
+          paperLight: "ペーパーライト",
+          lumenTwilight: "ルーメントワイライト",
           zinc: "Zinc",
           midnight: "Midnight",
           claude: "Claude",
           ghostty: "Ghostty",
           pureBlack: "ピュアブラック",
           auto: "システム",
+        },
+      },
+      motion: {
+        title: "モーション感触",
+        description: "スプリング、トランジション、ストリーミング表示を調整",
+        options: {
+          calm: "穏やか",
+          lively: "軽快",
+          reduced: "控えめ",
         },
       },
       detailLevel: {

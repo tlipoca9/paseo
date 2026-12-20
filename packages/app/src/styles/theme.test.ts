@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  darkLumenTwilightTheme,
   darkPureBlackTheme,
   darkTheme,
+  darkWarmTheme,
   FONT_SIZE,
   getNextThemePreference,
+  lightPaperTheme,
   lightTheme,
   THEME_OPTIONS,
 } from "./theme";
@@ -30,6 +33,9 @@ describe("Theme catalog", () => {
       "light",
       "dark",
       "auto",
+      "warmDark",
+      "paperLight",
+      "lumenTwilight",
       "zinc",
       "midnight",
       "claude",
@@ -38,6 +44,15 @@ describe("Theme catalog", () => {
     ]);
     expect(getNextThemePreference("dark")).toBe("auto");
     expect(getNextThemePreference("pureBlack")).toBe("light");
+  });
+
+  it("provides dedicated code surfaces and info status tokens for Warm Studio and pure-black themes", () => {
+    expect(darkWarmTheme.colors.surfaceCode).toBe("#161513");
+    expect(lightPaperTheme.colors.surfaceCode).toBe("#f4f1eb");
+    expect(darkLumenTwilightTheme.colors.surfaceCode).toBe("#13151c");
+    expect(darkPureBlackTheme.colors.surfaceCode).not.toBe("#000000");
+    expect(darkWarmTheme.colors.statusInfo).toMatch(/^#/);
+    expect(lightPaperTheme.colors.statusInfo).toMatch(/^#/);
   });
 });
 

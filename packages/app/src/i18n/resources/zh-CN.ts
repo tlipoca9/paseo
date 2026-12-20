@@ -3051,12 +3051,24 @@ export const zhCN: TranslationResources = {
         options: {
           light: "Light",
           dark: "Dark",
+          warmDark: "暖夜",
+          paperLight: "纸白",
+          lumenTwilight: "暮蓝",
           zinc: "Zinc",
           midnight: "Midnight",
           claude: "Claude",
           ghostty: "Ghostty",
           pureBlack: "纯黑",
           auto: "系统",
+        },
+      },
+      motion: {
+        title: "动效手感",
+        description: "控制弹簧过渡、面板开合与流式渐显",
+        options: {
+          calm: "温润",
+          lively: "灵动",
+          reduced: "减弱",
         },
       },
       detailLevel: {

@@ -3240,12 +3240,24 @@ export const en = {
         options: {
           light: "Light",
           dark: "Dark",
+          warmDark: "Warm dark",
+          paperLight: "Paper light",
+          lumenTwilight: "Lumen twilight",
           zinc: "Zinc",
           midnight: "Midnight",
           claude: "Claude",
           ghostty: "Ghostty",
           pureBlack: "Pure black",
           auto: "System",
+        },
+      },
+      motion: {
+        title: "Motion feel",
+        description: "Controls springs, transitions, and streaming reveal",
+        options: {
+          calm: "Calm",
+          lively: "Lively",
+          reduced: "Reduced",
         },
       },
       detailLevel: {

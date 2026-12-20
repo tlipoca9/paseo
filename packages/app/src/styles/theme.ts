@@ -150,6 +150,7 @@ const lightStatusColors = {
   statusSuccess: "#3e704a",
   statusDanger: "#9d433b",
   statusWarning: "#7b5d39",
+  statusInfo: "#255e9c",
   statusMerged: "#7347af",
 };
 
@@ -158,6 +159,7 @@ const darkStatusColors = {
   statusSuccess: "#6cb17b",
   statusDanger: "#d8847b",
   statusWarning: "#c09664",
+  statusInfo: "#8dbdf0",
   statusMerged: "#a890d5",
 };
 
@@ -169,6 +171,7 @@ function statusTints(colors: typeof lightStatusColors, alphaHex: string) {
     statusSuccessTint: `${colors.statusSuccess}${alphaHex}`,
     statusDangerTint: `${colors.statusDanger}${alphaHex}`,
     statusWarningTint: `${colors.statusWarning}${alphaHex}`,
+    statusInfoTint: `${colors.statusInfo}${alphaHex}`,
   };
 }
 
@@ -225,6 +228,7 @@ export interface LightThemeConfig {
   surface2: string;
   surface3: string;
   surface4: string;
+  surfaceCode?: string;
   surfaceSidebar: string;
   surfaceSidebarHover?: string;
   surfaceSidebarSelected?: string;
@@ -271,6 +275,7 @@ export function buildLightSemanticColors(tint: LightThemeConfig) {
     surface2: tint.surface2,
     surface3: tint.surface3,
     surface4: tint.surface4,
+    surfaceCode: tint.surfaceCode ?? tint.surface1,
     surfaceSidebar: tint.surfaceSidebar,
     surfaceSidebarHover: tint.surfaceSidebarHover ?? sidebarStates.hover,
     surfaceSidebarSelected: tint.surfaceSidebarSelected ?? sidebarStates.selected,
@@ -322,27 +327,79 @@ export function buildLightSemanticColors(tint: LightThemeConfig) {
   };
 }
 
-const lightSemanticColors = buildLightSemanticColors({
-  surface0: "#ffffff",
-  surface1: "#fafafa",
-  surface2: "#f4f4f5",
-  surface3: "#e4e4e7",
-  surface4: "#d4d4d8",
-  surfaceSidebar: "#f4f4f5",
-  foreground: "#1a1a1e",
-  foregroundMuted: "#71717a",
-  foregroundExtraMuted: "#a1a1aa",
-  border: "#e4e4e7",
-  borderAccent: "#ececf1",
-  accent: "#20744A",
-  accentBright: "#239956",
-  accentForeground: "#ffffff",
-  primary: "#18181b",
-  primaryForeground: "#fafafa",
-  destructive: "#b04138",
-  terminalBlack: "#1a1a1e",
-  terminalBrightBlack: "#3f3f46",
-});
+type LightTintTuple = readonly [
+  surface0: string,
+  surface1: string,
+  surface2: string,
+  surface3: string,
+  surface4: string,
+  surfaceSidebar: string,
+  foreground: string,
+  foregroundMuted: string,
+  foregroundExtraMuted: string,
+  border: string,
+  borderAccent: string,
+  accent: string,
+  accentBright: string,
+  primary: string,
+  primaryForeground: string,
+  destructive: string,
+  terminalBlack: string,
+  terminalBrightBlack: string,
+];
+
+function lightTint(
+  [
+    surface0,
+    surface1,
+    surface2,
+    surface3,
+    surface4,
+    surfaceSidebar,
+    foreground,
+    foregroundMuted,
+    foregroundExtraMuted,
+    border,
+    borderAccent,
+    accent,
+    accentBright,
+    primary,
+    primaryForeground,
+    destructive,
+    terminalBlack,
+    terminalBrightBlack,
+  ]: LightTintTuple,
+  extras?: Partial<LightThemeConfig>,
+) {
+  return buildLightSemanticColors({
+    surface0,
+    surface1,
+    surface2,
+    surface3,
+    surface4,
+    surfaceSidebar,
+    foreground,
+    foregroundMuted,
+    foregroundExtraMuted,
+    border,
+    borderAccent,
+    accent,
+    accentBright,
+    accentForeground: "#ffffff",
+    primary,
+    primaryForeground,
+    destructive,
+    terminalBlack,
+    terminalBrightBlack,
+    ...extras,
+  });
+}
+
+const lightSemanticColors = lightTint([
+  "#ffffff", "#fafafa", "#f4f4f5", "#e4e4e7", "#d4d4d8", "#f4f4f5",
+  "#1a1a1e", "#71717a", "#a1a1aa", "#e4e4e7", "#ececf1", "#20744A", "#239956",
+  "#18181b", "#fafafa", "#b04138", "#1a1a1e", "#3f3f46",
+]);
 
 // ---------------------------------------------------------------------------
 // Dark theme variant builder
@@ -354,6 +411,7 @@ export interface DarkThemeConfig {
   surface2: string;
   surface3: string;
   surface4: string;
+  surfaceCode?: string;
   surfaceSidebar: string;
   surfaceSidebarHover?: string;
   surfaceSidebarSelected?: string;
@@ -367,8 +425,8 @@ export interface DarkThemeConfig {
   accentBright: string;
   accentForeground?: string;
   destructive: string;
-  terminalBlack: string;
-  terminalBrightBlack: string;
+  terminalBlack?: string;
+  terminalBrightBlack?: string;
   foreground?: string;
   ring?: string;
 }
@@ -400,6 +458,7 @@ export function buildDarkSemanticColors(tint: DarkThemeConfig) {
     surface2: tint.surface2,
     surface3: tint.surface3,
     surface4: tint.surface4,
+    surfaceCode: tint.surfaceCode ?? tint.surfaceSidebar,
     surfaceSidebar: tint.surfaceSidebar,
     surfaceSidebarHover: tint.surfaceSidebarHover ?? sidebarStates.hover,
     surfaceSidebarSelected: tint.surfaceSidebarSelected ?? sidebarStates.selected,
@@ -445,9 +504,9 @@ export function buildDarkSemanticColors(tint: DarkThemeConfig) {
       cursorAccent: tint.surface0,
       selectionBackground: "rgba(255, 255, 255, 0.2)",
       selectionForeground: foreground,
-      black: tint.terminalBlack,
+      black: tint.terminalBlack ?? tint.surfaceSidebar,
       ...darkTerminalAnsi,
-      brightBlack: tint.terminalBrightBlack,
+      brightBlack: tint.terminalBrightBlack ?? tint.surface3,
     },
   };
 }
@@ -456,101 +515,120 @@ export function buildDarkSemanticColors(tint: DarkThemeConfig) {
 // Dark tint definitions
 // ---------------------------------------------------------------------------
 
+// Compact dark palette constructor: keeps every authored theme readable while avoiding
+// repeating 15 unmangled object property names per variant in the desktop entry bundle.
+type DarkTintTuple = readonly [
+  surface0: string,
+  surface1: string,
+  surface2: string,
+  surface3: string,
+  surface4: string,
+  surfaceSidebar: string,
+  foregroundMuted: string,
+  foregroundExtraMuted: string,
+  border: string,
+  borderAccent: string,
+  accent: string,
+  accentBright: string,
+  destructive: string,
+];
+
+function darkTint(
+  [
+    surface0,
+    surface1,
+    surface2,
+    surface3,
+    surface4,
+    surfaceSidebar,
+    foregroundMuted,
+    foregroundExtraMuted,
+    border,
+    borderAccent,
+    accent,
+    accentBright,
+    destructive,
+  ]: DarkTintTuple,
+  extras?: Partial<DarkThemeConfig>,
+) {
+  return buildDarkSemanticColors({
+    surface0,
+    surface1,
+    surface2,
+    surface3,
+    surface4,
+    surfaceSidebar,
+    foregroundMuted,
+    foregroundExtraMuted,
+    border,
+    borderAccent,
+    accent,
+    accentBright,
+    destructive,
+    ...extras,
+  });
+}
+
 // Paseo — subtle teal-green tint (default)
-const paseoDarkColors = buildDarkSemanticColors({
-  surface0: "#181B1A",
-  surface1: "#1E2120",
-  surface2: "#272A29",
-  surface3: "#434645",
-  surface4: "#595B5B",
-  surfaceSidebar: "#141716",
-  foregroundMuted: "#A1A5A4",
-  foregroundExtraMuted: "#717574",
-  border: "#252B2A",
-  borderAccent: "#2F3534",
-  accent: "#20744A",
-  accentBright: "#7ccba0",
-  destructive: "#c64f43", // warm red, hue ~7 — reads as red (not pink) against the green tint
-  terminalBlack: "#141716",
-  terminalBrightBlack: "#434645",
-});
+const paseoDarkColors = darkTint([
+  "#181B1A", "#1E2120", "#272A29", "#434645", "#595B5B", "#141716",
+  "#A1A5A4", "#717574", "#252B2A", "#2F3534", "#20744A", "#7ccba0", "#c64f43",
+]);
 
 // Zinc — neutral gray, no tint
-const zincDarkColors = buildDarkSemanticColors({
-  surface0: "#18181b",
-  surface1: "#1f1f22",
-  surface2: "#27272a",
-  surface3: "#3f3f46",
-  surface4: "#52525b",
-  surfaceSidebar: "#131316",
-  foregroundMuted: "#a1a1aa",
-  foregroundExtraMuted: "#71717a",
-  border: "#27272a",
-  borderAccent: "#303036",
-  accent: "#e4e4e7",
-  accentBright: "#fafafa",
-  accentForeground: "#18181b", // monochrome zinc accent is near-white — needs dark text
-  destructive: "#c44a4a", // neutral red, hue 0 — clearly red without screaming
-  terminalBlack: "#131316",
-  terminalBrightBlack: "#3f3f46",
-});
+const zincDarkColors = darkTint(
+  [
+    "#18181b", "#1f1f22", "#27272a", "#3f3f46", "#52525b", "#131316",
+    "#a1a1aa", "#71717a", "#27272a", "#303036", "#e4e4e7", "#fafafa", "#c44a4a",
+  ],
+  { accentForeground: "#18181b" },
+);
 
 // Midnight — subtle blue tint
-const midnightDarkColors = buildDarkSemanticColors({
-  surface0: "#161820",
-  surface1: "#1c1e27",
-  surface2: "#252731",
-  surface3: "#3c3e4c",
-  surface4: "#535564",
-  surfaceSidebar: "#121420",
-  foregroundMuted: "#9a9db0",
-  foregroundExtraMuted: "#6b6e82",
-  border: "#242636",
-  borderAccent: "#2e3040",
-  accent: "#3b6fcf",
-  accentBright: "#7eaaeb",
-  destructive: "#c44a52", // red with a hint of cool lean against the blue tint
-  terminalBlack: "#121420",
-  terminalBrightBlack: "#3c3e4c",
-});
+const midnightDarkColors = darkTint([
+  "#161820", "#1c1e27", "#252731", "#3c3e4c", "#535564", "#121420",
+  "#9a9db0", "#6b6e82", "#242636", "#2e3040", "#3b6fcf", "#7eaaeb", "#c44a52",
+]);
 
 // Claude — warm neutral with subtle orange undertone
-const claudeDarkColors = buildDarkSemanticColors({
-  surface0: "#1f1f1e",
-  surface1: "#262523",
-  surface2: "#2f2d2b",
-  surface3: "#4a4745",
-  surface4: "#605d5b",
-  surfaceSidebar: "#1a1918",
-  foregroundMuted: "#ada9a5",
-  foregroundExtraMuted: "#78746f",
-  border: "#2c2a27",
-  borderAccent: "#36332f",
-  accent: "#d97757",
-  accentBright: "#e89a7f",
-  destructive: "#cf513e", // warm orange-red, hue ~10 — sits with the Claude orange accent
-  terminalBlack: "#1a1918",
-  terminalBrightBlack: "#4a4745",
-});
+const claudeDarkColors = darkTint([
+  "#1f1f1e", "#262523", "#2f2d2b", "#4a4745", "#605d5b", "#1a1918",
+  "#ada9a5", "#78746f", "#2c2a27", "#36332f", "#d97757", "#e89a7f", "#cf513e",
+]);
+
+// Warm Dark — Direction A warm obsidian charcoal with calm clay-terracotta accent
+const warmDarkColors = darkTint(
+  [
+    "#1f1e1b", "#262521", "#302e29", "#3a3732", "#4b4740", "#191816",
+    "#afa99e", "#8e887e", "#2c2a25", "#3b3831", "#b85c3c", "#e59678", "#b84a40",
+  ],
+  { surfaceCode: "#161513", foreground: "#f2efe9", terminalBlack: "#161513", terminalBrightBlack: "#4b4740" },
+);
+
+// Paper Light — Direction A warm cotton paper with deep ink and clay accent
+const paperLightColors = lightTint(
+  [
+    "#faf8f4", "#ffffff", "#ede8de", "#e2dcd0", "#d4cdc0", "#f3f0ea",
+    "#211f1c", "#5e5950", "#6e685e", "#e6e1d7", "#d4cec2", "#b35334", "#9c462b",
+    "#211f1c", "#faf8f4", "#b03a32", "#211f1c", "#5e5950",
+  ],
+  { surfaceCode: "#f4f1eb" },
+);
+
+// Lumen Twilight — serene twilight indigo folded into the unified Direction A language
+const lumenTwilightColors = darkTint(
+  [
+    "#1b1d26", "#222531", "#2d3142", "#363b4e", "#464d65", "#161820",
+    "#a7adc2", "#8c93ab", "#272b3a", "#363c50", "#5f52d6", "#bab2ff", "#c05056",
+  ],
+  { surfaceCode: "#13151c", foreground: "#eff1f7", terminalBlack: "#13151c", terminalBrightBlack: "#464d65" },
+);
 
 // Ghostty — blue-tinted dark based on Ghostty default background
-const ghosttyDarkColors = buildDarkSemanticColors({
-  surface0: "#282c34",
-  surface1: "#2f333d",
-  surface2: "#383c48",
-  surface3: "#4a4f5e",
-  surface4: "#5b6175",
-  surfaceSidebar: "#21252d",
-  foregroundMuted: "#c8ccd8",
-  foregroundExtraMuted: "#a0a4b2",
-  border: "#353a47",
-  borderAccent: "#3f4454",
-  accent: "#3570e0", // dark enough to carry white text on filled buttons
-  accentBright: "#b4d0fc",
-  destructive: "#c44a55", // red with slight cool lean against the slate-blue surfaces
-  terminalBlack: "#21252d",
-  terminalBrightBlack: "#4a4f5e",
-});
+const ghosttyDarkColors = darkTint([
+  "#282c34", "#2f333d", "#383c48", "#4a4f5e", "#5b6175", "#21252d",
+  "#c8ccd8", "#a0a4b2", "#353a47", "#3f4454", "#3570e0", "#b4d0fc", "#c44a55",
+]);
 
 export const SPACING = {
   0: 0,
@@ -685,25 +763,24 @@ const commonTheme: CommonTheme = {
   opacity: OPACITY,
 };
 
+function shadow(
+  shadowColor: string,
+  height: number,
+  shadowRadius: number,
+  elevation: number,
+) {
+  return {
+    shadowColor,
+    shadowOffset: { width: 0, height },
+    shadowRadius,
+    elevation,
+  } as const;
+}
+
 const darkShadow = {
-  sm: {
-    shadowColor: "rgba(0, 0, 0, 0.25)",
-    shadowOffset: { width: 0, height: 2 },
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  md: {
-    shadowColor: "rgba(0, 0, 0, 0.20)",
-    shadowOffset: { width: 0, height: 4 },
-    shadowRadius: 8,
-    elevation: 8,
-  },
-  lg: {
-    shadowColor: "rgba(0, 0, 0, 0.40)",
-    shadowOffset: { width: 0, height: 12 },
-    shadowRadius: 24,
-    elevation: 8,
-  },
+  sm: shadow("rgba(0, 0, 0, 0.25)", 2, 4, 2),
+  md: shadow("rgba(0, 0, 0, 0.20)", 4, 8, 8),
+  lg: shadow("rgba(0, 0, 0, 0.40)", 12, 24, 8),
 } as const;
 
 export function buildDarkTheme(semanticColors: ReturnType<typeof buildDarkSemanticColors>) {
@@ -720,6 +797,8 @@ export function buildDarkTheme(semanticColors: ReturnType<typeof buildDarkSemant
 }
 
 export const darkTheme = buildDarkTheme(paseoDarkColors);
+export const darkWarmTheme = buildDarkTheme(warmDarkColors);
+export const darkLumenTwilightTheme = buildDarkTheme(lumenTwilightColors);
 export const darkZincTheme = buildDarkTheme(zincDarkColors);
 export const darkMidnightTheme = buildDarkTheme(midnightDarkColors);
 export const darkClaudeTheme = buildDarkTheme(claudeDarkColors);
@@ -728,45 +807,20 @@ export const darkGhosttyTheme = buildDarkTheme(ghosttyDarkColors);
 // Pure black — zero-luminance background with high-contrast surfaces. A control over the
 // workspace surface (`surface2` on `surface1`) steps by a contrast ratio of 1.12, the step Paseo
 // dark has there; the old `#111111` gave half of it.
-const pureBlackDarkColors = buildDarkSemanticColors({
-  surface0: "#000000",
-  surface1: "#0a0a0a",
-  surface2: "#181818",
-  surface3: "#202020",
-  surface4: "#2d2d2d",
-  surfaceSidebar: "#000000",
-  foregroundMuted: "#a1a1aa",
-  foregroundExtraMuted: "#71717a",
-  border: "#1c1c1c",
-  borderAccent: "#242424",
-  accent: "#20744A",
-  accentBright: "#7ccba0",
-  destructive: "#c44a4a",
-  terminalBlack: "#595959",
-  terminalBrightBlack: "#8a8a8a",
-});
+const pureBlackDarkColors = darkTint(
+  [
+    "#000000", "#0a0a0a", "#181818", "#202020", "#2d2d2d", "#000000",
+    "#a1a1aa", "#71717a", "#1c1c1c", "#242424", "#20744A", "#7ccba0", "#c44a4a",
+  ],
+  { surfaceCode: "#0c0c0d", terminalBlack: "#595959", terminalBrightBlack: "#8a8a8a" },
+);
 
 export const darkPureBlackTheme = buildDarkTheme(pureBlackDarkColors);
 
 const lightShadow = {
-  sm: {
-    shadowColor: "rgba(0, 0, 0, 0.08)",
-    shadowOffset: { width: 0, height: 2 },
-    shadowRadius: 8,
-    elevation: 2,
-  },
-  md: {
-    shadowColor: "rgba(0, 0, 0, 0.04)",
-    shadowOffset: { width: 0, height: 4 },
-    shadowRadius: 16,
-    elevation: 4,
-  },
-  lg: {
-    shadowColor: "rgba(0, 0, 0, 0.08)",
-    shadowOffset: { width: 0, height: 8 },
-    shadowRadius: 24,
-    elevation: 8,
-  },
+  sm: shadow("rgba(0, 0, 0, 0.08)", 2, 8, 2),
+  md: shadow("rgba(0, 0, 0, 0.04)", 4, 16, 4),
+  lg: shadow("rgba(0, 0, 0, 0.08)", 8, 24, 8),
 } as const;
 
 export function buildLightTheme(semanticColors: ReturnType<typeof buildLightSemanticColors>) {
@@ -783,61 +837,33 @@ export function buildLightTheme(semanticColors: ReturnType<typeof buildLightSema
 }
 
 export const lightTheme = buildLightTheme(lightSemanticColors);
+export const lightPaperTheme = buildLightTheme(paperLightColors);
 
 // Keep compatibility with existing code
 export const theme = darkTheme;
 
+function themeOption<
+  const Name extends string,
+  const Group extends "primary" | "variant",
+  const UnistylesName extends string,
+  const ThemeValue,
+  const Swatch extends string,
+>(name: Name, group: Group, unistylesName: UnistylesName, themeValue: ThemeValue, swatch: Swatch) {
+  return { name, group, unistylesName, theme: themeValue, swatch } as const;
+}
+
 export const THEME_OPTIONS = [
-  {
-    name: "light",
-    group: "primary",
-    unistylesName: "light",
-    theme: lightTheme,
-    swatch: "#ffffff",
-  },
-  {
-    name: "dark",
-    group: "primary",
-    unistylesName: "dark",
-    theme: darkTheme,
-    swatch: "#2D8B62",
-  },
+  themeOption("light", "primary", "light", lightTheme, "#ffffff"),
+  themeOption("dark", "primary", "dark", darkTheme, "#2D8B62"),
   { name: "auto", group: "primary" },
-  {
-    name: "zinc",
-    group: "variant",
-    unistylesName: "darkZinc",
-    theme: darkZincTheme,
-    swatch: "#808080",
-  },
-  {
-    name: "midnight",
-    group: "variant",
-    unistylesName: "darkMidnight",
-    theme: darkMidnightTheme,
-    swatch: "#4A6BA8",
-  },
-  {
-    name: "claude",
-    group: "variant",
-    unistylesName: "darkClaude",
-    theme: darkClaudeTheme,
-    swatch: "#D97757",
-  },
-  {
-    name: "ghostty",
-    group: "variant",
-    unistylesName: "darkGhostty",
-    theme: darkGhosttyTheme,
-    swatch: "#8caaee",
-  },
-  {
-    name: "pureBlack",
-    group: "variant",
-    unistylesName: "darkPureBlack",
-    theme: darkPureBlackTheme,
-    swatch: "#000000",
-  },
+  themeOption("warmDark", "variant", "darkWarm", darkWarmTheme, "#B85C3C"),
+  themeOption("paperLight", "variant", "lightPaper", lightPaperTheme, "#FAF8F4"),
+  themeOption("lumenTwilight", "variant", "darkLumenTwilight", darkLumenTwilightTheme, "#5F52D6"),
+  themeOption("zinc", "variant", "darkZinc", darkZincTheme, "#808080"),
+  themeOption("midnight", "variant", "darkMidnight", darkMidnightTheme, "#4A6BA8"),
+  themeOption("claude", "variant", "darkClaude", darkClaudeTheme, "#D97757"),
+  themeOption("ghostty", "variant", "darkGhostty", darkGhosttyTheme, "#8caaee"),
+  themeOption("pureBlack", "variant", "darkPureBlack", darkPureBlackTheme, "#000000"),
 ] as const;
 
 export const PLUGIN_THEME_PREFERENCE = "plugin";

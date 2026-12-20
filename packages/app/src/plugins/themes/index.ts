@@ -20,6 +20,7 @@ import {
   deriveSurfaceStates,
   deriveSidebarStateText,
 } from "@/styles/derive-colors";
+import { contrastRatio, stepContrast } from "@/utils/color";
 import {
   getPreferredPluginContributionHost,
   rememberPluginContributionHost,
@@ -67,6 +68,20 @@ export function parsePluginThemeContribution(value: unknown): PluginThemeContrib
   return contributionSchema.parse(value);
 }
 
+function derivePluginBorderAccent(border: string, foreground: string): string {
+  return stepContrast(border, foreground, 1.18);
+}
+
+function deriveAccentForeground(accent: string, fallback: string): string {
+  if (contrastRatio(fallback, accent) >= 4.5) return fallback;
+  const whiteContrast = contrastRatio("#ffffff", accent);
+  const darkContrast = contrastRatio("#18181b", accent);
+  if (Math.max(whiteContrast, darkContrast) >= 4.5) {
+    return whiteContrast >= darkContrast ? "#ffffff" : "#18181b";
+  }
+  return fallback;
+}
+
 function buildDarkPluginTheme(contribution: PluginThemeContribution): Theme {
   const colors = contribution.colors;
   const accent = colors.accent ?? colors.foreground;
@@ -84,6 +99,7 @@ function buildDarkPluginTheme(contribution: PluginThemeContribution): Theme {
       surface2: colors.control,
       surface3: colors.surface3 ?? fills.surface3,
       surface4: colors.surface4 ?? fills.surface4,
+      surfaceCode: sidebar === "#000000" ? "#0c0c0d" : sidebar,
       surfaceSidebar: sidebar,
       surfaceSidebarHover: hover,
       surfaceSidebarSelected: selected,
@@ -96,10 +112,10 @@ function buildDarkPluginTheme(contribution: PluginThemeContribution): Theme {
       foregroundMuted: colors.mutedForeground,
       foregroundExtraMuted: tertiary,
       border: colors.border,
-      borderAccent: colors.border,
+      borderAccent: derivePluginBorderAccent(colors.border, colors.foreground),
       accent,
       accentBright: accent,
-      accentForeground: colors.background,
+      accentForeground: deriveAccentForeground(accent, colors.background),
       destructive: darkTheme.colors.destructive,
       terminalBlack: colors.control,
       terminalBrightBlack: colors.ring,
@@ -125,6 +141,7 @@ function buildLightPluginTheme(contribution: PluginThemeContribution): Theme {
       surface2: colors.control,
       surface3: colors.surface3 ?? fills.surface3,
       surface4: colors.surface4 ?? fills.surface4,
+      surfaceCode: colors.raised,
       surfaceSidebar: sidebar,
       surfaceSidebarHover: hover,
       surfaceSidebarSelected: selected,
@@ -137,10 +154,10 @@ function buildLightPluginTheme(contribution: PluginThemeContribution): Theme {
       foregroundMuted: colors.mutedForeground,
       foregroundExtraMuted: tertiary,
       border: colors.border,
-      borderAccent: colors.border,
+      borderAccent: derivePluginBorderAccent(colors.border, colors.foreground),
       accent,
       accentBright: accent,
-      accentForeground: colors.background,
+      accentForeground: deriveAccentForeground(accent, colors.background),
       primary: colors.foreground,
       primaryForeground: colors.background,
       destructive: lightTheme.colors.destructive,

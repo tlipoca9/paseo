@@ -255,7 +255,10 @@ const MarkdownPart = memo(function MarkdownPart({
   return (
     <MarkdownStreamingContext.Provider value={streaming}>
       <LinkMenu describeLink={describeLink}>
-        <MarkdownBlockStack imageSources={imageSources}>
+        <MarkdownBlockStack
+          imageSources={imageSources}
+          streamingTail={Boolean(preStabilized && streaming)}
+        >
           {segments.map((segment) =>
             segment.kind === "mermaid" ? (
               <MermaidFence key={`${segment.kind}:${segment.id}`} code={segment.source} />

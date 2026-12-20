@@ -3135,12 +3135,24 @@ export const ptBR: TranslationResources = {
         options: {
           light: "Claro",
           dark: "Escuro",
+          warmDark: "Escuro acolhedor",
+          paperLight: "Papel claro",
+          lumenTwilight: "Lumen crepúsculo",
           zinc: "Zinc",
           midnight: "Midnight",
           claude: "Claude",
           ghostty: "Ghostty",
           pureBlack: "Preto puro",
           auto: "Sistema",
+        },
+      },
+      motion: {
+        title: "Movimento",
+        description: "Controla molas, transições e revelação progressiva",
+        options: {
+          calm: "Sereno",
+          lively: "Ágil",
+          reduced: "Reduzido",
         },
       },
       detailLevel: {

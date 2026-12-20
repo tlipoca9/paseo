@@ -5,6 +5,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { UnistylesRuntime } from "react-native-unistyles";
@@ -21,6 +22,7 @@ import {
 } from "@/plugins/themes";
 import { PLUGIN_THEME_NAMES, PLUGIN_THEME_PREFERENCE, THEME_TO_UNISTYLES } from "@/styles/theme";
 import { applyAppearance } from "./apply";
+import { applyMotionFeel, runWithViewTransition } from "./apply-motion";
 import { AppearanceSystemBars } from "./system-bars";
 
 interface ContributedThemes {
@@ -66,22 +68,38 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   }, [options, settings.pluginThemeId, settings.theme]);
 
   const contentMaxWidth = resolveContentMaxWidth(settings);
+  const previousThemeKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (isLoading) return;
-    applyTheme({ preference: settings.theme, contributedTheme: selected });
-    applyAppearance({
-      uiFontFamily: settings.uiFontFamily,
-      monoFontFamily: settings.monoFontFamily,
-      uiBaseFontSize: settings.uiBaseFontSize,
-      contentFontSize: settings.contentFontSize,
-      codeFontSize: settings.codeFontSize,
-      contentMaxWidth,
-      syntaxTheme: settings.syntaxTheme,
-    });
+    applyMotionFeel(settings.motionFeel);
+    const nextThemeKey = `${settings.theme}:${selected?.id ?? ""}`;
+    const shouldAnimateTheme =
+      previousThemeKeyRef.current !== null && previousThemeKeyRef.current !== nextThemeKey;
+    previousThemeKeyRef.current = nextThemeKey;
+
+    const commit = () => {
+      applyTheme({ preference: settings.theme, contributedTheme: selected });
+      applyAppearance({
+        uiFontFamily: settings.uiFontFamily,
+        monoFontFamily: settings.monoFontFamily,
+        uiBaseFontSize: settings.uiBaseFontSize,
+        contentFontSize: settings.contentFontSize,
+        codeFontSize: settings.codeFontSize,
+        contentMaxWidth,
+        syntaxTheme: settings.syntaxTheme,
+      });
+    };
+
+    if (shouldAnimateTheme) {
+      runWithViewTransition(commit);
+    } else {
+      commit();
+    }
     setHasAppliedAppearance(true);
   }, [
     isLoading,
     selected,
+    settings.motionFeel,
     settings.theme,
     settings.uiFontFamily,
     settings.monoFontFamily,

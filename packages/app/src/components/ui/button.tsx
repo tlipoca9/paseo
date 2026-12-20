@@ -25,9 +25,18 @@ import {
   createControlGeometry,
   type ControlSize,
 } from "@/components/ui/control-geometry";
+import { isWeb } from "@/constants/platform";
 import type { Theme } from "@/styles/theme";
 
-type ButtonVariant = "default" | "secondary" | "outline" | "ghost" | "destructive";
+export type ButtonVariant =
+  | "default"
+  | "secondary"
+  | "outline"
+  | "ghost"
+  | "danger-subtle"
+  | "destructive";
+
+const BUTTON_MOTION_DATASET = { paseoControl: "button" } as const;
 
 type LeftIcon =
   | ReactElement
@@ -85,6 +94,9 @@ const accentForegroundIconMapping = (theme: Theme) => ({
 const destructiveForegroundIconMapping = (theme: Theme) => ({
   iconColor: theme.colors.destructiveForeground,
 });
+const statusDangerIconMapping = (theme: Theme) => ({
+  iconColor: theme.colors.statusDanger,
+});
 
 const styles = StyleSheet.create((theme) => {
   const geometry = createControlGeometry(theme);
@@ -111,16 +123,30 @@ const styles = StyleSheet.create((theme) => {
       backgroundColor: theme.colors.accent,
       borderColor: theme.colors.accent,
     },
+    filledHovered: {
+      opacity: 0.92,
+    },
     secondary: {
+      backgroundColor: theme.colors.surface2,
+      borderColor: theme.colors.border,
+    },
+    secondaryHovered: {
       backgroundColor: theme.colors.surface3,
-      borderColor: theme.colors.surface3,
+      borderColor: theme.colors.borderAccent,
     },
     outline: {
       backgroundColor: "transparent",
       borderColor: theme.colors.borderAccent,
     },
+    surfaceHovered: {
+      backgroundColor: theme.colors.surface2,
+    },
     ghost: {
       backgroundColor: "transparent",
+      borderColor: "transparent",
+    },
+    dangerSubtle: {
+      backgroundColor: theme.colors.statusDangerTint,
       borderColor: "transparent",
     },
     destructive: {
@@ -128,7 +154,7 @@ const styles = StyleSheet.create((theme) => {
       borderColor: theme.colors.destructive,
     },
     pressed: {
-      opacity: 0.85,
+      opacity: isWeb ? 0.96 : 0.85,
     },
     disabled: {
       opacity: theme.opacity[50],
@@ -143,6 +169,12 @@ const styles = StyleSheet.create((theme) => {
     },
     textDefault: {
       color: theme.colors.accentForeground,
+    },
+    textDangerSubtle: {
+      color: theme.colors.statusDanger,
+    },
+    textDangerSubtleHovered: {
+      color: theme.colors.destructiveForeground,
     },
     textDestructive: {
       color: theme.colors.destructiveForeground,
@@ -188,38 +220,40 @@ export function Button({
   const size = sizeProp ?? containedSize ?? "md";
   const isDisabled = disabled || loading;
 
-  let variantStyle: ViewStyle;
-  if (variant === "default") {
-    variantStyle = styles.default;
-  } else if (variant === "secondary") {
-    variantStyle = styles.secondary;
-  } else if (variant === "outline") {
-    variantStyle = styles.outline;
-  } else if (variant === "ghost") {
-    variantStyle = styles.ghost;
-  } else {
-    variantStyle = styles.destructive;
-  }
+  const [variantStyle, variantHoverStyle]: [ViewStyle, ViewStyle] =
+    variant === "default"
+      ? [styles.default, styles.filledHovered]
+      : variant === "secondary"
+        ? [styles.secondary, styles.secondaryHovered]
+        : variant === "outline"
+          ? [styles.outline, styles.surfaceHovered]
+          : variant === "ghost"
+            ? [styles.ghost, styles.surfaceHovered]
+            : variant === "danger-subtle"
+              ? [styles.dangerSubtle, styles.destructive]
+              : [styles.destructive, styles.filledHovered];
 
   const isIconOnly = children == null && leftIcon != null;
   const sizeStyle = size === "sm" ? styles.sm : styles.md;
   const iconOnlyStyle = size === "sm" ? styles.iconOnlySm : styles.iconOnlyMd;
   const isGhostHovered = hovered && variant === "ghost";
+  const isDangerSubtleHovered = hovered && variant === "danger-subtle";
 
   const handleHoverIn = useCallback(() => setHovered(true), []);
   const handleHoverOut = useCallback(() => setHovered(false), []);
 
   const pressableStyle = useCallback(
-    ({ pressed }: PressableStateCallbackType): StyleProp<ViewStyle> => [
+    ({ pressed, hovered: pointerHovered }: PressableStateCallbackType & { hovered?: boolean }): StyleProp<ViewStyle> => [
       styles.base,
       sizeStyle,
       isIconOnly ? iconOnlyStyle : null,
       variantStyle,
-      pressed ? styles.pressed : null,
+      (hovered || Boolean(pointerHovered)) && !isDisabled ? variantHoverStyle : null,
+      pressed && !isDisabled ? styles.pressed : null,
       isDisabled ? styles.disabled : null,
       style,
     ],
-    [sizeStyle, isIconOnly, iconOnlyStyle, variantStyle, isDisabled, style],
+    [sizeStyle, isIconOnly, iconOnlyStyle, variantStyle, hovered, isDisabled, variantHoverStyle, style],
   );
 
   const resolvedTextStyle = useMemo(
@@ -227,12 +261,14 @@ export function Button({
       styles.text,
       size === "sm" ? styles.textSm : null,
       variant === "default" ? styles.textDefault : null,
+      variant === "danger-subtle" ? styles.textDangerSubtle : null,
       variant === "destructive" ? styles.textDestructive : null,
       variant === "ghost" ? styles.textGhost : null,
       textStyle,
       isGhostHovered ? styles.textGhostHovered : null,
+      isDangerSubtleHovered ? styles.textDangerSubtleHovered : null,
     ],
-    [size, variant, textStyle, isGhostHovered],
+    [size, variant, textStyle, isGhostHovered, isDangerSubtleHovered],
   );
 
   const accessibilityState = useMemo(
@@ -247,6 +283,9 @@ export function Button({
     if (variant === "destructive") {
       return destructiveForegroundIconMapping;
     }
+    if (variant === "danger-subtle") {
+      return isDangerSubtleHovered ? destructiveForegroundIconMapping : statusDangerIconMapping;
+    }
     if (variant === "ghost") {
       return isGhostHovered ? foregroundIconMapping : foregroundMutedIconMapping;
     }
@@ -256,6 +295,7 @@ export function Button({
   return (
     <Pressable
       {...props}
+      dataSet={isWeb ? BUTTON_MOTION_DATASET : undefined}
       accessibilityRole={accessibilityRole ?? "button"}
       accessibilityState={accessibilityState}
       disabled={isDisabled}

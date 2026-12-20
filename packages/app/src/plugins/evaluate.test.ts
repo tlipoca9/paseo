@@ -804,6 +804,12 @@ describe("evaluatePluginClientBundle", () => {
           if (typeof Icon !== "function" || typeof ProviderIcon !== "function" || typeof Modal !== "function" || typeof Modal.Content !== "function" || typeof useToast !== "function" || typeof SettingsSection !== "function" || typeof SidebarRow !== "function" || typeof StreamedText !== "function") {
             throw new Error("React Native plugin UI is incomplete");
           }
+          const ui = require("@getpaseo/plugin/client/ui");
+          for (const primitive of ["Button", "IconButton", "CopyButton", "Badge", "SegmentedControl", "SearchField", "PaneToolbar", "Card", "Alert", "EmptyState", "CodeText"]) {
+            if (typeof ui[primitive] !== "function") {
+              throw new Error("Missing shared primitive: " + primitive);
+            }
+          }
           plugin.addSurface("main", function Surface() { return null; });
           return function() {};
         };

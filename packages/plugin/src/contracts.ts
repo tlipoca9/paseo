@@ -5,18 +5,57 @@ import type { PluginSerializableIcon } from "./icons.js";
 import type { PluginRpcContract } from "./rpc.js";
 
 export interface PluginTheme {
+  readonly appearance: "light" | "dark";
   readonly colors: {
+    readonly surfaceSidebar: string;
+    readonly surfaceCode: string;
     readonly surface0: string;
     readonly surface1: string;
     readonly surface2: string;
+    readonly surface3: string;
     readonly border: string;
+    readonly borderStrong: string;
     readonly foreground: string;
     readonly foregroundMuted: string;
+    readonly foregroundSubtle: string;
     readonly accent: string;
+    readonly accentText: string;
     readonly accentForeground: string;
+    readonly destructive: string;
+    readonly destructiveForeground: string;
     readonly statusSuccess: string;
+    readonly statusSuccessTint: string;
     readonly statusWarning: string;
+    readonly statusWarningTint: string;
     readonly statusDanger: string;
+    readonly statusDangerTint: string;
+    readonly statusInfo: string;
+    readonly statusInfoTint: string;
+  };
+  readonly radius: {
+    readonly sm: number;
+    readonly control: number;
+    readonly panel: number;
+    readonly sheet: number;
+    readonly pill: number;
+  };
+  readonly spacing: {
+    readonly 1: number;
+    readonly 2: number;
+    readonly 3: number;
+    readonly 4: number;
+    readonly 6: number;
+  };
+  readonly fontSize: {
+    readonly xs: number;
+    readonly sm: number;
+    readonly ui: number;
+    readonly base: number;
+    readonly code: number;
+  };
+  readonly fontFamily: {
+    readonly ui: string;
+    readonly mono: string;
   };
 }
 

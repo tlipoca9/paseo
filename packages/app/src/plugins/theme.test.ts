@@ -86,22 +86,68 @@ function installed(serverId: string, themes: PluginThemeContribution[]): Install
 }
 
 describe("toPluginTheme", () => {
-  it("maps the app theme into the plugin color tokens", () => {
+  it("maps the app theme into the expanded semantic plugin theme tokens", () => {
     expect(toPluginTheme(lightTheme)).toEqual({
+      appearance: "light",
       colors: {
+        surfaceSidebar: lightTheme.colors.surfaceSidebar,
+        surfaceCode: lightTheme.colors.surfaceCode,
         surface0: lightTheme.colors.surface0,
         surface1: lightTheme.colors.surface1,
         surface2: lightTheme.colors.surface2,
+        surface3: lightTheme.colors.surface3,
         border: lightTheme.colors.border,
+        borderStrong: lightTheme.colors.borderAccent,
         foreground: lightTheme.colors.foreground,
         foregroundMuted: lightTheme.colors.foregroundMuted,
+        foregroundSubtle: lightTheme.colors.foregroundExtraMuted,
         accent: lightTheme.colors.accent,
+        accentText: lightTheme.colors.accentBright,
         accentForeground: lightTheme.colors.accentForeground,
+        destructive: lightTheme.colors.destructive,
+        destructiveForeground: lightTheme.colors.destructiveForeground,
         statusSuccess: lightTheme.colors.statusSuccess,
+        statusSuccessTint: lightTheme.colors.statusSuccessTint,
         statusWarning: lightTheme.colors.statusWarning,
+        statusWarningTint: lightTheme.colors.statusWarningTint,
         statusDanger: lightTheme.colors.statusDanger,
+        statusDangerTint: lightTheme.colors.statusDangerTint,
+        statusInfo: lightTheme.colors.statusInfo,
+        statusInfoTint: lightTheme.colors.statusInfoTint,
+      },
+      radius: {
+        sm: lightTheme.borderRadius.base,
+        control: lightTheme.borderRadius.lg,
+        panel: 14,
+        sheet: 18,
+        pill: lightTheme.borderRadius.full,
+      },
+      spacing: {
+        1: lightTheme.spacing[1],
+        2: lightTheme.spacing[2],
+        3: lightTheme.spacing[3],
+        4: lightTheme.spacing[4],
+        6: lightTheme.spacing[6],
+      },
+      fontSize: {
+        xs: 11.5,
+        sm: lightTheme.fontSize.sm,
+        ui: lightTheme.fontSize.base,
+        base: lightTheme.fontSize.content,
+        code: lightTheme.fontSize.code,
+      },
+      fontFamily: {
+        ui: lightTheme.fontFamily.ui,
+        mono: lightTheme.fontFamily.mono,
       },
     });
+  });
+
+  it("derives a distinct borderAccent for plugin themes instead of collapsing to border", () => {
+    const darkPlugin = buildPluginTheme(MOCHA);
+    const lightPlugin = buildPluginTheme(LATTE);
+    expect(darkPlugin.colors.borderAccent).not.toBe(darkPlugin.colors.border);
+    expect(lightPlugin.colors.borderAccent).not.toBe(lightPlugin.colors.border);
   });
 });
 

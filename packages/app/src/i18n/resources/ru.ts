@@ -3141,12 +3141,24 @@ export const ru: TranslationResources = {
         options: {
           light: "Светлая",
           dark: "Тёмная",
+          warmDark: "Тёплая тёмная",
+          paperLight: "Бумажная светлая",
+          lumenTwilight: "Сумерки Lumen",
           zinc: "Цинк",
           midnight: "Полночь",
           claude: "Claude",
           ghostty: "Ghostty",
           pureBlack: "Абсолютно чёрная",
           auto: "Системная",
+        },
+      },
+      motion: {
+        title: "Плавность анимаций",
+        description: "Управляет пружинами, переходами и плавным выводом текста",
+        options: {
+          calm: "Спокойно",
+          lively: "Живо",
+          reduced: "Минимум",
         },
       },
       detailLevel: {

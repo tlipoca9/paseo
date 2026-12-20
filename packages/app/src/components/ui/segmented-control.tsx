@@ -1,6 +1,13 @@
-import { useCallback, useMemo, type ReactNode } from "react";
-import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Pressable,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type PressableStateCallbackType,
+} from "react-native";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
+import Animated, { useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import {
   createControlGeometry,
@@ -9,7 +16,15 @@ import {
 } from "@/components/ui/control-geometry";
 import { useContainedControlSize } from "@/components/ui/control-size";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useMotionProfile } from "@/styles/motion";
 import type { Theme } from "@/styles/theme";
+
+interface SegmentRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 type SegmentedControlIconRenderer = (props: { color: string; size: number }) => ReactNode;
 
@@ -74,6 +89,75 @@ export function SegmentedControl<T extends string>({
   const labelSizeStyle = sizeStyles.label;
   const iconSize = controlIconSize[size];
 
+  const motion = useMotionProfile();
+  const rectsRef = useRef<Map<T, SegmentRect>>(new Map());
+  const hasSnappedRef = useRef(false);
+  const [measureVersion, setMeasureVersion] = useState(0);
+
+  const sliderX = useSharedValue(0);
+  const sliderY = useSharedValue(0);
+  const sliderWidth = useSharedValue(0);
+  const sliderHeight = useSharedValue(0);
+  const sliderVisible = useSharedValue(0);
+
+  const handleSegmentLayout = useCallback((segmentValue: T, rect: SegmentRect) => {
+    const prev = rectsRef.current.get(segmentValue);
+    if (
+      prev &&
+      Math.abs(prev.x - rect.x) < 0.5 &&
+      Math.abs(prev.y - rect.y) < 0.5 &&
+      Math.abs(prev.width - rect.width) < 0.5 &&
+      Math.abs(prev.height - rect.height) < 0.5
+    ) {
+      return;
+    }
+    rectsRef.current.set(segmentValue, rect);
+    setMeasureVersion((v) => v + 1);
+  }, []);
+
+  const activeRect = !wrap && value !== null ? (rectsRef.current.get(value) ?? null) : null;
+  const usesAnimatedSlider = Boolean(activeRect && activeRect.width > 0 && activeRect.height > 0);
+
+  useEffect(() => {
+    if (!usesAnimatedSlider || !activeRect) {
+      sliderVisible.value = 0;
+      if (value === null) hasSnappedRef.current = false;
+      return;
+    }
+    sliderVisible.value = 1;
+    if (!hasSnappedRef.current || motion.reduced) {
+      hasSnappedRef.current = true;
+      sliderX.value = activeRect.x;
+      sliderY.value = activeRect.y;
+      sliderWidth.value = activeRect.width;
+      sliderHeight.value = activeRect.height;
+      return;
+    }
+    sliderX.value = withSpring(activeRect.x, motion.spring);
+    sliderY.value = withSpring(activeRect.y, motion.spring);
+    sliderWidth.value = withSpring(activeRect.width, motion.spring);
+    sliderHeight.value = withSpring(activeRect.height, motion.spring);
+  }, [
+    activeRect,
+    measureVersion,
+    motion.reduced,
+    motion.spring,
+    sliderHeight,
+    sliderVisible,
+    sliderWidth,
+    sliderX,
+    sliderY,
+    usesAnimatedSlider,
+    value,
+  ]);
+
+  const sliderAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: sliderVisible.value,
+    width: sliderWidth.value,
+    height: sliderHeight.value,
+    transform: [{ translateX: sliderX.value }, { translateY: sliderY.value }],
+  }));
+
   const containerStyle = useMemo(
     () => [styles.container, containerSizeStyle, wrap && styles.containerWrap, style],
     [containerSizeStyle, style, wrap],
@@ -81,6 +165,16 @@ export function SegmentedControl<T extends string>({
 
   return (
     <View style={containerStyle} testID={testID}>
+      {!wrap ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.slider,
+            size === "sm" ? styles.sliderSm : styles.sliderMd,
+            sliderAnimatedStyle,
+          ]}
+        />
+      ) : null}
       {options.map((option) => {
         const isSelected = option.value === value;
 
@@ -89,6 +183,7 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             option={option}
             isSelected={isSelected}
+            paintSelectedFill={!usesAnimatedSlider}
             iconSize={iconSize}
             hideLabels={hideLabels}
             fill={fill}
@@ -96,6 +191,7 @@ export function SegmentedControl<T extends string>({
             labelSizeStyle={labelSizeStyle}
             currentValue={value}
             onValueChange={onValueChange}
+            onMeasure={handleSegmentLayout}
           />
         );
       })}
@@ -106,6 +202,7 @@ export function SegmentedControl<T extends string>({
 function SegmentItem<T extends string>({
   option,
   isSelected,
+  paintSelectedFill,
   iconSize,
   hideLabels,
   fill,
@@ -113,9 +210,11 @@ function SegmentItem<T extends string>({
   labelSizeStyle,
   currentValue,
   onValueChange,
+  onMeasure,
 }: {
   option: SegmentedControlOption<T>;
   isSelected: boolean;
+  paintSelectedFill: boolean;
   iconSize: number;
   hideLabels: boolean;
   fill: boolean;
@@ -123,6 +222,7 @@ function SegmentItem<T extends string>({
   labelSizeStyle: StyleProp<TextStyle>;
   currentValue: T | null;
   onValueChange: (value: T) => void;
+  onMeasure: (value: T, rect: SegmentRect) => void;
 }) {
   const labelStyle = useMemo(
     () => [styles.label, labelSizeStyle, isSelected && styles.labelSelected],
@@ -133,17 +233,24 @@ function SegmentItem<T extends string>({
       onValueChange(option.value);
     }
   }, [option.disabled, option.value, currentValue, onValueChange]);
+  const handleLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const { x, y, width, height } = event.nativeEvent.layout;
+      onMeasure(option.value, { x, y, width, height });
+    },
+    [onMeasure, option.value],
+  );
   const pressableStyle = useCallback(
     ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
       styles.segment,
       segmentSizeStyle,
       fill && styles.segmentFill,
-      isSelected && styles.segmentSelected,
+      isSelected && paintSelectedFill && styles.segmentSelected,
       Boolean(hovered) && !isSelected && styles.segmentHover,
       pressed && !isSelected && styles.segmentPressed,
       option.disabled && styles.segmentDisabled,
     ],
-    [fill, isSelected, option.disabled, segmentSizeStyle],
+    [fill, isSelected, option.disabled, paintSelectedFill, segmentSizeStyle],
   );
   const accessibilityState = useMemo(
     () => ({ selected: isSelected, disabled: option.disabled }),
@@ -156,6 +263,7 @@ function SegmentItem<T extends string>({
       aria-selected={isSelected}
       disabled={option.disabled}
       testID={option.testID}
+      onLayout={handleLayout}
       onPress={handlePress}
       style={pressableStyle}
     >
@@ -189,10 +297,24 @@ const styles = StyleSheet.create((theme) => {
 
   return {
     container: {
+      position: "relative",
       flexDirection: "row",
       alignItems: "center",
       backgroundColor: "transparent",
       gap: theme.spacing[1],
+    },
+    slider: {
+      position: "absolute",
+      top: 0,
+      left: 0,
+      backgroundColor: theme.colors.surface3,
+      zIndex: 0,
+    },
+    sliderSm: {
+      borderRadius: geometry.segmentedSegmentSm.borderRadius,
+    },
+    sliderMd: {
+      borderRadius: geometry.segmentedSegmentMd.borderRadius,
     },
     containerWrap: {
       flexWrap: "wrap",
@@ -204,6 +326,8 @@ const styles = StyleSheet.create((theme) => {
       ...geometry.segmentedContainerMd,
     },
     segment: {
+      position: "relative",
+      zIndex: 1,
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "center",

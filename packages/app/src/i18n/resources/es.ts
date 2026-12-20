@@ -3153,12 +3153,24 @@ export const es: TranslationResources = {
         options: {
           light: "Luz",
           dark: "Oscuro",
+          warmDark: "Oscuro cálido",
+          paperLight: "Papel claro",
+          lumenTwilight: "Lumen crepúsculo",
           zinc: "Zinc",
           midnight: "Medianoche",
           claude: "claudio",
           ghostty: "fantasmal",
           pureBlack: "Negro puro",
           auto: "Sistema",
+        },
+      },
+      motion: {
+        title: "Movimiento",
+        description: "Controla resortes, transiciones y aparición progresiva",
+        options: {
+          calm: "Sereno",
+          lively: "Ágil",
+          reduced: "Reducido",
         },
       },
       detailLevel: {

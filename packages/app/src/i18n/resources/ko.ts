@@ -3105,12 +3105,24 @@ export const ko: TranslationResources = {
         options: {
           light: "라이트",
           dark: "다크",
+          warmDark: "웜 다크",
+          paperLight: "페이퍼 라이트",
+          lumenTwilight: "루멘 트와일라잇",
           zinc: "Zinc",
           midnight: "Midnight",
           claude: "Claude",
           ghostty: "Ghostty",
           pureBlack: "순수 검정",
           auto: "시스템",
+        },
+      },
+      motion: {
+        title: "모션 감각",
+        description: "스프링, 전환 및 스트리밍 표시를 조절합니다",
+        options: {
+          calm: "차분하게",
+          lively: "경쾌하게",
+          reduced: "줄이기",
         },
       },
       detailLevel: {

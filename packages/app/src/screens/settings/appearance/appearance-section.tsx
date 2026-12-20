@@ -27,6 +27,7 @@ import {
   useAppSettings,
   type AppSettings,
   type ContentWidthPreset,
+  type MotionFeel,
 } from "@/hooks/use-settings";
 import { DEFAULT_MONO_FONT_STACK, DEFAULT_UI_FONT_STACK } from "@/styles/theme";
 import { isNative } from "@/constants/platform";
@@ -170,6 +171,35 @@ function FontSizeRow({
   );
 }
 
+function MotionFeelRow({
+  value,
+  onChange,
+}: {
+  value: MotionFeel;
+  onChange: (value: MotionFeel) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <View style={styles.contentWidthRow}>
+      <View>
+        <Text style={settingsStyles.rowTitle}>{t("settings.appearance.motion.title")}</Text>
+        <Text style={settingsStyles.rowHint}>{t("settings.appearance.motion.description")}</Text>
+      </View>
+      <SegmentedControl<MotionFeel>
+        testID="motion-feel-options"
+        value={value}
+        onValueChange={onChange}
+        options={[
+          { value: "calm", label: t("settings.appearance.motion.options.calm") },
+          { value: "lively", label: t("settings.appearance.motion.options.lively") },
+          { value: "reduced", label: t("settings.appearance.motion.options.reduced") },
+        ]}
+      />
+    </View>
+  );
+}
+
 // ---------------------------------------------------------------------------
 function ContentWidthRow({
   value,
@@ -302,6 +332,13 @@ export function AppearanceSection() {
   const handleContentWidthChange = useCallback(
     (contentWidth: ContentWidthPreset) => {
       void updateSettings({ contentWidth });
+    },
+    [updateSettings],
+  );
+
+  const handleMotionFeelChange = useCallback(
+    (motionFeel: MotionFeel) => {
+      void updateSettings({ motionFeel });
     },
     [updateSettings],
   );
@@ -471,6 +508,11 @@ export function AppearanceSection() {
       <SettingsSection title={t("settings.appearance.layout.title")}>
         <View style={settingsStyles.card}>
           <ContentWidthRow value={settings.contentWidth} onChange={handleContentWidthChange} />
+        </View>
+      </SettingsSection>
+      <SettingsSection title={t("settings.appearance.motion.title")}>
+        <View style={settingsStyles.card}>
+          <MotionFeelRow value={settings.motionFeel} onChange={handleMotionFeelChange} />
         </View>
       </SettingsSection>
       <SettingsSection title={t("settings.appearance.syntax.title")}>

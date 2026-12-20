@@ -29,6 +29,7 @@ import { FloatingScrollView, FloatingSurface } from "@/components/ui/floating";
 import { isWeb } from "@/constants/platform";
 import type { KeyboardFocusScope } from "@/keyboard/actions";
 import { getOverlayRoot, OverlayLayerProvider, useOverlayLayer } from "@/lib/overlay-root";
+import { getResolvedMotionProfile, MOTION_EASINGS } from "@/styles/motion";
 import {
   computePosition,
   fitSurfaceWidth,
@@ -44,17 +45,19 @@ import {
 } from "../anchor";
 
 const SCROLL_CONTENT_STYLE = { flexGrow: 1 } as const;
-const CONTENT_ENTERING_DURATION_MS = 150;
+const CONTENT_ENTERING_DURATION_MS = 180;
 
 const contentEntering = new Keyframe({
   0: { opacity: 0, transform: [{ scale: 0.97 }] },
   100: { opacity: 1, transform: [{ scale: 1 }] },
 }).duration(CONTENT_ENTERING_DURATION_MS);
 
-/** `contentEntering` for the browser's own animation engine. Both default to linear easing. */
-const WEB_CONTENT_ENTERING_KEYFRAMES: PropertyIndexedKeyframes = {
+/** Web plays opacity and spring transform as separate animations so opacity never overshoots. */
+const WEB_OPACITY_ENTERING_KEYFRAMES: PropertyIndexedKeyframes = {
   opacity: [0, 1],
-  transform: ["scale(0.97)", "scale(1)"],
+};
+const WEB_TRANSFORM_ENTERING_KEYFRAMES: PropertyIndexedKeyframes = {
+  transform: ["translateY(4px) scale(0.97)", "translateY(0px) scale(1)"],
 };
 
 /** Web plays the same keyframes itself; see `useWebContentEntering`. */
@@ -81,10 +84,23 @@ function useWebContentEntering({
 }): void {
   useLayoutEffect(() => {
     if (!isWeb || !placed || typeof document === "undefined") return undefined;
-    const animation = document
-      .getElementById(surfaceNativeID)
-      ?.animate(WEB_CONTENT_ENTERING_KEYFRAMES, CONTENT_ENTERING_DURATION_MS);
-    return () => animation?.cancel();
+    const node = document.getElementById(surfaceNativeID);
+    if (!node || typeof node.animate !== "function") return undefined;
+    const motion = getResolvedMotionProfile();
+    const opacityAnim = node.animate(WEB_OPACITY_ENTERING_KEYFRAMES, {
+      duration: motion.reduced ? 100 : 150,
+      easing: MOTION_EASINGS.silk,
+    });
+    const transformAnim = motion.reduced
+      ? null
+      : node.animate(WEB_TRANSFORM_ENTERING_KEYFRAMES, {
+          duration: motion.overlayEnterDurationMs,
+          easing: motion.overlayEnterEasing,
+        });
+    return () => {
+      opacityAnim.cancel();
+      transformAnim?.cancel();
+    };
   }, [placed, surfaceNativeID]);
 }
 

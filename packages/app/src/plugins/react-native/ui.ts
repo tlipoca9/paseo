@@ -31,3 +31,16 @@ export { StreamedText } from "./streamed-text";
 
 export { Markdown } from "./markdown";
 export { AgentChat } from "./agent-chat";
+export {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CodeText,
+  CopyButton,
+  EmptyState,
+  IconButton,
+  PaneToolbar,
+  SearchField,
+  SegmentedControl,
+} from "./primitives";

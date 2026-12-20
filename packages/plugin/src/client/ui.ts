@@ -283,3 +283,149 @@ export declare const Toggle: ComponentType<ToggleProps>;
 export declare function Select<Value extends string>(props: SelectProps<Value>): ReactNode;
 export declare const Action: ComponentType<ActionProps>;
 export declare function Combobox<Item extends ComboboxItem>(props: ComboboxProps<Item>): ReactNode;
+
+export type ButtonVariant =
+  | "primary"
+  | "secondary"
+  | "outline"
+  | "ghost"
+  | "danger-subtle"
+  | "destructive";
+export type ButtonSize = "sm" | "md";
+
+export interface ButtonProps {
+  children?: ReactNode;
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+  icon?: PluginIcon;
+  trailing?: ReactNode;
+  disabled?: boolean;
+  loading?: boolean;
+  onPress?: () => void;
+  accessibilityLabel?: string;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export interface IconButtonProps {
+  icon: PluginIcon;
+  label: string;
+  size?: ButtonSize;
+  active?: boolean;
+  disabled?: boolean;
+  onPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export interface CopyButtonProps {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  accessibilityLabel?: string;
+  size?: ButtonSize;
+  variant?: "ghost" | "secondary";
+  onCopied?: () => void;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export type BadgeTone = "neutral" | "accent" | "success" | "warning" | "danger" | "info";
+
+export interface BadgeProps {
+  label: string;
+  tone?: BadgeTone;
+  dot?: boolean;
+  size?: "xs" | "sm";
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export interface SegmentedControlOption<Value extends string = string> {
+  value: Value;
+  label: string;
+  icon?: PluginIcon;
+  disabled?: boolean;
+  tooltip?: string;
+  testID?: string;
+}
+
+export interface SegmentedControlProps<Value extends string = string> {
+  options: readonly SegmentedControlOption<Value>[];
+  value: Value | null;
+  onValueChange(value: Value): void;
+  size?: ButtonSize;
+  fill?: boolean;
+  wrap?: boolean;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export interface SearchFieldProps {
+  value: string;
+  onChangeText(value: string): void;
+  placeholder: string;
+  clearAccessibilityLabel?: string;
+  accessibilityLabel?: string;
+  size?: ButtonSize;
+  fullWidth?: boolean;
+  clearOnEscape?: boolean;
+  testID?: string;
+}
+
+export interface PaneToolbarProps {
+  children: ReactNode;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export interface CardProps {
+  children: ReactNode;
+  inset?: boolean;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export type AlertTone = "default" | "info" | "success" | "warning" | "error";
+
+export interface AlertProps {
+  title?: string;
+  description?: ReactNode;
+  tone?: AlertTone;
+  size?: "xs" | "sm" | "md" | "lg";
+  children?: ReactNode;
+  testID?: string;
+}
+
+export interface EmptyStateProps {
+  icon?: PluginIcon;
+  title: string;
+  description?: string;
+  action?: ReactNode;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export type CodeTextSize = "xs" | "sm" | "code";
+export type CodeTextTone = "default" | "muted" | "subtle" | "success" | "warning" | "danger" | "info";
+
+export interface CodeTextProps extends TextProps {
+  size?: CodeTextSize;
+  tone?: CodeTextTone;
+}
+
+/** Host-owned shared UI primitives for cohesive plugin surfaces. */
+export declare const Button: ComponentType<ButtonProps>;
+export declare const IconButton: ComponentType<IconButtonProps>;
+export declare const CopyButton: ComponentType<CopyButtonProps>;
+export declare const Badge: ComponentType<BadgeProps>;
+export declare function SegmentedControl<Value extends string>(
+  props: SegmentedControlProps<Value>,
+): ReactElement;
+export declare const SearchField: ComponentType<SearchFieldProps>;
+export declare const PaneToolbar: ComponentType<PaneToolbarProps>;
+export declare const Card: ComponentType<CardProps>;
+export declare const Alert: ComponentType<AlertProps>;
+export declare const EmptyState: ComponentType<EmptyStateProps>;
+/** Monospace text tagged with host code-surface metadata so web global UI fonts never override it. */
+export declare const CodeText: ComponentType<CodeTextProps>;
