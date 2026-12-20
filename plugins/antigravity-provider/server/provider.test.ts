@@ -555,6 +555,35 @@ const completedToolCalls = [
     kind: "other",
     rawInput: { agentId: "agent-1", toolSummary: "Get agent status" },
   },
+  {
+    toolCallId: "lazy-present",
+    name: "call_mcp_tool",
+    title: "MCP Tool present_artifact",
+    kind: "execute",
+    rawInput: {
+      ServerName: "paseo",
+      ToolName: "present_artifact",
+      Arguments: { kind: "markdown", title: "Latency report", content: "# Summary" },
+    },
+    rawOutput: 'Presented markdown "Latency report" (/tmp/report.md) to the user.',
+  },
+  {
+    toolCallId: "lazy-no-args",
+    name: "call_mcp_tool",
+    title: "MCP Tool getCurrentUser",
+    kind: "execute",
+    rawInput: {
+      ServerName: "iWiki",
+      ToolName: "getCurrentUser",
+    },
+    content: [{ type: "content", content: { type: "text", text: '{"user":"alice"}' } }],
+  },
+  {
+    toolCallId: "lazy-title-only",
+    name: "call_mcp_tool",
+    title: "MCP Tool om_recall",
+    kind: "execute",
+  },
 ];
 
 it.each(["live", "replay"] as const)(
@@ -690,6 +719,30 @@ it.each(["live", "replay"] as const)(
       expect(completed.ambiguous).toMatchObject({
         name: "mcp_paseo_get_agent_status",
         detail: { type: "unknown", input: { agentId: "agent-1" }, output: null },
+      });
+      expect(completed["lazy-present"]).toMatchObject({
+        name: "paseo.present_artifact",
+        detail: {
+          type: "unknown",
+          input: { kind: "markdown", title: "Latency report", content: "# Summary" },
+          output: 'Presented markdown "Latency report" (/tmp/report.md) to the user.',
+        },
+      });
+      expect(completed["lazy-no-args"]).toMatchObject({
+        name: "iWiki.getCurrentUser",
+        detail: {
+          type: "unknown",
+          input: {},
+          output: '{"user":"alice"}',
+        },
+      });
+      expect(completed["lazy-title-only"]).toMatchObject({
+        name: "om_recall",
+        detail: {
+          type: "unknown",
+          input: null,
+          output: null,
+        },
       });
       if (source === "live") {
         expect(calls()).toContainEqual(
