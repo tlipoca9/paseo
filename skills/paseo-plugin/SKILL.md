@@ -39,7 +39,7 @@ Build only on the registrations below. If no registration fits what the user wan
 
 ### Client contributions
 
-Register these on `client` in `index.client.tsx`. Each returns a remover. `addHeaderButton` and `addComposerPill` return `{ update, remove }` instead.
+Register these on `client` in `index.client.tsx`. Each returns a remover. `addHeaderButton`, `addComposerPill`, and `addActivityIndicator` return `{ update, remove }` instead.
 
 | Registration                                    | Use it for                                                                                                                   | Docs section                                 | Example                             |
 | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | ----------------------------------- |
@@ -47,12 +47,13 @@ Register these on `client` in `index.client.tsx`. Each returns a remover. `addHe
 | `addSidebarHeaderItem`, `addSidebarFooterItem`  | Sidebar rows, drawn with `SidebarRow`, that open a screen or a popover                                                       | Reference > Sidebar items                    | `hosts`                             |
 | `addSidebarView`                                | A replacement for the sidebar list. The user selects it in Settings > Sidebar.                                               | Sidebar views                                | `sidebar-views`                     |
 | `addWorkspaceRowBadgeItem`                      | Badges under each workspace title, drawn with `WorkspaceRowBadge`                                                            | Reference > Workspace row badge items        | `workspace-row-badges`              |
-| `addWorkspacePanel`, `addAgentPanel`            | A tab beside agents, terminals, and files. Add `locations: ["explorer"]` to show it in the Explorer.                         | Reference > Workspace panels                 | `local-plugin`                      |
+| `addWorkspacePanel`, `addAgentPanel`            | A tab beside agents, terminals, and files. Set `locations` to `["workspace"]`, `["explorer"]`, `["drawer"]` (bottom drawer, Cmd+J / Ctrl+Shift+J), or any combination. | Reference > Workspace panels | `local-plugin` |
 | `addFilePanel`                                  | A view or editor for files that match `files: { extensions, filenames }`                                                     | Reference > File panels                      | `pdf-panel`, `markdown-panel`       |
 | `addCommandCenterItem`                          | A global, workspace, or agent action in the Command Center                                                                   | Reference > Command Center items             | `local-plugin`                      |
 | `addSlashCommand`                               | A `/name args` command that runs plugin code and sends nothing to the agent                                                  | Reference > Slash commands                   | `translations`                      |
 | `addHeaderButton`                               | An action, menu, or popover in the workspace header                                                                          | Reference > Header buttons                   | `buttons`                           |
 | `addComposerPill`                               | A button above the composer of one agent, beside Tasks and Subagents                                                         | Reference > Composer pills                   | `local-plugin`                      |
+| `addActivityIndicator`                          | A workspace or agent status indicator (`idle`, `running`, `attention`, `danger`) shown on the workspace header drawer toggle, with optional `panelId` metadata | `packages/plugin/src/client/contracts.ts`    |                                     |
 | `addComposerItem`                               | Composer controls that change the prompt, model, mode, provider options, or agent metadata through `useComposer()`           | Reference > Composer items                   | `composer-controls`                 |
 | `addNewWorkspaceItem`                           | A field on the New workspace screen that sets the branch, base, isolation, or workspace metadata through `useNewWorkspace()` | Reference > New workspace items              | `new-workspace-issues`              |
 | `addAttachmentSource`                           | Outside resources, such as issues, that the user searches and attaches to a prompt                                           | Reference > Add a composer attachment source | `linear`                            |
@@ -168,10 +169,11 @@ Cleanup can be async. Use it to release the timers, watchers, sockets, and subsc
 
 Client code runs on desktop, in browsers, and on iOS and Android. A component that works in the browser and crashes on a phone is the most common plugin bug.
 
-- Use React Native primitives: `View`, `Text`, `Pressable`, `ScrollView`, and `TextInput`.
+- Use React Native layout components: `View`, `Text`, and `Pressable`.
 - Do not use HTML elements, `className`, CSS strings, `onClick`, or DOM globals.
 - Do not add `"DOM"` to `tsconfig.json` or write `/// <reference lib="dom" />`. Put DOM code only in `client/web.ts`, gate each export on `Platform.OS === "web"`, and give native a fallback or a no-op.
-- Take every color from `theme.colors`. Text without a color is black and cannot be read in dark themes. Use `foreground` for text, `foregroundMuted` for labels, and `surface0` for the root view.
+- Take colors, radii, spacing, and typography from `theme` (`theme.colors`, `theme.radius`, `theme.spacing`, `theme.fontSize`, `theme.fontFamily`). Text without a color is black and cannot be read in dark themes. Use `surface0` through `surface3` for backgrounds, `surfaceCode` for code blocks, `foreground`, `foregroundMuted`, and `foregroundSubtle` for text, and `statusSuccess`, `statusWarning`, `statusDanger`, and `statusInfo` (with `*Tint` backgrounds) for status cues.
+- Import shared host UI controls from `@getpaseo/plugin/client/ui` instead of rebuilding them: `Button`, `IconButton`, `CopyButton`, `Badge`, `SegmentedControl`, `SearchField`, `PaneToolbar`, `Card`, `Alert`, `EmptyState`, `CodeText` (monospace text tagged so web UI fonts never override it), `Icon`, `Modal`, `Markdown`, `ScrollView`, `FlatList`, `TextInput`, `Loading`, `ExternalLink`, and `useToast`.
 - Use `layout.compact` for padding and stacking. It is true on phones and narrow windows.
 - Set `icon` fields to a [Lucide](https://lucide.dev/icons/) name, an inline `{ svg }`, or a component. Do not import `lucide-react-native` or `react-native-svg`.
 
@@ -244,6 +246,51 @@ export default function contribute(client: PluginClientContext) {
 ```
 
 Register a panel that belongs to one agent with `addAgentPanel`, and read `params.agentId` in it. Command Center callbacks receive `paseo`, `rpc`, `openScreen`, and, in workspace and agent context, `workspaceLayout`, which opens and arranges panes and tabs (Reference > Workspace layout; it names the release that added it).
+
+### Add a drawer panel and activity indicator
+
+Put background or inspector panels in the bottom drawer with `locations: ["drawer"]`, and report live status with `addActivityIndicator` so the composer and sidebar stay uncluttered. Indicator IDs must match `/^[a-z][a-z0-9-]*$/` (lowercase letters, digits, and hyphens; uniqueness is scoped by `(id, workspaceId, agentId)`).
+
+```tsx
+// index.client.tsx
+import type { PluginAgentPanelProps, PluginClientContext } from "@getpaseo/plugin/client";
+import { Badge, CodeText, PaneToolbar } from "@getpaseo/plugin/client/ui";
+import { View } from "react-native";
+
+function TasksDrawer({ theme, params }: PluginAgentPanelProps) {
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      <PaneToolbar>
+        <Badge label="Running" tone="accent" dot size="xs" />
+        <CodeText size="xs" tone="muted">
+          {params.agentId}
+        </CodeText>
+      </PaneToolbar>
+    </View>
+  );
+}
+
+export default function contribute(client: PluginClientContext) {
+  const removePanel = client.addAgentPanel({
+    id: "tasks",
+    title: "Tasks",
+    icon: "Terminal",
+    locations: ["drawer"],
+    Component: TasksDrawer,
+  });
+  const indicator = client.addActivityIndicator({
+    id: "tasks-activity",
+    workspaceId: "ws-1",
+    tone: "running",
+    panelId: "tasks",
+    label: "1 task running",
+  });
+  return () => {
+    indicator.remove();
+    removePanel();
+  };
+}
+```
 
 ### Add a screen and a sidebar item
 

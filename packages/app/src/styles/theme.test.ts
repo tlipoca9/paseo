@@ -46,7 +46,7 @@ describe("Theme catalog", () => {
     expect(getNextThemePreference("pureBlack")).toBe("light");
   });
 
-  it("provides dedicated code surfaces and info status tokens for Warm Studio and pure-black themes", () => {
+  it("provides dedicated code surfaces and info status tokens for warmDark, paperLight, lumenTwilight, and pureBlack themes", () => {
     expect(darkWarmTheme.colors.surfaceCode).toBe("#161513");
     expect(lightPaperTheme.colors.surfaceCode).toBe("#f4f1eb");
     expect(darkLumenTwilightTheme.colors.surfaceCode).toBe("#13151c");

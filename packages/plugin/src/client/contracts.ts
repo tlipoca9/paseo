@@ -176,7 +176,7 @@ export interface PluginActivityIndicatorContribution<Text extends PluginText = s
   workspaceId: string;
   agentId?: string;
   tone: PluginActivityTone;
-  /** Optional drawer panel id (`<panelId>` or `<pluginId>/<panelId>`) to focus when opened. */
+  /** Optional drawer panel id (`<panelId>` or `<pluginId>/<panelId>`) associated with this indicator. */
   panelId?: string;
   /** Optional accessible label describing the quiet activity indicator. */
   label?: Text;

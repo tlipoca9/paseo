@@ -1,9 +1,7 @@
 /*
- * Constraint brief (Refactoring UI):
- * - Primary: system health status at a glance (CPU sparkline + Mem/Disk bars + Services tree)
- * - Secondary: service sub-nodes (wxwork -> ES) and detail summaries
- * - Tertiary: section labels & metadata tooltips
- * - Tokens: Paseo Unistyles theme.colors (surface1, surface2, border, foreground*, success, warning, destructive, info)
+ * Web system health monitor rendered in the extensions rail: CPU sparkline,
+ * memory and disk meters, and a collapsible service status tree.
+ * Derives colors from Paseo's Unistyles `theme.colors`.
  */
 import { memo, useCallback, useEffect, useId, useState } from "react";
 import { Pressable, Text, View } from "react-native";
