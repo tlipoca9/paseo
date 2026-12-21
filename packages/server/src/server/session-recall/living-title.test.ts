@@ -99,6 +99,7 @@ describe("LivingTitleService", () => {
       providers: unknown[];
     }) => Promise<LivingTitleDecision>;
     providers?: Array<{ provider: string; model?: string | null }>;
+    hostInstructions?: string;
   }) {
     const dir = createTempDir();
     cleanupDirs.push(dir);
@@ -149,6 +150,9 @@ describe("LivingTitleService", () => {
       agentStorage: storage,
       timeline,
       sessionRecallIndex: recallIndex,
+      readDaemonConfig: options?.hostInstructions
+        ? () => ({ metadataGeneration: { instructions: options.hostInstructions } })
+        : undefined,
       logger,
       deps: {
         resolveStructuredGenerationProviders: resolveProviders as never,
@@ -494,5 +498,43 @@ describe("LivingTitleService", () => {
     expect(h.recallIndex.getState("agent-stable")?.recapSummary).toBe(
       "Polishing recall index edge cases.",
     );
+  });
+
+  test("defaults initial and topic-shift prompts to Simplified Chinese and forwards host metadata instructions", async () => {
+    const seenPrompts: string[] = [];
+    const h = await createHarness({
+      hostInstructions: "Prefer short action verbs.",
+      generateDecision: async ({ prompt }) => {
+        seenPrompts.push(prompt);
+        return {
+          shouldUpdate: true,
+          title: seenPrompts.length === 1 ? "修复 OAuth 刷新重试" : "重构底部抽屉布局",
+          recap:
+            seenPrompts.length === 1
+              ? "正在排查 OAuth 刷新重试死循环。"
+              : "已转向重构底部抽屉交互与样式。",
+        };
+      },
+    });
+
+    await h.seedAgent({
+      id: "agent-zh",
+      title: "Fix OAuth refresh retry",
+      titleSource: "provisional",
+    });
+
+    await h.appendTurn("agent-zh", "Fix OAuth token refresh loop", "Checking refresh interceptor.");
+    await h.service.evaluateAgentTurn("agent-zh");
+
+    await h.appendTurn("agent-zh", "Add unit tests", "Added.");
+    await h.appendTurn("agent-zh", "Run checks", "Passed.");
+    await h.appendTurn("agent-zh", "Switch to bottom drawer layout", "Starting drawer work.");
+    await h.service.evaluateAgentTurn("agent-zh");
+
+    expect(seenPrompts).toHaveLength(2);
+    for (const prompt of seenPrompts) {
+      expect(prompt).toContain("Default to Simplified Chinese (简体中文)");
+      expect(prompt).toContain("Prefer short action verbs.");
+    }
   });
 });
