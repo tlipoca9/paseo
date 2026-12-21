@@ -8,6 +8,11 @@ import {
   type CommandCenterWorkspaceResult,
 } from "./results";
 import type { CommandCenterTab } from "./tabs";
+import {
+  mergeSessionRecallWithWorkspaces,
+  type HostSessionRecallHit,
+  type OpenRecallAgentInput,
+} from "./session-recall";
 import type { WorkspaceRanker } from "./workspace-search";
 
 /**
@@ -19,6 +24,7 @@ const RECENT_WORKSPACE_LIMIT = 3;
 export interface CommandCenterSectionTitles {
   recentWorkspaces: string;
   workspaces: string;
+  memoryMatches?: string;
   files: string;
 }
 
@@ -44,6 +50,10 @@ export interface CommandCenterSectionsInput {
   currentWorkspaceId: string | null;
   contributions: readonly CommandCenterContribution[];
   files: readonly CommandCenterFileResult[];
+  /** Optional daemon session recall hits for the current query. */
+  recallHits?: readonly HostSessionRecallHit[];
+  showHost?: boolean;
+  openRecallAgent?: (input: OpenRecallAgentInput) => void;
   titles: CommandCenterSectionTitles;
 }
 
@@ -62,7 +72,9 @@ function recentWorkspacesSection(input: CommandCenterSectionsInput): CommandCent
 }
 
 /** Active matches first; archived ones are appended, so active rows never move when they land. */
-function workspacesSection(input: CommandCenterSectionsInput): CommandCenterResultSection {
+function workspacesAndRecallSections(
+  input: CommandCenterSectionsInput,
+): CommandCenterResultSection[] {
   const listed =
     input.query.trim() || input.showBackground
       ? input.workspaces
@@ -73,13 +85,48 @@ function workspacesSection(input: CommandCenterSectionsInput): CommandCenterResu
         keepUnmatched: input.archivedMatchedByHost,
       })
     : [];
-  return {
-    id: "workspaces",
-    band: PINNED_SECTION_BAND,
-    rank: 2,
-    title: input.titles.workspaces,
-    results: [...active, ...archived],
-  };
+  const rankedWorkspaces = [...active, ...archived];
+  const recallHits = input.query.trim() ? (input.recallHits ?? []) : [];
+
+  if (recallHits.length === 0 || !input.openRecallAgent) {
+    return [
+      {
+        id: "workspaces",
+        band: PINNED_SECTION_BAND,
+        rank: 2,
+        title: input.titles.workspaces,
+        results: rankedWorkspaces,
+      },
+    ];
+  }
+
+  const merged = mergeSessionRecallWithWorkspaces({
+    rankedWorkspaces,
+    allWorkspaces: [...input.workspaces, ...input.archivedWorkspaces],
+    recallHits,
+    showHost: input.showHost ?? false,
+    openRecallAgent: input.openRecallAgent,
+  });
+
+  const result: CommandCenterResultSection[] = [
+    {
+      id: "workspaces",
+      band: PINNED_SECTION_BAND,
+      rank: 2,
+      title: input.titles.workspaces,
+      results: merged.enrichedWorkspaces,
+    },
+  ];
+  if (merged.deepRecallRows.length > 0) {
+    result.push({
+      id: "memory-recall",
+      band: PINNED_SECTION_BAND,
+      rank: 3,
+      title: input.titles.memoryMatches ?? input.titles.workspaces,
+      results: merged.deepRecallRows,
+    });
+  }
+  return result;
 }
 
 function filesSection(input: CommandCenterSectionsInput): CommandCenterResultSection {
@@ -106,10 +153,10 @@ export function buildCommandCenterSections(
     case "all": {
       const actions = buildContributionSections(input.contributions, input.query);
       if (!input.query.trim()) return [recentWorkspacesSection(input), ...actions];
-      return [...actions, workspacesSection(input), filesSection(input)];
+      return [...actions, ...workspacesAndRecallSections(input), filesSection(input)];
     }
     case "workspaces":
-      return [workspacesSection(input)];
+      return workspacesAndRecallSections(input);
     case "files":
       return [filesSection(input)];
     case "actions":

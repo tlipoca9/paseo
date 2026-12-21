@@ -19,7 +19,12 @@ import {
   type SidebarShortcutModel,
   type SidebarShortcutSection,
 } from "@/utils/sidebar-shortcuts";
-import { statusWorkspaceGroups, type SidebarWorkspaceGroup } from "./sidebar-labels";
+import {
+  recentWorkspaceGroups,
+  statusWorkspaceGroups,
+  type SidebarWorkspaceGroup,
+} from "./sidebar-labels";
+import { buildRecentGroups } from "./sidebar-recent-groups";
 
 export interface SidebarProjection {
   pinnedGroups: PinnedSidebarGroups;
@@ -92,7 +97,7 @@ export function buildSidebarProjection(input: SidebarProjectionInput): SidebarPr
   };
 }
 
-/** Project mode keeps its project headers and groups nothing; status mode groups the rows. */
+/** Project mode keeps its project headers and groups nothing; status and recent modes group rows. */
 function buildWorkspaceGroups(
   input: SidebarProjectionInput,
   unpinnedWorkspaces: SidebarWorkspaceEntry[],
@@ -100,6 +105,10 @@ function buildWorkspaceGroups(
   switch (input.groupMode) {
     case "project":
       return [];
+    case "recent":
+      return recentWorkspaceGroups(
+        buildRecentGroups(unpinnedWorkspaces, input.projectNamesByViewKey, input.t),
+      );
     case "status":
       return statusWorkspaceGroups(
         buildStatusGroups(unpinnedWorkspaces, input.projectNamesByViewKey, input.t),

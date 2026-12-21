@@ -1,3 +1,4 @@
+import type { SessionRecallMatchSource, SessionRecallTopic } from "@getpaseo/protocol/messages";
 import {
   type MatchClass,
   scoreMatch,
@@ -75,6 +76,17 @@ export interface CommandCenterWorkspaceAgent {
   provider: string;
 }
 
+/** Session memory/transcript recall metadata attached to a workspace result. */
+export interface CommandCenterWorkspaceRecall {
+  agentId: string;
+  matchSource: SessionRecallMatchSource;
+  snippet: string;
+  matchSeq: number | null;
+  recap: string | null;
+  topics: readonly SessionRecallTopic[];
+  updatedAt: string;
+}
+
 export interface CommandCenterWorkspaceResult {
   kind: "workspace";
   id: string;
@@ -91,6 +103,8 @@ export interface CommandCenterWorkspaceResult {
   agents: readonly CommandCenterWorkspaceAgent[];
   /** The agent the query matched better than the workspace's own text. Drawn as a third line. */
   matchedAgent: CommandCenterWorkspaceAgent | null;
+  /** Recall hit metadata when matched or enriched by daemon FTS5 / observational memory. */
+  recall?: CommandCenterWorkspaceRecall;
   archived: boolean;
   /** Started by automation rather than the user. Found by a query, never listed as recent. */
   background: boolean;
@@ -246,7 +260,9 @@ function contributionSearchFields(
 
 /** How many lines of text the row draws, which decides its height. */
 function resultLineCount(result: CommandCenterResult): 1 | 2 | 3 {
-  if (result.kind === "workspace") return result.matchedAgent ? 3 : 2;
+  if (result.kind === "workspace") {
+    return result.matchedAgent || result.recall?.snippet ? 3 : 2;
+  }
   if (result.kind === "file") return 1;
   const presentation = result.contribution.presentation;
   return presentation.kind === "action" && presentation.subtitle ? 2 : 1;

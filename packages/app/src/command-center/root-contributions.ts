@@ -5,35 +5,53 @@ export interface GroupingCommandCenterSource {
   groupMode: SidebarGroupMode;
   labels: {
     section: string;
+    groupByRecent: string;
     groupByProject: string;
     groupByStatus: string;
   };
   icons: {
+    recent?: CommandCenterIcon;
     project?: CommandCenterIcon;
     status?: CommandCenterIcon;
   };
   setGroupMode(mode: SidebarGroupMode): void;
 }
 
-// One entry that always names the mode you are not in, so it can never read as a no-op.
-export function buildGroupingContribution(
+const GROUPING_MODES: readonly SidebarGroupMode[] = ["recent", "project", "status"];
+
+// Emit one entry for each sidebar grouping mode the user is not currently in.
+export function buildGroupingContributions(
   source: GroupingCommandCenterSource,
-): CommandCenterContribution {
-  // Collapse into nextGroupMode() from sidebar-view-store once #2504 lands.
-  const target: SidebarGroupMode = source.groupMode === "project" ? "status" : "project";
-  return {
-    id: "sidebar-grouping",
+): CommandCenterContribution[] {
+  const titleByMode: Record<SidebarGroupMode, string> = {
+    recent: source.labels.groupByRecent,
+    project: source.labels.groupByProject,
+    status: source.labels.groupByStatus,
+  };
+  const iconByMode: Record<SidebarGroupMode, CommandCenterIcon | undefined> = {
+    recent: source.icons.recent,
+    project: source.icons.project,
+    status: source.icons.status,
+  };
+  const keywordsByMode: Record<SidebarGroupMode, readonly string[]> = {
+    recent: ["group", "grouping", "sort", "sidebar", "recent", "timeline", "date"],
+    project: ["group", "grouping", "sort", "sidebar", "project", "repo"],
+    status: ["group", "grouping", "sort", "sidebar", "status"],
+  };
+
+  return GROUPING_MODES.filter((mode) => mode !== source.groupMode).map((target, index) => ({
+    id: `sidebar-grouping-${target}`,
     group: "actions",
     groupRank: 0,
-    rank: 8,
-    keywords: ["group", "grouping", "sort", "sidebar", "project", "status"],
+    rank: 8 + index,
+    keywords: keywordsByMode[target],
     visibility: "query",
     run: () => source.setGroupMode(target),
     presentation: {
       kind: "action",
-      title: target === "status" ? source.labels.groupByStatus : source.labels.groupByProject,
+      title: titleByMode[target],
       sectionTitle: source.labels.section,
-      icon: target === "status" ? source.icons.status : source.icons.project,
+      icon: iconByMode[target],
     },
-  };
+  }));
 }

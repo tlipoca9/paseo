@@ -45,6 +45,7 @@ import {
   type AgentBackgroundWorkItem,
 } from "./agent/background-work/index.js";
 import type { FinishSubscriptions } from "./agent/finish-subscriptions/index.js";
+import type { SessionRecallIndex } from "./session-recall/index.js";
 import type { AgentFinishSubscriptionItemPayload } from "@getpaseo/protocol/messages";
 import equal from "fast-deep-equal";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
@@ -629,6 +630,7 @@ export interface SessionOptions {
   agentMessages: AgentMessageDelivery;
   agentQueue?: AgentQueueBackend;
   finishSubscriptions?: Pick<FinishSubscriptions, "list" | "subscribe">;
+  sessionRecallIndex?: SessionRecallIndex;
   creationService: Pick<CreationService, "create" | "subscribe">;
   projectRegistry: ProjectRegistry;
   workspaceRegistry: WorkspaceRegistry;
@@ -1069,6 +1071,7 @@ export class Session {
   private readonly ownsAgentQueue: boolean;
   private readonly createAgentLifecycleDispatch: CreateAgentLifecycleDispatch;
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
+  private readonly sessionRecallIndex?: SessionRecallIndex;
 
   constructor(options: SessionOptions) {
     const {
@@ -1131,6 +1134,7 @@ export class Session {
       getWebSocketRuntimeMetrics,
     } = options;
     this.browserToolsBroker = options.browserToolsBroker;
+    this.sessionRecallIndex = options.sessionRecallIndex;
     this.createNetworkTunnelTicket = createNetworkTunnelTicket;
     this.clientId = clientId;
     this.authorization = new SessionAuthorization(permissions);
@@ -3934,6 +3938,10 @@ export class Session {
         return this.handleFetchAgents(msg);
       case "fetch_agent_history_request":
         return this.handleFetchAgentHistory(msg);
+      case "search_session_recall_request":
+        return this.handleSearchSessionRecall(msg);
+      case "get_session_recap_request":
+        return this.handleGetSessionRecap(msg);
       case "fetch_recent_provider_sessions_request":
         return this.handleFetchRecentProviderSessions(msg);
       case "fetch_agent_request":
@@ -8217,6 +8225,215 @@ export class Session {
     }
   }
 
+  private async resolveRecallAgentContext(agentId: string): Promise<{
+    workspaceId: string | null;
+    title: string | null;
+  }> {
+    const live = this.agentManager.getAgent(agentId);
+    const stored = await this.agentStorage.get(agentId);
+    return {
+      workspaceId: live?.workspaceId ?? stored?.workspaceId ?? null,
+      title: stored?.title ?? null,
+    };
+  }
+
+  private async handleSearchSessionRecall(
+    request: Extract<SessionInboundMessage, { type: "search_session_recall_request" }>,
+  ): Promise<void> {
+    try {
+      if (!this.sessionRecallIndex) {
+        this.emit({
+          type: "search_session_recall_response",
+          payload: {
+            requestId: request.requestId,
+            hits: [],
+          },
+        });
+        return;
+      }
+
+      // Bounded lazy backfill so recent unindexed sessions are searchable without blocking.
+      await this.sessionRecallIndex.backfillBatch({
+        limit: 15,
+        resolveContext: (agentId) => this.resolveRecallAgentContext(agentId),
+      });
+
+      const limit = request.limit ?? 20;
+      const includeArchived = request.includeArchived === true;
+      const rawMatches = this.sessionRecallIndex.search({
+        query: request.query,
+        limit: Math.min(limit * 2, 100),
+        workspaceId: request.workspaceId,
+      });
+
+      const placementCache = new Map<string, ProjectPlacementPayload | null>();
+      const getPlacement = async (
+        workspaceId: string | null,
+      ): Promise<ProjectPlacementPayload | null> => {
+        if (!workspaceId) return null;
+        if (placementCache.has(workspaceId)) {
+          return placementCache.get(workspaceId) ?? null;
+        }
+        const placement = await this.buildProjectPlacementForWorkspaceId(workspaceId).catch(
+          () => null,
+        );
+        placementCache.set(workspaceId, placement);
+        return placement;
+      };
+
+      const hits: import("@getpaseo/protocol/messages").SessionRecallHit[] = [];
+      for (const match of rawMatches) {
+        const live = this.agentManager.getAgent(match.agentId);
+        const stored = await this.agentStorage.get(match.agentId);
+        if (!live && !stored) {
+          continue;
+        }
+        if (live?.internal || stored?.internal) {
+          continue;
+        }
+        const workspaceId = live?.workspaceId ?? stored?.workspaceId ?? match.workspaceId ?? null;
+        if (request.workspaceId && workspaceId !== request.workspaceId) {
+          continue;
+        }
+        const workspaceRecord = workspaceId ? await this.workspaceRegistry.get(workspaceId) : null;
+        const archived = Boolean(stored?.archivedAt || workspaceRecord?.archivedAt);
+        if (archived && !includeArchived) {
+          continue;
+        }
+        const placement = await getPlacement(workspaceId);
+        const updatedAt =
+          match.updatedAt ||
+          live?.updatedAt.toISOString() ||
+          stored?.lastActivityAt ||
+          stored?.updatedAt ||
+          new Date(0).toISOString();
+
+        hits.push({
+          agentId: match.agentId,
+          workspaceId,
+          title: stored?.title ?? null,
+          workspaceName: placement?.workspaceName ?? null,
+          projectName: placement?.projectName ?? null,
+          matchSource: match.matchSource,
+          snippet: match.snippet,
+          matchSeq: match.matchSeq,
+          recap: match.recap,
+          topics: match.topics,
+          updatedAt,
+          archived,
+        });
+
+        if (hits.length >= limit) {
+          break;
+        }
+      }
+
+      this.emit({
+        type: "search_session_recall_response",
+        payload: {
+          requestId: request.requestId,
+          hits,
+        },
+      });
+    } catch (error) {
+      const code = error instanceof SessionRequestError ? error.code : "search_session_recall_failed";
+      const message = error instanceof Error ? error.message : "Failed to search session recall";
+      this.sessionLogger.error({ err: error }, "Failed to handle search_session_recall_request");
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: request.requestId,
+          requestType: request.type,
+          error: message,
+          code,
+        },
+      });
+    }
+  }
+
+  private async handleGetSessionRecap(
+    request: Extract<SessionInboundMessage, { type: "get_session_recap_request" }>,
+  ): Promise<void> {
+    try {
+      let targetAgentId = request.agentId ?? null;
+      let targetWorkspaceId = request.workspaceId ?? null;
+      let title: string | null = null;
+      let fallbackLatestActivityAt: string | null = null;
+
+      if (targetAgentId) {
+        const live = this.agentManager.getAgent(targetAgentId);
+        const stored = await this.agentStorage.get(targetAgentId);
+        targetWorkspaceId = live?.workspaceId ?? stored?.workspaceId ?? targetWorkspaceId;
+        title = stored?.title ?? null;
+        fallbackLatestActivityAt =
+          live?.updatedAt.toISOString() ?? stored?.lastActivityAt ?? stored?.updatedAt ?? null;
+      } else if (targetWorkspaceId) {
+        const candidates = (await this.agentStorage.listByWorkspace(targetWorkspaceId))
+          .filter((record) => !record.internal)
+          .sort((a, b) => {
+            const left = Date.parse(a.lastActivityAt ?? a.updatedAt) || 0;
+            const right = Date.parse(b.lastActivityAt ?? b.updatedAt) || 0;
+            return right - left;
+          });
+        const primary = candidates[0] ?? null;
+        if (primary) {
+          targetAgentId = primary.id;
+          const live = this.agentManager.getAgent(primary.id);
+          title = primary.title ?? null;
+          fallbackLatestActivityAt =
+            live?.updatedAt.toISOString() ?? primary.lastActivityAt ?? primary.updatedAt ?? null;
+        }
+      }
+
+      if (!targetAgentId || !this.sessionRecallIndex) {
+        this.emit({
+          type: "get_session_recap_response",
+          payload: {
+            requestId: request.requestId,
+            agentId: targetAgentId,
+            workspaceId: targetWorkspaceId,
+            title,
+            recap: null,
+            topics: [],
+            latestActivityAt: fallbackLatestActivityAt,
+          },
+        });
+        return;
+      }
+
+      const recapResult = await this.sessionRecallIndex.getRecap(targetAgentId, {
+        workspaceId: targetWorkspaceId,
+        title,
+      });
+
+      this.emit({
+        type: "get_session_recap_response",
+        payload: {
+          requestId: request.requestId,
+          agentId: targetAgentId,
+          workspaceId: targetWorkspaceId,
+          title,
+          recap: recapResult.recap,
+          topics: recapResult.topics,
+          latestActivityAt: recapResult.latestActivityAt ?? fallbackLatestActivityAt,
+        },
+      });
+    } catch (error) {
+      const code = error instanceof SessionRequestError ? error.code : "get_session_recap_failed";
+      const message = error instanceof Error ? error.message : "Failed to get session recap";
+      this.sessionLogger.error({ err: error }, "Failed to handle get_session_recap_request");
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: request.requestId,
+          requestType: request.type,
+          error: message,
+          code,
+        },
+      });
+    }
+  }
+
   private async handleFetchRecentProviderSessions(
     request: Extract<SessionInboundMessage, { type: "fetch_recent_provider_sessions_request" }>,
   ): Promise<void> {
@@ -10706,7 +10923,9 @@ export class Session {
     const stored = await this.agentStorage.get(agentId);
     if (stored && !stored.title && !stored.lastUserMessageAt) {
       const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: text });
-      if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
+      if (provisionalTitle) {
+        await this.agentManager.setTitle(agentId, provisionalTitle, { source: "provisional" });
+      }
     }
   }
 
@@ -10875,7 +11094,11 @@ export class Session {
           const stored = await this.agentStorage.get(agentId);
           if (stored && !stored.title && !stored.lastUserMessageAt && msg.text) {
             const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
-            if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
+            if (provisionalTitle) {
+              await this.agentManager.setTitle(agentId, provisionalTitle, {
+                source: "provisional",
+              });
+            }
           }
           if (switched.disposition === "turn_started") {
             try {

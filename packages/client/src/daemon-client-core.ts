@@ -1151,6 +1151,35 @@ export type FetchAgentHistoryOptions = Omit<FetchAgentHistoryRequest, "type" | "
 };
 export type FetchAgentHistoryEntry = FetchAgentHistoryPayload["entries"][number];
 export type FetchAgentHistoryPageInfo = FetchAgentHistoryPayload["pageInfo"];
+export type SearchSessionRecallPayload = Extract<
+  SessionOutboundMessage,
+  { type: "search_session_recall_response" }
+>["payload"];
+type SearchSessionRecallRequest = Extract<
+  SessionInboundMessage,
+  { type: "search_session_recall_request" }
+>;
+export type SearchSessionRecallOptions = Omit<
+  SearchSessionRecallRequest,
+  "type" | "requestId"
+> & {
+  requestId?: string;
+  signal?: AbortSignal;
+  timeout?: number;
+};
+export type GetSessionRecapPayload = Extract<
+  SessionOutboundMessage,
+  { type: "get_session_recap_response" }
+>["payload"];
+type GetSessionRecapRequest = Extract<
+  SessionInboundMessage,
+  { type: "get_session_recap_request" }
+>;
+export type GetSessionRecapOptions = Omit<GetSessionRecapRequest, "type" | "requestId"> & {
+  requestId?: string;
+  signal?: AbortSignal;
+  timeout?: number;
+};
 type FetchRecentProviderSessionsPayload = Extract<
   SessionOutboundMessage,
   { type: "fetch_recent_provider_sessions_response" }
@@ -3405,6 +3434,68 @@ export class DaemonClientCore {
       options: { skipQueue: true },
       select: (msg) => {
         if (msg.type !== "fetch_agent_history_response") {
+          return null;
+        }
+        if (msg.payload.requestId !== resolvedRequestId) {
+          return null;
+        }
+        return msg.payload;
+      },
+    });
+  }
+
+  async searchSessionRecall(
+    options: SearchSessionRecallOptions,
+  ): Promise<SearchSessionRecallPayload> {
+    const resolvedRequestId = this.createRequestId(options.requestId);
+    const message = this.codec.parseInbound({
+      type: "search_session_recall_request",
+      requestId: resolvedRequestId,
+      query: options.query,
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.includeArchived !== undefined
+        ? { includeArchived: options.includeArchived }
+        : {}),
+      ...(options.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
+    });
+    return this.sendRequest({
+      requestId: resolvedRequestId,
+      message,
+      options: {
+        skipQueue: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      },
+      select: (msg) => {
+        if (msg.type !== "search_session_recall_response") {
+          return null;
+        }
+        if (msg.payload.requestId !== resolvedRequestId) {
+          return null;
+        }
+        return msg.payload;
+      },
+    });
+  }
+
+  async getSessionRecap(options?: GetSessionRecapOptions): Promise<GetSessionRecapPayload> {
+    const resolvedRequestId = this.createRequestId(options?.requestId);
+    const message = this.codec.parseInbound({
+      type: "get_session_recap_request",
+      requestId: resolvedRequestId,
+      ...(options?.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
+      ...(options?.agentId !== undefined ? { agentId: options.agentId } : {}),
+    });
+    return this.sendRequest({
+      requestId: resolvedRequestId,
+      message,
+      options: {
+        skipQueue: true,
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.timeout !== undefined ? { timeout: options.timeout } : {}),
+      },
+      select: (msg) => {
+        if (msg.type !== "get_session_recap_response") {
           return null;
         }
         if (msg.payload.requestId !== resolvedRequestId) {

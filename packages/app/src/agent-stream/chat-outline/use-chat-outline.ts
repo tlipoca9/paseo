@@ -3,6 +3,11 @@ import type { AgentTimelinePromptIndexPayload } from "@getpaseo/client/internal/
 import { isWeb } from "@/constants/platform";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import {
+  clearTimelineJump,
+  publishActiveTimelinePromptSeq,
+  usePendingTimelineJump,
+} from "@/stores/timeline-jump-intent-store";
 import { planTimelinePromptJump } from "@/timeline/timeline-sync-plan";
 import type { StreamItem } from "@/types/stream";
 import type { NearBottom } from "../near-bottom";
@@ -90,6 +95,7 @@ export function useChatOutline({
   const [index, setIndex] = useState<AgentTimelinePromptIndexPayload | null>(null);
   const [pendingJump, setPendingJump] = useState<PendingPromptJump | null>(null);
   const [activePrompt] = useState(createActivePromptPublisher);
+  const pendingTimelineJump = usePendingTimelineJump(serverId, agentId);
   const readingSeqRef = useRef<number | null>(null);
   const pendingJumpRef = useRef<PendingPromptJump | null>(null);
   pendingJumpRef.current = pendingJump;
@@ -145,6 +151,11 @@ export function useChatOutline({
     };
   }, [agentId, enabled, serverId, timelineEpoch, latestPromptSeq]);
 
+  const publishActivePromptSeq = useStableEvent((seq: number | null) => {
+    activePrompt.publish(seq);
+    publishActiveTimelinePromptSeq(serverId, agentId, seq);
+  });
+
   // The transcript resolves display rows (including Markdown blocks and plugin cards) to
   // timeline positions. The outline uses the complete index, including unloaded prompts.
   const publishActivePrompt = useStableEvent(() => {
@@ -152,7 +163,7 @@ export function useChatOutline({
     const pinned = pinnedJumpRef.current;
     if (pinned !== null) {
       if (prompts.some((prompt) => prompt.seq === pinned.seq)) {
-        activePrompt.publish(pinned.seq);
+        publishActivePromptSeq(pinned.seq);
         return;
       }
       if (prompts.length > 0) {
@@ -160,10 +171,10 @@ export function useChatOutline({
       }
     }
     if (isAtLiveBottom && prompts.length > 0) {
-      activePrompt.publish(prompts.at(-1)!.seq);
+      publishActivePromptSeq(prompts.at(-1)!.seq);
       return;
     }
-    activePrompt.publish(resolveActivePromptSeq(prompts, readingSeqRef.current));
+    publishActivePromptSeq(resolveActivePromptSeq(prompts, readingSeqRef.current));
   });
 
   const reportReadingPosition = useStableEvent((seq: number | null) => {
@@ -208,8 +219,8 @@ export function useChatOutline({
     readingSeqRef.current = null;
     pinnedJumpRef.current = null;
     previousLatestPromptSeqRef.current = -1;
-    activePrompt.publish(null);
-  }, [activePrompt, agentId, timelineEpoch]);
+    publishActivePromptSeq(null);
+  }, [agentId, publishActivePromptSeq, serverId, timelineEpoch]);
 
   // Clear any bottom-clamped jump pin when a brand-new user prompt arrives so the rail
   // advances to the new turn at the bottom of the transcript.
@@ -302,6 +313,39 @@ export function useChatOutline({
         });
       });
   });
+
+  useEffect(() => {
+    if (!pendingTimelineJump || !enabled || timelineEpoch === null || index === null) {
+      return;
+    }
+    clearTimelineJump(serverId, agentId, pendingTimelineJump.requestId);
+    const hasExactItem =
+      prompts.some((prompt) => prompt.seq === pendingTimelineJump.seq) ||
+      Boolean(
+        findLoadedItem(
+          loadedTail,
+          loadedHead,
+          (item) => item.timelineCursor?.seq === pendingTimelineJump.seq,
+        ),
+      );
+    const targetSeq = hasExactItem
+      ? pendingTimelineJump.seq
+      : (resolveActivePromptSeq(prompts, pendingTimelineJump.seq) ??
+        prompts[0]?.seq ??
+        pendingTimelineJump.seq);
+    jumpToPrompt(targetSeq);
+  }, [
+    agentId,
+    enabled,
+    index,
+    jumpToPrompt,
+    loadedHead,
+    loadedTail,
+    pendingTimelineJump,
+    prompts,
+    serverId,
+    timelineEpoch,
+  ]);
 
   return { prompts, activePrompt, jumpToPrompt, reportReadingPosition };
 }

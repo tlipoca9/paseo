@@ -302,62 +302,34 @@ interface SharedSemanticInput {
 }
 
 function buildSemanticColors(input: SharedSemanticInput) {
-  const sidebarStates = deriveSurfaceStates(input.surfaceSidebar, input.foreground, input.mode);
-  const isLight = input.mode === "light";
+  const { mode, selectionBackground, terminalBlack, terminalBrightBlack, ...rest } = input;
+  const sidebarStates = deriveSurfaceStates(rest.surfaceSidebar, rest.foreground, mode);
+  const isLight = mode === "light";
   return {
-    surface0: input.surface0,
-    surface1: input.surface1,
-    surface2: input.surface2,
-    surface3: input.surface3,
-    surface4: input.surface4,
-    surfaceCode: input.surfaceCode,
-    surfaceSidebar: input.surfaceSidebar,
-    surfaceSidebarHover: input.surfaceSidebarHover ?? sidebarStates.hover,
-    surfaceSidebarSelected: input.surfaceSidebarSelected ?? sidebarStates.selected,
-    foregroundSidebarHover: input.foregroundSidebarHover ?? input.foregroundExtraMuted,
-    foregroundSidebarSelected: input.foregroundSidebarSelected ?? input.foregroundExtraMuted,
-    treeGuide: deriveTreeGuide(input.surfaceSidebar, input.foreground, input.mode),
-    surfaceWorkspace: input.surfaceWorkspace,
-    interactionHighlight: input.interactionHighlight,
-
-    foreground: input.foreground,
-    foregroundMuted: input.foregroundMuted,
-    foregroundExtraMuted: input.foregroundExtraMuted,
-
-    border: input.border,
-    borderAccent: input.borderAccent,
-
-    accent: input.accent,
-    accentBright: input.accentBright,
-    accentForeground: input.accentForeground,
-
-    destructive: input.destructive,
-    destructiveForeground: input.destructiveForeground,
-    success: input.accent,
-
-    background: input.surface0,
-    popover: input.popover,
-    popoverForeground: input.foreground,
-    primary: input.primary,
-    primaryForeground: input.primaryForeground,
-    mutedForeground: input.foregroundMuted,
-    ring: input.ring,
-
+    ...rest,
+    surfaceSidebarHover: rest.surfaceSidebarHover ?? sidebarStates.hover,
+    surfaceSidebarSelected: rest.surfaceSidebarSelected ?? sidebarStates.selected,
+    foregroundSidebarHover: rest.foregroundSidebarHover ?? rest.foregroundExtraMuted,
+    foregroundSidebarSelected: rest.foregroundSidebarSelected ?? rest.foregroundExtraMuted,
+    treeGuide: deriveTreeGuide(rest.surfaceSidebar, rest.foreground, mode),
+    success: rest.accent,
+    background: rest.surface0,
+    popoverForeground: rest.foreground,
+    mutedForeground: rest.foregroundMuted,
     ...(isLight ? lightDiffColors : darkDiffColors),
     ...(isLight ? lightStatusColors : darkStatusColors),
     ...(isLight ? lightStatusTints : darkStatusTints),
     ...(isLight ? lightStatusDotColors : darkStatusDotColors),
-
     terminal: {
-      background: input.surface0,
-      foreground: input.foreground,
-      cursor: input.foreground,
-      cursorAccent: input.surface0,
-      selectionBackground: input.selectionBackground,
-      selectionForeground: input.foreground,
-      black: input.terminalBlack,
+      background: rest.surface0,
+      foreground: rest.foreground,
+      cursor: rest.foreground,
+      cursorAccent: rest.surface0,
+      selectionBackground,
+      selectionForeground: rest.foreground,
+      black: terminalBlack,
       ...(isLight ? lightTerminalAnsi : darkTerminalAnsi),
-      brightBlack: input.terminalBrightBlack,
+      brightBlack: terminalBrightBlack,
     },
   };
 }
@@ -604,7 +576,7 @@ const claudeDarkColors = darkTint([
   "#ada9a5", "#78746f", "#2c2a27", "#36332f", "#d97757", "#e89a7f", "#cf513e",
 ]);
 
-// Warm Dark — Direction A warm obsidian charcoal with calm clay-terracotta accent
+// Warm Dark — warm charcoal surfaces with clay-terracotta accent
 const warmDarkColors = darkTint(
   [
     "#1f1e1b", "#262521", "#302e29", "#3a3732", "#4b4740", "#191816",
@@ -613,7 +585,7 @@ const warmDarkColors = darkTint(
   { surfaceCode: "#161513", foreground: "#f2efe9", terminalBlack: "#161513", terminalBrightBlack: "#4b4740" },
 );
 
-// Paper Light — Direction A warm cotton paper with deep ink and clay accent
+// Paper Light — warm cotton paper surfaces with deep ink and clay accent
 const paperLightColors = lightTint(
   [
     "#faf8f4", "#ffffff", "#ede8de", "#e2dcd0", "#d4cdc0", "#f3f0ea",
@@ -623,7 +595,7 @@ const paperLightColors = lightTint(
   { surfaceCode: "#f4f1eb" },
 );
 
-// Lumen Twilight — serene twilight indigo folded into the unified Direction A language
+// Lumen Twilight — serene twilight indigo surfaces with lavender accent
 const lumenTwilightColors = darkTint(
   [
     "#1b1d26", "#222531", "#2d3142", "#363b4e", "#464d65", "#161820",

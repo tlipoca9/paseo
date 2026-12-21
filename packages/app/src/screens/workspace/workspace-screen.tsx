@@ -56,7 +56,6 @@ import {
   MobileWorkspaceTabSwitcher,
 } from "@/screens/workspace/compact-workspace-header";
 import { WorkspaceHeaderProjectRow } from "@/screens/workspace/workspace-header-project-row";
-import { ScreenTitle } from "@/components/headers/screen-title";
 import {
   FloatingPanelPortalHost,
   FloatingPanelPortalHostNameProvider,
@@ -230,6 +229,7 @@ import {
   WorkspaceHeaderMenuDesktop,
   WorkspaceHeaderMenuMobile,
 } from "@/screens/workspace/workspace-header-menu";
+import { ConversationChaptersDropdown } from "@/screens/workspace/conversation-chapters";
 import { PluginHeaderButtons } from "@/plugins";
 import {
   createWorkspaceFileTabTarget,
@@ -488,6 +488,9 @@ interface WorkspaceHeaderTitleBarProps {
   isSubtitleDistinct: boolean;
   currentBranchName: string | null;
   normalizedServerId: string;
+  normalizedWorkspaceId: string;
+  focusedAgentId: string | null;
+  isMobile: boolean;
   showWorkspaceSetup: boolean;
   importAgentDisabled: boolean;
   copyPathDisabled: boolean;
@@ -504,6 +507,9 @@ function WorkspaceHeaderTitleBar({
   isSubtitleDistinct,
   currentBranchName,
   normalizedServerId,
+  normalizedWorkspaceId,
+  focusedAgentId,
+  isMobile,
   showWorkspaceSetup,
   importAgentDisabled,
   copyPathDisabled,
@@ -521,7 +527,13 @@ function WorkspaceHeaderTitleBar({
         </View>
       ) : (
         <View style={styles.headerTitleTextGroup}>
-          <ScreenTitle testID="workspace-header-title">{title}</ScreenTitle>
+          <ConversationChaptersDropdown
+            title={title}
+            serverId={normalizedServerId}
+            agentId={focusedAgentId}
+            workspaceId={normalizedWorkspaceId}
+            enabled={!isMobile}
+          />
           <WorkspaceHeaderProjectRow
             subtitle={subtitle}
             isSubtitleDistinct={isSubtitleDistinct}
@@ -3263,6 +3275,9 @@ function WorkspaceScreenContent({
                 isSubtitleDistinct={isWorkspaceHeaderSubtitleDistinct}
                 currentBranchName={currentBranchName}
                 normalizedServerId={normalizedServerId}
+                normalizedWorkspaceId={normalizedWorkspaceId}
+                focusedAgentId={focusedPaneAgentId}
+                isMobile={isMobile}
                 showWorkspaceSetup={showWorkspaceSetup}
                 importAgentDisabled={!canOpenImportSheet}
                 copyPathDisabled={!workspaceDirectory}
@@ -3279,12 +3294,15 @@ function WorkspaceScreenContent({
     [
       canOpenImportSheet,
       currentBranchName,
+      focusedPaneAgentId,
       handleCopyBranchName,
       handleCopyWorkspacePath,
       handleOpenSetupTab,
       headerRight,
+      isMobile,
       isWorkspaceHeaderLoading,
       normalizedServerId,
+      normalizedWorkspaceId,
       openImportSheet,
       showScreenHeader,
       showWorkspaceSetup,

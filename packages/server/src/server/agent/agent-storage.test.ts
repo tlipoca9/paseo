@@ -501,6 +501,35 @@ describe("AgentStorage", () => {
     const reloaded = new AgentStorage(storagePath, createTestLogger());
     const persisted = await reloaded.get("agent-2");
     expect(persisted?.title).toBe("Fix Login Bug");
+    expect(persisted?.titleSource).toBe("manual");
+  });
+
+  test("titleSource locks manual titles against automatic overwrites", async () => {
+    const agentId = "agent-title-lock";
+    await storage.applySnapshot(createManagedAgent({ id: agentId }), {
+      title: "raw initial prompt",
+      titleSource: "provisional",
+    });
+    expect((await storage.get(agentId))?.titleSource).toBe("provisional");
+
+    await storage.setTitle(agentId, "Distilled Title", { source: "auto" });
+    expect((await storage.get(agentId))?.title).toBe("Distilled Title");
+    expect((await storage.get(agentId))?.titleSource).toBe("auto");
+
+    await storage.setTitle(agentId, "User Custom Title");
+    expect((await storage.get(agentId))?.title).toBe("User Custom Title");
+    expect((await storage.get(agentId))?.titleSource).toBe("manual");
+
+    await storage.setTitle(agentId, "Should Not Overwrite", { source: "auto" });
+    expect((await storage.get(agentId))?.title).toBe("User Custom Title");
+    expect((await storage.get(agentId))?.titleSource).toBe("manual");
+
+    await storage.applySnapshot(createManagedAgent({ id: agentId }), {
+      title: "Snapshot Auto Overwrite",
+      titleSource: "auto",
+    });
+    expect((await storage.get(agentId))?.title).toBe("User Custom Title");
+    expect((await storage.get(agentId))?.titleSource).toBe("manual");
   });
 
   test("setTitle throws when the agent record does not exist", async () => {

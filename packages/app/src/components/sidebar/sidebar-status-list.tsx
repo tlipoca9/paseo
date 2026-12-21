@@ -35,6 +35,7 @@ import {
   CircleCheck,
   CircleDot,
   CircleX,
+  Clock,
 } from "lucide-react-native";
 import { useToast } from "@/contexts/toast-context";
 import { SidebarToastClearance } from "@/components/sidebar/sidebar-toast-region";
@@ -111,6 +112,7 @@ const ThemedCircleAlert = withUnistyles(CircleAlert);
 const ThemedCircleCheck = withUnistyles(CircleCheck);
 const ThemedCircleDot = withUnistyles(CircleDot);
 const ThemedCircleX = withUnistyles(CircleX);
+const ThemedClock = withUnistyles(Clock);
 const EMPTY_SHORTCUT_INDEX = new Map<string, number>();
 
 function statusWorkspaceKeyExtractor(workspace: SidebarWorkspaceEntry): string {
@@ -600,6 +602,9 @@ function StatusGroupLeadingVisual({
   showChevron: boolean;
 }) {
   if (!showChevron) {
+    if (leading.kind === "recent") {
+      return <ThemedClock uniProps={mutedGroupIconProps} />;
+    }
     return <StatusGroupIcon bucket={leading.bucket} />;
   }
   if (collapsed) {

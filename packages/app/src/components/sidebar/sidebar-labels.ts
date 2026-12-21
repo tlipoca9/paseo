@@ -2,12 +2,17 @@ import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import { SIDEBAR_UNLABELLED_LABEL_KEY, type SidebarLabelFilter } from "@/stores/sidebar-view-store";
 import type { StatusBucket, StatusGroup } from "@/hooks/sidebar-status-view-model";
+import type { RecentBucket, RecentGroup } from "./sidebar-recent-groups";
+
+export type SidebarWorkspaceGroupLeading =
+  | { kind: "status"; bucket: StatusBucket }
+  | { kind: "recent"; bucket: RecentBucket };
 
 export interface SidebarWorkspaceGroup {
   key: string;
   label: string;
   rows: SidebarWorkspaceEntry[];
-  leading: { kind: "status"; bucket: StatusBucket };
+  leading: SidebarWorkspaceGroupLeading;
 }
 
 export function statusWorkspaceGroups(groups: readonly StatusGroup[]): SidebarWorkspaceGroup[] {
@@ -16,6 +21,15 @@ export function statusWorkspaceGroups(groups: readonly StatusGroup[]): SidebarWo
     label: group.label,
     rows: group.rows,
     leading: { kind: "status", bucket: group.bucket },
+  }));
+}
+
+export function recentWorkspaceGroups(groups: readonly RecentGroup[]): SidebarWorkspaceGroup[] {
+  return groups.map((group) => ({
+    key: `recent:${group.bucket}`,
+    label: group.label,
+    rows: group.rows,
+    leading: { kind: "recent", bucket: group.bucket },
   }));
 }
 

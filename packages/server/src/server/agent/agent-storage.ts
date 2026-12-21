@@ -50,6 +50,9 @@ const PERSISTENCE_HANDLE_OBJECT_SCHEMA = z.object({
 
 const PERSISTENCE_HANDLE_SCHEMA = PERSISTENCE_HANDLE_OBJECT_SCHEMA.nullable().optional();
 
+export const AgentTitleSourceSchema = z.enum(["provisional", "auto", "manual"]);
+export type AgentTitleSource = z.infer<typeof AgentTitleSourceSchema>;
+
 const RAW_STORED_AGENT_SCHEMA = z.object({
   id: z.string(),
   provider: z.string(),
@@ -60,6 +63,7 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   lastActivityAt: z.string().optional(),
   lastUserMessageAt: z.string().nullable().optional(),
   title: z.string().nullable().optional(),
+  titleSource: AgentTitleSourceSchema.optional(),
   labels: z.record(z.string(), z.string()).default({}),
   metadata: z.record(z.string(), z.custom<JsonValue>()).default({}),
   lastStatus: AgentStatusSchema.default("closed"),
@@ -152,17 +156,34 @@ function resolveSnapshotFields(
   existing: StoredAgentRecord | null | undefined,
   overrides: {
     hasTitleOverride: boolean;
+    hasTitleSourceOverride: boolean;
     hasInternalOverride: boolean;
-    options?: { title?: string | null; internal?: boolean };
+    options?: {
+      title?: string | null;
+      titleSource?: AgentTitleSource;
+      internal?: boolean;
+    };
   },
 ) {
-  const title = overrides.hasTitleOverride
-    ? (overrides.options?.title ?? null)
-    : (existing?.title ?? null);
+  const incomingSource = overrides.hasTitleSourceOverride
+    ? overrides.options?.titleSource
+    : undefined;
+  const blockedAutoOverwrite =
+    incomingSource === "auto" && existing?.titleSource === "manual";
+  const title = blockedAutoOverwrite
+    ? (existing?.title ?? null)
+    : overrides.hasTitleOverride
+      ? (overrides.options?.title ?? null)
+      : (existing?.title ?? null);
+  const titleSource = blockedAutoOverwrite
+    ? "manual"
+    : overrides.hasTitleSourceOverride
+      ? overrides.options?.titleSource
+      : existing?.titleSource;
   const internal = overrides.hasInternalOverride
     ? overrides.options?.internal
     : (agent.internal ?? existing?.internal);
-  return { title, createdAt: existing?.createdAt, internal };
+  return { title, titleSource, createdAt: existing?.createdAt, internal };
 }
 
 function mergeStoredAgentSnapshot(
@@ -170,10 +191,12 @@ function mergeStoredAgentSnapshot(
   existing: StoredAgentRecord | null | undefined,
   overrides: {
     hasTitleOverride: boolean;
+    hasTitleSourceOverride: boolean;
     hasInternalOverride: boolean;
     hasPreviousSessionsOverride: boolean;
     options?: {
       title?: string | null;
+      titleSource?: AgentTitleSource;
       internal?: boolean;
       previousSessions?: StoredPersistenceHandle[];
     };
@@ -548,6 +571,7 @@ export class AgentStorage {
     agent: ManagedAgent,
     options?: {
       title?: string | null;
+      titleSource?: AgentTitleSource;
       internal?: boolean;
       previousSessions?: StoredPersistenceHandle[];
     },
@@ -555,6 +579,8 @@ export class AgentStorage {
     await this.load();
     const hasTitleOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "title");
+    const hasTitleSourceOverride =
+      options !== undefined && Object.prototype.hasOwnProperty.call(options, "titleSource");
     const hasInternalOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const hasPreviousSessionsOverride =
@@ -562,6 +588,7 @@ export class AgentStorage {
     await this.queueRecordMutation(agent.id, (existing) =>
       mergeStoredAgentSnapshot(agent, existing, {
         hasTitleOverride,
+        hasTitleSourceOverride,
         hasInternalOverride,
         hasPreviousSessionsOverride,
         options,
@@ -569,14 +596,22 @@ export class AgentStorage {
     );
   }
 
-  async setTitle(agentId: string, title: string): Promise<void> {
+  async setTitle(
+    agentId: string,
+    title: string,
+    options?: { source?: AgentTitleSource },
+  ): Promise<void> {
     await this.load();
     await this.waitForPendingWrite(agentId);
     const record = await this.get(agentId);
     if (!record) {
       throw new Error(`Agent ${agentId} not found`);
     }
-    await this.upsert({ ...record, title });
+    const source: AgentTitleSource = options?.source ?? "manual";
+    if (source === "auto" && record.titleSource === "manual") {
+      return;
+    }
+    await this.upsert({ ...record, title, titleSource: source });
   }
 
   async flush(): Promise<void> {

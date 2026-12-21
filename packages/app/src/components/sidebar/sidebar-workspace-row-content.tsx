@@ -98,8 +98,9 @@ export function SidebarWorkspaceRowFrame({
     <WorkspaceHoverCard
       workspace={workspace}
       prHint={workspace.prHint}
+      isActive={isSelected}
       isDragging={isDragging}
-      disabled={isSelected || contextMenuOpen || isEditingTitle || isSelectionMode || showArchiveIndicator}
+      disabled={contextMenuOpen || isEditingTitle || isSelectionMode || showArchiveIndicator}
     >
       {children({
         isHovered: isHovered && !contextMenuOpen && !isDragging && !isEditingTitle,

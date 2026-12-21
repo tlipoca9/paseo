@@ -127,6 +127,28 @@ describe("sidebar view store", () => {
     });
   });
 
+  it("persists and migrates the recent group mode without breaking legacy values", () => {
+    useSidebarViewStore.getState().setGroupMode("recent");
+    expect(useSidebarViewStore.getState().groupMode).toBe("recent");
+
+    expect(
+      migrateSidebarViewState({
+        groupMode: "recent",
+        hostFilters: ["host-a"],
+      }),
+    ).toEqual({
+      workspaceSort: "created",
+      showBackground: false,
+      groupMode: "recent",
+      hostFilters: ["host-a"],
+      projectFilters: [],
+      labelFilter: { labels: [] },
+    });
+
+    // Legacy "label" groupMode still falls back safely to "project"
+    expect(migrateSidebarViewState({ groupMode: "label" }).groupMode).toBe("project");
+  });
+
   it("clears only the label facet", () => {
     useSidebarViewStore.setState({
       groupMode: "status",

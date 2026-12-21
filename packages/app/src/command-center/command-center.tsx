@@ -62,6 +62,7 @@ import { useHostRuntimeConnectionStatuses, useHosts } from "@/runtime/host-runti
 import { useHydratedWorkspaceServerIds } from "@/stores/session-store-hooks";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import { useSidebarViewStore } from "@/stores/sidebar-view-store";
+import { requestTimelineJump } from "@/stores/timeline-jump-intent-store";
 import {
   navigateToWorkspace,
   useActiveWorkspaceSelection,
@@ -100,6 +101,8 @@ import {
   type CommandCenterTab,
 } from "./tabs";
 import { createCommandCenterInteraction, type CommandCenterInteraction } from "./interaction";
+import { CommandCenterMemoryPreviewPane } from "./memory-preview-pane";
+import { useSessionRecallSearch, type OpenRecallAgentInput } from "./session-recall";
 import { useWorkspaceFileSearch } from "./workspace-file-search";
 
 const ThemedBottomSheetTextInput = withUnistyles(TextInput, (theme) => ({
@@ -344,11 +347,13 @@ interface CommandCenterState {
   query: string;
   setQuery(query: string): void;
   activeId: string | null;
+  activeResult: CommandCenterResult | null;
   rows: readonly CommandCenterListRow[];
   offsets: readonly number[];
   inputRef: React.RefObject<EditingTextInputHandle | null>;
   fileSearchLoading: boolean;
   fileSearchError: string | null;
+  recallLoading: boolean;
   close(): void;
   select(result: CommandCenterResult): void;
   key(event: { key: string; shiftKey?: boolean }): boolean;
@@ -374,10 +379,34 @@ function useCommandCenterState(
   const tab = resolveCommandCenterTab(requestedTab, tabs);
   const showBackground = useSidebarViewStore((state) => state.showBackground);
   const listsWorkspaces = tab === "all" || tab === "workspaces";
+  const hosts = useHosts();
+  const showHost = hosts.length > 1;
   const archivedSearch = useArchivedWorkspaceSearch(query, {
     enabled: open && listsWorkspaces,
   });
+  const recallSearch = useSessionRecallSearch({
+    enabled: open && listsWorkspaces,
+    query,
+    hosts,
+  });
   const workspaceRows = useWorkspaceRows(open, archivedSearch.workspaces);
+  const openRecallAgent = useCallback((input: OpenRecallAgentInput) => {
+    clearCommandCenterFocusRestoreElement();
+    if (input.matchSeq !== null) {
+      requestTimelineJump({
+        serverId: input.serverId,
+        agentId: input.agentId,
+        seq: input.matchSeq,
+      });
+    }
+    navigateToAgent({
+      serverId: input.serverId,
+      agentId: input.agentId,
+      ...(input.archived && input.workspaceId
+        ? { workspaceId: input.workspaceId, pin: true }
+        : {}),
+    });
+  }, []);
   const [rankWorkspaces] = useState(createWorkspaceRanker);
   const currentWorkspaceId = activeWorkspace
     ? `workspace:${activeWorkspace.serverId}:${activeWorkspace.workspaceId}`
@@ -420,9 +449,13 @@ function useCommandCenterState(
             currentWorkspaceId,
             contributions: snapshot.contributions,
             files,
+            recallHits: recallSearch.hits,
+            showHost,
+            openRecallAgent,
             titles: {
               recentWorkspaces: t("shell.commandCenter.recentWorkspaces"),
               workspaces: t("shell.commandCenter.workspaces"),
+              memoryMatches: t("shell.commandCenter.memoryMatches"),
               files: t("shell.commandCenter.files"),
             },
           })
@@ -432,9 +465,12 @@ function useCommandCenterState(
       currentWorkspaceId,
       files,
       open,
+      openRecallAgent,
       query,
       rankWorkspaces,
+      recallSearch.hits,
       showBackground,
+      showHost,
       snapshot.contributions,
       t,
       tab,
@@ -445,8 +481,13 @@ function useCommandCenterState(
     () => projectCommandCenterRows(sections, listMetrics),
     [listMetrics, sections],
   );
+  const activeResult = useMemo(
+    () => projection.selectableResults.find((result) => result.id === activeId) ?? null,
+    [activeId, projection.selectableResults],
+  );
   const loading =
-    fileSearchLoading || (listsWorkspaces && (archivedSearch.pending || workspaceRows.loading));
+    fileSearchLoading ||
+    (listsWorkspaces && (archivedSearch.pending || workspaceRows.loading || recallSearch.loading));
   useLayoutEffect(() => {
     interaction.update({ open, tab, query, projection, loading });
   }, [interaction, open, tab, query, projection, loading]);
@@ -534,11 +575,13 @@ function useCommandCenterState(
     query,
     setQuery: interaction.setQuery,
     activeId,
+    activeResult,
     rows: projection.rows,
     offsets: projection.offsets,
     inputRef,
     fileSearchLoading,
     fileSearchError,
+    recallLoading: recallSearch.loading,
     close,
     select,
     key,
@@ -792,6 +835,14 @@ function ResultContent({
                 serverId={result.serverId}
                 query={query}
               />
+            ) : result.recall?.snippet ? (
+              <QueryHighlightedText
+                query={query}
+                text={result.recall.snippet}
+                style={[styles.subtitle, styles.recallSnippetLine]}
+                numberOfLines={1}
+                testID="command-center-workspace-recall-snippet"
+              />
             ) : null}
           </View>
         </View>
@@ -915,6 +966,7 @@ export function CommandCenter() {
     interaction,
   );
   const showBottomSheet = isCompact && isNative;
+  const showMemoryPreview = isWeb && !isCompact;
   const modalLayer = useGlobalOverlayLayer("modal", state.open);
   const { sheetRef, handleSheetChange, handleSheetDismiss } = useIsolatedBottomSheetVisibility({
     visible: state.open,
@@ -966,10 +1018,10 @@ export function CommandCenter() {
   const keyExtractor = useCallback((row: CommandCenterListRow) => row.key, []);
   const empty = useMemo(
     () =>
-      state.fileSearchError || state.fileSearchLoading ? null : (
+      state.fileSearchError || state.fileSearchLoading || state.recallLoading ? null : (
         <Text style={styles.emptyText}>{t("shell.commandCenter.noMatches")}</Text>
       ),
-    [state.fileSearchError, state.fileSearchLoading, t],
+    [state.fileSearchError, state.fileSearchLoading, state.recallLoading, t],
   );
   const fileSearchError = useMemo(
     () =>
@@ -1098,7 +1150,11 @@ export function CommandCenter() {
       <Modal visible transparent animationType="fade" onRequestClose={state.close}>
         <View style={styles.overlay}>
           <Pressable style={styles.backdrop} onPress={state.close} />
-          <View ref={setOverlayScope} testID="command-center-panel" style={styles.panel}>
+          <View
+            ref={setOverlayScope}
+            testID="command-center-panel"
+            style={[styles.panel, showMemoryPreview && styles.panelWithPreview]}
+          >
             <View style={styles.header} testID="command-center-header">
               <View style={styles.searchRow}>
                 <ThemedTextInput
@@ -1113,14 +1169,29 @@ export function CommandCenter() {
                   autoFocus
                 />
                 <FileSearchLoadingIndicator
-                  loading={state.fileSearchLoading}
-                  label={t("shell.commandCenter.searchingFiles")}
+                  loading={state.fileSearchLoading || state.recallLoading}
+                  label={
+                    state.fileSearchLoading
+                      ? t("shell.commandCenter.searchingFiles")
+                      : t("shell.commandCenter.searchingMemory")
+                  }
                 />
               </View>
             </View>
-            <View style={styles.tabBar}>{tabs}</View>
-            {fileSearchError}
-            <FlatList ref={listRef} {...commonListProps} />
+            <View style={styles.bodySplit}>
+              <View style={styles.listColumn}>
+                <View style={styles.tabBar}>{tabs}</View>
+                {fileSearchError}
+                <FlatList ref={listRef} {...commonListProps} />
+              </View>
+              {showMemoryPreview ? (
+                <CommandCenterMemoryPreviewPane
+                  result={state.activeResult}
+                  query={state.query}
+                  recallLoading={state.recallLoading}
+                />
+              ) : null}
+            </View>
           </View>
         </View>
       </Modal>
@@ -1163,6 +1234,19 @@ const styles = StyleSheet.create((theme) => ({
     overflow: "hidden",
     backgroundColor: theme.colors.surface0,
     ...theme.shadow.lg,
+  },
+  panelWithPreview: {
+    width: 920,
+    maxWidth: "94%",
+  },
+  bodySplit: {
+    flex: 1,
+    minHeight: 0,
+    flexDirection: "row",
+  },
+  listColumn: {
+    flex: 1,
+    minWidth: 0,
   },
   header: {
     paddingHorizontal: theme.spacing[4],
@@ -1243,6 +1327,9 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[1.5],
     minWidth: 0,
+    height: COMMAND_CENTER_LINE_HEIGHT.agent,
+  },
+  recallSnippetLine: {
     height: COMMAND_CENTER_LINE_HEIGHT.agent,
   },
   agentLineIcon: { width: 12, alignItems: "center", justifyContent: "center" },

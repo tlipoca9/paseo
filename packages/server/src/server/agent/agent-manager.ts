@@ -105,6 +105,7 @@ import {
 } from "./unattended-permission-policy.js";
 import {
   appendUniquePreviousSession,
+  type AgentTitleSource,
   type SerializableAgentConfig,
   type StoredAgentRecord,
   type AgentStorage,
@@ -1395,9 +1396,18 @@ function buildSwitchTargetSessionConfig(
 
 function buildInitialRegisterPersistOptions(
   title: string | null,
+  titleSource: AgentTitleSource | undefined,
   previousSessions: AgentPersistenceHandle[] | undefined,
-): { title: string | null; previousSessions?: AgentPersistenceHandle[] } {
-  return previousSessions !== undefined ? { title, previousSessions } : { title };
+): {
+  title: string | null;
+  titleSource?: AgentTitleSource;
+  previousSessions?: AgentPersistenceHandle[];
+} {
+  return {
+    title,
+    ...(titleSource !== undefined ? { titleSource } : {}),
+    ...(previousSessions !== undefined ? { previousSessions } : {}),
+  };
 }
 
 function extractSwitchSourceFromLive(
@@ -4880,7 +4890,11 @@ export class AgentManager {
     }
   }
 
-  async setTitle(agentId: string, title: string): Promise<void> {
+  async setTitle(
+    agentId: string,
+    title: string,
+    options?: { source?: AgentTitleSource },
+  ): Promise<void> {
     const agent = this.requireAgent(agentId);
     const normalizedTitle = title.trim();
     if (!normalizedTitle) {
@@ -4893,8 +4907,21 @@ export class AgentManager {
     ) {
       return;
     }
+    const source: AgentTitleSource = options?.source ?? "manual";
+    if (source === "auto" && this.registry) {
+      const existing = await this.registry.get(agent.id);
+      if (existing?.titleSource === "manual") {
+        return;
+      }
+    }
     this.touchUpdatedAt(agent);
-    await this.persistSnapshot(agent, { title: normalizedTitle });
+    await this.persistSnapshot(agent, { title: normalizedTitle, titleSource: source });
+    if (source === "auto" && this.registry) {
+      const persisted = await this.registry.get(agent.id);
+      if (persisted?.titleSource === "manual" && persisted.title !== normalizedTitle) {
+        return;
+      }
+    }
     this.emitState(agent, { persist: false });
   }
 
@@ -4952,7 +4979,7 @@ export class AgentManager {
 
     const nextRecord = {
       ...record,
-      ...(patch.title ? { title: patch.title } : {}),
+      ...(patch.title ? { title: patch.title, titleSource: "manual" as const } : {}),
       ...(patch.labels ? { labels: applyRecordPatch(record.labels, patch.labels) } : {}),
       ...(patch.metadata ? { metadata: applyRecordPatch(record.metadata, patch.metadata) } : {}),
       updatedAt: this.nextStoredUpdatedAt(record),
@@ -7169,7 +7196,7 @@ export class AgentManager {
       if (this.agents.has(resolvedAgentId)) {
         throw new Error(`Agent with id ${resolvedAgentId} already exists`);
       }
-      const initialPersistedTitle = await this.resolveInitialPersistedTitle(
+      const initialPersistedTitleState = await this.resolveInitialPersistedTitleState(
         resolvedAgentId,
         config,
         options?.initialTitle ?? null,
@@ -7229,7 +7256,11 @@ export class AgentManager {
       this.assertAgentRegistrationActive(managed);
       await this.persistSnapshot(
         managed,
-        buildInitialRegisterPersistOptions(initialPersistedTitle, options?.previousSessions),
+        buildInitialRegisterPersistOptions(
+          initialPersistedTitleState.title,
+          initialPersistedTitleState.titleSource,
+          options?.previousSessions,
+        ),
       );
       this.assertAgentRegistrationActive(managed);
       if (!options?.publishWhenReady) {
@@ -7754,26 +7785,46 @@ export class AgentManager {
     );
   }
 
-  private async resolveInitialPersistedTitle(
+  private async resolveInitialPersistedTitleState(
     agentId: string,
     config: AgentSessionConfig,
     fallbackTitle: string | null,
-  ): Promise<string | null> {
+  ): Promise<{ title: string | null; titleSource?: AgentTitleSource }> {
     const existing = await this.registry?.get(agentId);
     if (existing) {
-      return existing.title ?? null;
+      return { title: existing.title ?? null, titleSource: existing.titleSource };
     }
     const explicitTitle =
       typeof config.title === "string" && config.title.trim().length > 0
         ? config.title.trim()
         : null;
-    return explicitTitle ?? fallbackTitle;
+    if (explicitTitle) {
+      return { title: explicitTitle, titleSource: "manual" };
+    }
+    const provisionalTitle =
+      typeof fallbackTitle === "string" && fallbackTitle.trim().length > 0
+        ? fallbackTitle.trim()
+        : null;
+    if (provisionalTitle) {
+      return { title: provisionalTitle, titleSource: "provisional" };
+    }
+    return { title: null };
+  }
+
+  private async resolveInitialPersistedTitle(
+    agentId: string,
+    config: AgentSessionConfig,
+    fallbackTitle: string | null,
+  ): Promise<string | null> {
+    const state = await this.resolveInitialPersistedTitleState(agentId, config, fallbackTitle);
+    return state.title;
   }
 
   private async persistSnapshot(
     agent: ManagedAgent,
     options?: {
       title?: string | null;
+      titleSource?: AgentTitleSource;
       internal?: boolean;
       previousSessions?: AgentPersistenceHandle[];
     },

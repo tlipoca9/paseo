@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { createRef } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  requestTimelineJump,
+  useTimelineJumpIntentStore,
+} from "@/stores/timeline-jump-intent-store";
 import type { StreamViewportHandle } from "../strategy";
 import { useChatOutline } from "./use-chat-outline";
 
@@ -31,10 +35,15 @@ function deferred<T>() {
 }
 
 describe("useChatOutline", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   beforeEach(() => {
     runtime.listAgentTimelinePrompts.mockReset();
     runtime.fetchAgentTimeline.mockReset();
     runtime.subscribeAgentTimeline.mockClear();
+    useTimelineJumpIntentStore.getState().reset();
   });
 
   it("waits for a served timeline before requesting its prompt index", async () => {
@@ -533,5 +542,170 @@ describe("useChatOutline", () => {
       result.current.reportReadingPosition(2);
     });
     expect(result.current.activePrompt.getActiveSeq()).toBe(1);
+  });
+
+  it("consumes a pending timeline jump once the prompt index is ready and clears the intent", async () => {
+    const promptIndex = deferred<{
+      epoch: string;
+      prompts: Array<{ seq: number; timestamp: string; preview: string }>;
+    }>();
+    runtime.listAgentTimelinePrompts.mockReturnValue(promptIndex.promise);
+    runtime.fetchAgentTimeline.mockResolvedValue(undefined);
+    requestTimelineJump({
+      serverId: "server-1",
+      agentId: "agent-1",
+      seq: 7,
+    });
+
+    const viewportRef = createRef<StreamViewportHandle>();
+    renderHook(() =>
+      useChatOutline({
+        agentId: "agent-1",
+        serverId: "server-1",
+        timelineEpoch: "epoch-1",
+        tail: [],
+        head: [],
+        enabled: true,
+        viewportRef,
+        onJumpError: vi.fn(),
+      }),
+    );
+
+    // Still waiting for index: jump intent must remain pending.
+    expect(runtime.fetchAgentTimeline).not.toHaveBeenCalled();
+    expect(useTimelineJumpIntentStore.getState().pendingByAgent["server-1:agent-1"]).toBeDefined();
+
+    await act(async () => {
+      promptIndex.resolve({
+        epoch: "epoch-1",
+        prompts: [{ seq: 7, timestamp: new Date(7).toISOString(), preview: "Billing fix" }],
+      });
+    });
+
+    await waitFor(() => expect(runtime.fetchAgentTimeline).toHaveBeenCalledOnce());
+    expect(runtime.fetchAgentTimeline).toHaveBeenCalledWith(
+      "server-1",
+      "agent-1",
+      expect.objectContaining({
+        direction: "before",
+        cursor: expect.objectContaining({ epoch: "epoch-1" }),
+      }),
+    );
+    expect(useTimelineJumpIntentStore.getState().pendingByAgent["server-1:agent-1"]).toBeUndefined();
+  });
+
+  it("waits to consume a pending timeline jump until enabled and timelineEpoch is ready", async () => {
+    runtime.listAgentTimelinePrompts.mockResolvedValue({
+      epoch: "epoch-1",
+      prompts: [{ seq: 4, timestamp: new Date(4).toISOString(), preview: "Turn 4" }],
+    });
+    runtime.fetchAgentTimeline.mockResolvedValue(undefined);
+    requestTimelineJump({ serverId: "server-1", agentId: "agent-1", seq: 4 });
+
+    const viewportRef = createRef<StreamViewportHandle>();
+    const { rerender } = renderHook(
+      ({ enabled, timelineEpoch }) =>
+        useChatOutline({
+          agentId: "agent-1",
+          serverId: "server-1",
+          timelineEpoch,
+          tail: [],
+          head: [],
+          enabled,
+          viewportRef,
+          onJumpError: vi.fn(),
+        }),
+      { initialProps: { enabled: false, timelineEpoch: null as string | null } },
+    );
+
+    expect(runtime.fetchAgentTimeline).not.toHaveBeenCalled();
+    expect(useTimelineJumpIntentStore.getState().pendingByAgent["server-1:agent-1"]?.seq).toBe(4);
+
+    rerender({ enabled: true, timelineEpoch: "epoch-1" });
+    await waitFor(() => expect(runtime.fetchAgentTimeline).toHaveBeenCalledOnce());
+    expect(useTimelineJumpIntentStore.getState().pendingByAgent["server-1:agent-1"]).toBeUndefined();
+  });
+
+  it("mirrors activePrompt updates to the timeline jump intent store", async () => {
+    runtime.listAgentTimelinePrompts.mockResolvedValue({
+      epoch: "epoch-1",
+      prompts: [
+        { seq: 1, timestamp: new Date(1).toISOString(), preview: "Turn 1" },
+        { seq: 5, timestamp: new Date(5).toISOString(), preview: "Turn 2" },
+      ],
+    });
+    const viewportRef = createRef<StreamViewportHandle>();
+    const { result } = renderHook(() =>
+      useChatOutline({
+        agentId: "agent-1",
+        serverId: "server-1",
+        timelineEpoch: "epoch-1",
+        tail: [],
+        head: [],
+        enabled: true,
+        viewportRef,
+        onJumpError: vi.fn(),
+      }),
+    );
+
+    await waitFor(() => expect(result.current.prompts).toHaveLength(2));
+    act(() => result.current.reportReadingPosition(6));
+    expect(useTimelineJumpIntentStore.getState().activePromptSeqByAgent["server-1:agent-1"]).toBe(
+      5,
+    );
+
+    act(() => result.current.reportReadingPosition(2));
+    expect(useTimelineJumpIntentStore.getState().activePromptSeqByAgent["server-1:agent-1"]).toBe(
+      1,
+    );
+  });
+
+  it("resolves a non-exact recall jump seq (e.g. assistant or memory seq) to its enclosing turn prompt", async () => {
+    runtime.listAgentTimelinePrompts.mockResolvedValue({
+      epoch: "epoch-1",
+      prompts: [
+        { seq: 1, timestamp: new Date(1).toISOString(), preview: "Turn 1" },
+        { seq: 10, timestamp: new Date(10).toISOString(), preview: "Turn 2" },
+        { seq: 20, timestamp: new Date(20).toISOString(), preview: "Turn 3" },
+      ],
+    });
+    const scrollToMessage = vi.fn();
+    const viewportRef = {
+      current: {
+        scrollToBottom: vi.fn(),
+        prepareForViewportChange: vi.fn(),
+        holdRow: vi.fn(),
+        scrollToMessage,
+      },
+    };
+    const turn2 = {
+      id: "prompt-10",
+      kind: "user_message" as const,
+      text: "Turn 2",
+      timestamp: new Date(10),
+      timelineCursor: { epoch: "epoch-1", seq: 10, anchorSeq: 10 },
+    };
+
+    requestTimelineJump({
+      serverId: "server-1",
+      agentId: "agent-1",
+      seq: 15,
+    });
+
+    renderHook(() =>
+      useChatOutline({
+        agentId: "agent-1",
+        serverId: "server-1",
+        timelineEpoch: "epoch-1",
+        tail: [turn2],
+        head: [],
+        enabled: true,
+        viewportRef,
+        onJumpError: vi.fn(),
+      }),
+    );
+
+    await waitFor(() => expect(scrollToMessage).toHaveBeenCalledWith("prompt-10"));
+    expect(useTimelineJumpIntentStore.getState().pendingByAgent["server-1:agent-1"]).toBeUndefined();
   });
 });

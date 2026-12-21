@@ -178,4 +178,75 @@ describe("command center tabs", () => {
       "Group by status",
     ]);
   });
+
+  it("merges recall hits into workspaces and places deep-recall-only matches in Memory & transcript", () => {
+    const sections = buildCommandCenterSections({
+      tab: "all",
+      query: "payments",
+      rankWorkspaces: createWorkspaceRanker(),
+      workspaces,
+      archivedWorkspaces: [],
+      archivedMatchedByHost: true,
+      showBackground: false,
+      currentWorkspaceId: "workspace:server:current",
+      contributions,
+      files: [file],
+      recallHits: [
+        {
+          serverId: "server",
+          serverName: "Local",
+          hit: {
+            agentId: "agent-payments",
+            workspaceId: "payments",
+            title: "Payments refactor",
+            workspaceName: "payments",
+            projectName: "project",
+            matchSource: "timeline",
+            snippet: "Refactored payments webhook retries",
+            matchSeq: 9,
+            recap: "Updated retry logic",
+            topics: [],
+            updatedAt: "2026-10-29T00:00:00.000Z",
+            archived: false,
+          },
+        },
+        {
+          serverId: "server",
+          serverName: "Local",
+          hit: {
+            agentId: "agent-docs",
+            workspaceId: "docs",
+            title: "Docs site",
+            workspaceName: "docs",
+            projectName: "project",
+            matchSource: "om_observation",
+            snippet: "Mentioned payments API guide",
+            matchSeq: 4,
+            recap: "Documented API",
+            topics: [],
+            updatedAt: "2026-10-28T00:00:00.000Z",
+            archived: false,
+          },
+        },
+      ],
+      openRecallAgent: () => undefined,
+      titles: {
+        recentWorkspaces: "Recent workspaces",
+        workspaces: "Workspaces",
+        memoryMatches: "Memory & transcript",
+        files: "Files",
+      },
+    });
+    const rows = projectCommandCenterRows(sections, COMMAND_CENTER_LIST_METRICS.desktop).rows.map(
+      (row) => (row.kind === "section" ? `# ${row.title ?? ""}` : row.key),
+    );
+    expect(rows).toEqual([
+      "# Workspaces",
+      "workspace:server:payments",
+      "# Memory & transcript",
+      "workspace:server:docs",
+      "# Files",
+      "file:src/index.ts",
+    ]);
+  });
 });

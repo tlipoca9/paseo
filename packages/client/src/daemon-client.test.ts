@@ -6959,6 +6959,105 @@ test("fetches paginated agent history separately from active agents", async () =
   });
 });
 
+test("searches session recall and fetches session recap", async () => {
+  const logger = createMockLogger();
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger,
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  const searchPromise = client.searchSessionRecall({
+    query: "主题",
+    limit: 10,
+    includeArchived: false,
+    workspaceId: "ws-1",
+  });
+
+  expect(mock.sent).toHaveLength(1);
+  const searchReq = parseSentFrame(mock.sent[0]);
+  expect(searchReq.type).toBe("search_session_recall_request");
+  expect(searchReq.query).toBe("主题");
+  expect(searchReq.limit).toBe(10);
+  expect(searchReq.workspaceId).toBe("ws-1");
+
+  mock.triggerMessage(
+    JSON.stringify({
+      type: "session",
+      message: {
+        type: "search_session_recall_response",
+        payload: {
+          requestId: searchReq.requestId,
+          hits: [
+            {
+              agentId: "agent-1",
+              workspaceId: "ws-1",
+              title: "主题对齐",
+              workspaceName: "paseo",
+              projectName: "paseo",
+              matchSource: "timeline",
+              snippet: "讨论了主题对齐",
+              matchSeq: 3,
+              recap: "完成主题对齐。",
+              topics: [],
+              updatedAt: "2026-12-20T10:00:00.000Z",
+              archived: false,
+            },
+          ],
+        },
+      },
+    }),
+  );
+
+  const searchResult = await searchPromise;
+  expect(searchResult.hits).toHaveLength(1);
+  expect(searchResult.hits[0]?.agentId).toBe("agent-1");
+
+  const recapPromise = client.getSessionRecap({ workspaceId: "ws-1", agentId: "agent-1" });
+  expect(mock.sent).toHaveLength(2);
+  const recapReq = parseSentFrame(mock.sent[1]);
+  expect(recapReq.type).toBe("get_session_recap_request");
+  expect(recapReq.workspaceId).toBe("ws-1");
+  expect(recapReq.agentId).toBe("agent-1");
+
+  mock.triggerMessage(
+    JSON.stringify({
+      type: "session",
+      message: {
+        type: "get_session_recap_response",
+        payload: {
+          requestId: recapReq.requestId,
+          agentId: "agent-1",
+          workspaceId: "ws-1",
+          title: "主题对齐",
+          recap: "完成主题对齐。",
+          topics: [
+            {
+              seq: 1,
+              title: "主题对齐",
+              source: "living",
+              createdAt: "2026-12-20T09:00:00.000Z",
+            },
+          ],
+          latestActivityAt: "2026-12-20T10:00:00.000Z",
+        },
+      },
+    }),
+  );
+
+  const recapResult = await recapPromise;
+  expect(recapResult.recap).toBe("完成主题对齐。");
+  expect(recapResult.topics).toHaveLength(1);
+});
+
 test("fetches scoped recent provider sessions", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();

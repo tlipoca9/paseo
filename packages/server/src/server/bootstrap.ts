@@ -136,6 +136,12 @@ import {
   type AgentTimeline,
 } from "./agent/timeline/index.js";
 import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
+import {
+  createSqliteMemoryLedgerReader,
+  LivingTitleService,
+  SessionRecallIndex,
+  sessionRecallSchema,
+} from "./session-recall/index.js";
 import { AgentStorage } from "./agent/agent-storage.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer } from "./agent/mcp-server.js";
@@ -475,6 +481,7 @@ export interface PaseoDaemon {
   tunnelManager: TunnelManager;
   scriptRuntimeStore: WorkspaceScriptRuntimeStore;
   browserToolsBroker: BrowserToolsBroker;
+  sessionRecallIndex: SessionRecallIndex;
   worktreeGcService?: WorktreeGcService;
   start(): Promise<void>;
   /** Stops the daemon. Terminals keep running for the next daemon only with keepTerminals. */
@@ -655,11 +662,18 @@ export async function createPaseoDaemon(
   await mkdir(config.paseoHome, { recursive: true });
   const database = openDaemonDatabase({
     path: path.join(config.paseoHome, "paseo.db"),
-    modules: [timelineSchema, agentMessageQueueSchema],
+    modules: [timelineSchema, agentMessageQueueSchema, sessionRecallSchema],
     logger: rootLogger.child({ module: "database" }),
   });
   const timeline = createStoredAgentTimeline(database);
   const agentMessageQueueStore = createSqliteAgentMessageQueueStore(database);
+  const memoryLedgerReader = createSqliteMemoryLedgerReader({ paseoHome: config.paseoHome });
+  const sessionRecallIndex = new SessionRecallIndex({
+    database,
+    timeline,
+    memoryLedgerReader,
+    logger: rootLogger.child({ module: "session-recall" }),
+  });
   try {
     return await assemblePaseoDaemon({
       config,
@@ -669,8 +683,10 @@ export async function createPaseoDaemon(
       database,
       timeline,
       agentMessageQueueStore,
+      sessionRecallIndex,
     });
   } catch (error) {
+    sessionRecallIndex.dispose();
     await timeline.close();
     database.close();
     throw error;
@@ -686,6 +702,7 @@ interface PaseoDaemonAssembly {
   database: DaemonDatabase;
   timeline: AgentTimeline;
   agentMessageQueueStore: AgentMessageQueueStore;
+  sessionRecallIndex: SessionRecallIndex;
 }
 
 async function assemblePaseoDaemon({
@@ -696,6 +713,7 @@ async function assemblePaseoDaemon({
   database,
   timeline,
   agentMessageQueueStore,
+  sessionRecallIndex,
 }: PaseoDaemonAssembly): Promise<PaseoDaemon> {
   const bootstrapStart = performance.now();
   const elapsed = () => `${(performance.now() - bootstrapStart).toFixed(0)}ms`;
@@ -1175,6 +1193,63 @@ async function assemblePaseoDaemon({
     agentStorage,
   );
   await agentStorage.initialize();
+
+  const resolveRecallAgentContext = async (agentId: string) => {
+    const live = agentManager.getAgent(agentId);
+    const stored = await agentStorage.get(agentId);
+    return {
+      workspaceId: live?.workspaceId ?? stored?.workspaceId ?? null,
+      title: stored?.title ?? null,
+    };
+  };
+
+  const livingTitleService = new LivingTitleService({
+    agentManager,
+    agentStorage,
+    timeline,
+    sessionRecallIndex,
+    providerSnapshotManager,
+    readDaemonConfig: () => daemonConfigStore.get(),
+    logger: logger.child({ module: "living-title" }),
+  });
+
+  const unsubscribeSessionRecall = agentManager.subscribe((event) => {
+    if (event.type === "agent_removed") {
+      sessionRecallIndex.removeAgent(event.agentId);
+      return;
+    }
+    if (event.type !== "agent_stream") {
+      return;
+    }
+    const shouldIndex =
+      event.event.type === "turn_completed" ||
+      (event.event.type === "timeline" &&
+        (event.event.item.type === "user_message" ||
+          event.event.item.type === "assistant_message"));
+    if (!shouldIndex) {
+      return;
+    }
+    const agent = agentManager.getAgent(event.agentId);
+    if (agent?.internal) {
+      return;
+    }
+    sessionRecallIndex.scheduleIndexAgent(event.agentId, {
+      workspaceId: agent?.workspaceId ?? null,
+    });
+    if (event.event.type === "turn_completed" && !agent?.background) {
+      livingTitleService.scheduleTurnCompleted(event.agentId);
+    }
+  });
+
+  // Bounded, non-blocking startup backfill so existing history becomes searchable without delaying startup.
+  void sessionRecallIndex
+    .backfillBatch({
+      limit: 25,
+      resolveContext: resolveRecallAgentContext,
+    })
+    .catch((error) => {
+      logger.warn({ err: error }, "Failed initial session recall backfill batch");
+    });
   const restartRecovery = createRestartRecovery({
     storage: agentStorage,
     settings: () => ({
@@ -2160,6 +2235,7 @@ async function assemblePaseoDaemon({
               tunnelManager,
               agentMessageQueueStore,
               finishSubscriptions,
+              sessionRecallIndex,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
@@ -2306,6 +2382,9 @@ async function assemblePaseoDaemon({
         logger.warn({ err: error }, "Agent shutdown tasks did not finish before provider shutdown");
       });
       detachAgentStoragePersistence();
+      unsubscribeSessionRecall();
+      livingTitleService.dispose();
+      sessionRecallIndex.dispose();
       await agentStorage.flush().catch(() => undefined);
       await agentProviderRuntime.shutdown();
       if (shutdownFlushTimedOut) {
@@ -2370,6 +2449,8 @@ async function assemblePaseoDaemon({
       }
     } finally {
       // A failed shutdown step must not leave paseo.db open for the next daemon.
+      livingTitleService.dispose();
+      sessionRecallIndex.dispose();
       await timeline.close();
       database.close();
     }
@@ -2383,6 +2464,7 @@ async function assemblePaseoDaemon({
     tunnelManager,
     scriptRuntimeStore,
     browserToolsBroker,
+    sessionRecallIndex,
     worktreeGcService,
     start,
     stop,

@@ -9,6 +9,7 @@ import {
   type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./agent/agent-messages/index.js";
+import type { SessionRecallIndex } from "./session-recall/index.js";
 import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import {
   sendPreparedPromptToAgent,
@@ -740,6 +741,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly agentManager: AgentManager;
   private readonly agentStorage: AgentStorage;
   private readonly finishSubscriptions: SessionOptions["finishSubscriptions"];
+  private readonly sessionRecallIndex?: SessionRecallIndex;
   private readonly messageReceipts: MessageReceipts;
   readonly agentMessages: AgentMessageDelivery;
   /** Synced agent queues. Callers evict an agent's partition when it is archived or deleted. */
@@ -884,6 +886,7 @@ export class VoiceAssistantWebSocketServer {
     tunnelManager?: TunnelManager | null,
     agentMessageQueueStore?: AgentMessageQueueStore,
     finishSubscriptions?: SessionOptions["finishSubscriptions"],
+    sessionRecallIndex?: SessionRecallIndex,
   ) {
     this.logger = logger.child({ module: "websocket-server" });
     this.workspaceSetupRuntime = workspaceSetupRuntime;
@@ -906,6 +909,7 @@ export class VoiceAssistantWebSocketServer {
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
     this.finishSubscriptions = finishSubscriptions;
+    this.sessionRecallIndex = sessionRecallIndex;
     this.agentMessages = createAgentMessageDelivery({
       store: resolveAgentMessageQueueStore(agentMessageQueueStore),
       paseoHome,
@@ -2139,6 +2143,7 @@ export class VoiceAssistantWebSocketServer {
       agentMessages: this.agentMessages,
       agentQueue: this.agentQueue,
       finishSubscriptions: this.finishSubscriptions,
+      sessionRecallIndex: this.sessionRecallIndex,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
       workspaceRegistry: this.workspaceRegistry,

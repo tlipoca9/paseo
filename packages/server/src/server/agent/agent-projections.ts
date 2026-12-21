@@ -4,7 +4,11 @@ import type {
   AgentSnapshotPayload,
   RecentProviderSessionDescriptorPayload,
 } from "../messages.js";
-import type { SerializableAgentConfig, StoredAgentRecord } from "./agent-storage.js";
+import type {
+  AgentTitleSource,
+  SerializableAgentConfig,
+  StoredAgentRecord,
+} from "./agent-storage.js";
 import type {
   AgentCapabilityFlags,
   AgentOptionControl,
@@ -32,6 +36,7 @@ export type { ManagedAgent };
 
 interface ProjectionOptions {
   title?: string | null;
+  titleSource?: AgentTitleSource;
   createdAt?: string;
   internal?: boolean;
   /**
@@ -94,6 +99,7 @@ export function toStoredAgentRecord(
     lastActivityAt: agent.updatedAt.toISOString(),
     lastUserMessageAt: agent.lastUserMessageAt ? agent.lastUserMessageAt.toISOString() : null,
     title: options?.title ?? null,
+    ...(options?.titleSource ? { titleSource: options.titleSource } : {}),
     labels: agent.labels,
     metadata: agent.metadata,
     lastStatus: agent.lifecycle,

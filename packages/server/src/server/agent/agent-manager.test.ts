@@ -7315,6 +7315,60 @@ test("setTitle bumps updatedAt and persists title in the same snapshot write", a
   expect(live!.updatedAt.getTime()).toBeGreaterThan(Date.parse(before!.updatedAt));
 });
 
+test("tracks titleSource for explicit, provisional, auto, and locked manual titles", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-title-source-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  let nextId = 1;
+  const manager = new AgentManager({
+    clients: {
+      codex: new TestAgentClient(),
+    },
+    registry: storage,
+    logger,
+    idFactory: () => `00000000-0000-4000-8000-00000000090${nextId++}`,
+  });
+
+  // Explicit title at creation -> manual (permanently locked against auto)
+  const explicitAgent = await manager.createAgent(
+    {
+      provider: "codex",
+      cwd: workdir,
+      title: "Explicit Name",
+    },
+    undefined,
+    { workspaceId: undefined },
+  );
+  expect((await storage.get(explicitAgent.id))?.titleSource).toBe("manual");
+  await manager.setTitle(explicitAgent.id, "Auto Attempt", { source: "auto" });
+  expect((await storage.get(explicitAgent.id))?.title).toBe("Explicit Name");
+  expect((await storage.get(explicitAgent.id))?.titleSource).toBe("manual");
+
+  // Provisional initialTitle -> provisional -> can transition to auto -> manual locks permanently
+  const provisionalAgent = await manager.createAgent(
+    {
+      provider: "codex",
+      cwd: workdir,
+    },
+    undefined,
+    { workspaceId: undefined, initialTitle: "raw opening prompt" },
+  );
+  expect((await storage.get(provisionalAgent.id))?.title).toBe("raw opening prompt");
+  expect((await storage.get(provisionalAgent.id))?.titleSource).toBe("provisional");
+
+  await manager.setTitle(provisionalAgent.id, "Clean Distilled Title", { source: "auto" });
+  expect((await storage.get(provisionalAgent.id))?.title).toBe("Clean Distilled Title");
+  expect((await storage.get(provisionalAgent.id))?.titleSource).toBe("auto");
+
+  await manager.setTitle(provisionalAgent.id, "User Manual Name");
+  expect((await storage.get(provisionalAgent.id))?.title).toBe("User Manual Name");
+  expect((await storage.get(provisionalAgent.id))?.titleSource).toBe("manual");
+
+  await manager.setTitle(provisionalAgent.id, "Later Auto Update", { source: "auto" });
+  expect((await storage.get(provisionalAgent.id))?.title).toBe("User Manual Name");
+  expect((await storage.get(provisionalAgent.id))?.titleSource).toBe("manual");
+});
+
 test("updateAgentMetadata bumps updatedAt for stored agents", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-stored-metadata-updated-at-"));
   const storagePath = join(workdir, "agents");

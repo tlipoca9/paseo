@@ -1,5 +1,7 @@
 import {
   useCallback,
+  useEffect,
+  useRef,
   useState,
   type PropsWithChildren,
   type ReactElement,
@@ -29,8 +31,13 @@ import { openExternalUrl } from "@/utils/open-external-url";
 import { copyToClipboard } from "@/utils/copy-to-clipboard";
 import { PrBadge } from "@/components/sidebar-workspace-list";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
-import { useHosts } from "@/runtime/host-runtime";
+import {
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
+  useHoverCardOpen,
+} from "@/components/ui/hover-card";
+import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
 import {
   COUNTED_CHECK_PRESENTATIONS,
   countCheckPresentations,
@@ -40,11 +47,122 @@ import { formatCheckPresentationCountsLabel } from "@/git/check-presentation-cop
 import { CheckPresentationIcon, getCheckPresentationTone } from "@/git/check-presentation.view";
 import { buildForgeChecksUrl } from "@/git/forge-url";
 
-const HOVER_CARD_WIDTH = 260;
+const HOVER_CARD_WIDTH = 280;
+export const WORKSPACE_HOVER_OPEN_DELAY_MS = 260;
+const RECAP_CACHE_TTL_MS = 30_000;
+const MAX_RECAP_CACHE_ENTRIES = 120;
+const MAX_HOVER_TOPICS = 3;
+
+interface SessionRecapTopicItem {
+  seq: number;
+  title: string;
+}
+
+interface SessionRecapSnapshot {
+  recap: string | null;
+  topics: readonly SessionRecapTopicItem[];
+}
+
+interface RecapCacheEntry {
+  value: SessionRecapSnapshot;
+  expiresAt: number;
+}
+
+const recapCache = new Map<string, RecapCacheEntry>();
+
+export function clearWorkspaceHoverRecapCache(): void {
+  recapCache.clear();
+}
+
+function readCachedRecap(cacheKey: string): SessionRecapSnapshot | null {
+  const entry = recapCache.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    recapCache.delete(cacheKey);
+    return null;
+  }
+  return entry.value;
+}
+
+function writeCachedRecap(cacheKey: string, value: SessionRecapSnapshot): void {
+  if (recapCache.size >= MAX_RECAP_CACHE_ENTRIES) {
+    const oldestKey = recapCache.keys().next().value;
+    if (oldestKey !== undefined) recapCache.delete(oldestKey);
+  }
+  recapCache.set(cacheKey, {
+    value,
+    expiresAt: Date.now() + RECAP_CACHE_TTL_MS,
+  });
+}
+
+function normalizeRecapTopics(
+  topics: readonly { seq: number; title: string }[] | undefined,
+): SessionRecapTopicItem[] {
+  if (!topics || topics.length === 0) return [];
+  const seen = new Set<string>();
+  const unique: SessionRecapTopicItem[] = [];
+  for (const topic of topics) {
+    const title = topic.title.trim();
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    unique.push({ seq: topic.seq, title });
+  }
+  return unique.slice(-MAX_HOVER_TOPICS);
+}
+
+function useWorkspaceSessionRecap(
+  serverId: string,
+  workspaceId: string,
+): SessionRecapSnapshot | null {
+  const cacheKey = `${serverId}:${workspaceId}`;
+  const [snapshot, setSnapshot] = useState<SessionRecapSnapshot | null>(() =>
+    readCachedRecap(cacheKey),
+  );
+
+  useEffect(() => {
+    const cached = readCachedRecap(cacheKey);
+    if (cached) {
+      setSnapshot(cached);
+      return;
+    }
+
+    const client = getHostRuntimeStore().getClient(serverId);
+    if (!client || typeof client.getSessionRecap !== "function") {
+      setSnapshot(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    void client
+      .getSessionRecap({ workspaceId, signal: controller.signal })
+      .then((payload) => {
+        if (cancelled) return;
+        const next: SessionRecapSnapshot = {
+          recap: payload.recap?.trim() || null,
+          topics: normalizeRecapTopics(payload.topics),
+        };
+        writeCachedRecap(cacheKey, next);
+        setSnapshot(next);
+      })
+      .catch(() => {
+        // Recap is progressive enhancement; metadata below still renders cleanly.
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [cacheKey, serverId, workspaceId]);
+
+  return snapshot;
+}
 
 interface WorkspaceHoverCardProps {
   workspace: SidebarWorkspaceEntry;
   prHint: PrHint | null;
+  isActive?: boolean;
   isDragging: boolean;
   disabled?: boolean;
 }
@@ -52,30 +170,118 @@ interface WorkspaceHoverCardProps {
 export function WorkspaceHoverCard({
   workspace,
   prHint,
+  isActive = false,
   isDragging,
   disabled = false,
   children,
 }: PropsWithChildren<WorkspaceHoverCardProps>): ReactNode {
-  const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
+  const [pressedSuppressed, setPressedSuppressed] = useState(false);
+  const [intentReady, setIntentReady] = useState(false);
+  const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearOpenTimer = useCallback(() => {
+    if (openTimerRef.current) {
+      clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+  }, []);
+
+  const isSuppressed = isActive || isDragging || disabled || pressedSuppressed;
+
+  useEffect(() => {
+    if (isSuppressed) {
+      clearOpenTimer();
+      setIntentReady(false);
+    }
+  }, [clearOpenTimer, isSuppressed]);
+
+  useEffect(() => clearOpenTimer, [clearOpenTimer]);
+
+  const handlePointerEnter = useCallback(() => {
+    if (isSuppressed) return;
+    clearOpenTimer();
+    openTimerRef.current = setTimeout(() => {
+      openTimerRef.current = null;
+      setIntentReady(true);
+    }, WORKSPACE_HOVER_OPEN_DELAY_MS);
+  }, [clearOpenTimer, isSuppressed]);
+
+  const handlePointerLeave = useCallback(() => {
+    clearOpenTimer();
+    setPressedSuppressed(false);
+  }, [clearOpenTimer]);
+
+  const handlePointerDown = useCallback(() => {
+    clearOpenTimer();
+    setPressedSuppressed(true);
+    setIntentReady(false);
+  }, [clearOpenTimer]);
+
+  const handleCardClosed = useCallback(() => {
+    setIntentReady(false);
+  }, []);
 
   if (isCompact) {
     return children;
   }
 
   return (
-    <HoverCard disabled={isDragging || disabled}>
-      <HoverCardTrigger>{children}</HoverCardTrigger>
-      <HoverCardContent
-        placement="right"
-        role="menu"
-        accessibilityLabel={t("workspace.hoverCard.scriptsAccessibility")}
-        testID="workspace-hover-card"
-        style={styles.card}
-      >
-        <WorkspaceHoverCardContent workspace={workspace} prHint={prHint} />
-      </HoverCardContent>
+    <HoverCard disabled={isSuppressed}>
+      <HoverCardTrigger>
+        <View
+          collapsable={false}
+          onPointerEnter={handlePointerEnter}
+          onPointerLeave={handlePointerLeave}
+          onPointerDown={handlePointerDown}
+        >
+          {children}
+        </View>
+      </HoverCardTrigger>
+      <HoverCardDelayedContent
+        intentReady={intentReady}
+        onClosed={handleCardClosed}
+        workspace={workspace}
+        prHint={prHint}
+      />
     </HoverCard>
+  );
+}
+
+function HoverCardDelayedContent({
+  intentReady,
+  onClosed,
+  workspace,
+  prHint,
+}: {
+  intentReady: boolean;
+  onClosed: () => void;
+  workspace: SidebarWorkspaceEntry;
+  prHint: PrHint | null;
+}): ReactElement | null {
+  const { t } = useTranslation();
+  const open = useHoverCardOpen();
+
+  useEffect(() => {
+    if (!open) {
+      onClosed();
+    }
+  }, [onClosed, open]);
+
+  if (!open || !intentReady) {
+    return null;
+  }
+
+  return (
+    <HoverCardContent
+      placement="right"
+      role="menu"
+      accessibilityLabel={t("workspace.hoverCard.scriptsAccessibility")}
+      testID="workspace-hover-card"
+      style={styles.card}
+    >
+      <WorkspaceHoverCardContent workspace={workspace} prHint={prHint} />
+    </HoverCardContent>
   );
 }
 
@@ -87,6 +293,11 @@ function WorkspaceHoverCardContent({
   prHint: PrHint | null;
 }): ReactElement {
   const { t } = useTranslation();
+  const sessionRecap = useWorkspaceSessionRecap(workspace.serverId, workspace.workspaceId);
+  const hasRecap = Boolean(sessionRecap?.recap);
+  const hasTopics = Boolean(sessionRecap && sessionRecap.topics.length > 0);
+  const showRecapSection = hasRecap || hasTopics;
+
   return (
     <>
       <View style={styles.cardHeader}>
@@ -94,6 +305,41 @@ function WorkspaceHoverCardContent({
           {workspace.name}
         </Text>
       </View>
+      {showRecapSection ? (
+        <>
+          <View style={styles.recapSection} testID="hover-card-recap-section">
+            {hasRecap ? (
+              <>
+                <Text style={styles.recapLabel}>{t("workspace.hoverCard.recapTitle")}</Text>
+                <Text style={styles.recapText} numberOfLines={3} testID="hover-card-recap-text">
+                  {sessionRecap?.recap}
+                </Text>
+              </>
+            ) : null}
+            {hasTopics ? (
+              <View style={styles.topicsBlock}>
+                {!hasRecap ? (
+                  <Text style={styles.recapLabel}>{t("workspace.hoverCard.topicsTitle")}</Text>
+                ) : null}
+                <View style={styles.topicsRow} testID="hover-card-recap-topics">
+                  {sessionRecap?.topics.map((topic) => (
+                    <View
+                      key={`${topic.seq}:${topic.title}`}
+                      style={styles.topicPill}
+                      testID="hover-card-recap-topic-pill"
+                    >
+                      <Text style={styles.topicPillText} numberOfLines={1}>
+                        {topic.title}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              </View>
+            ) : null}
+          </View>
+          <View style={styles.recapSeparator} />
+        </>
+      ) : null}
       {prHint ? <PrBadge hint={prHint} style={styles.cardInfoRow} /> : null}
       {workspace.diffStat ? (
         <View style={styles.cardInfoRow}>
@@ -376,6 +622,50 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.normal,
     flex: 1,
     minWidth: 0,
+  },
+  recapSection: {
+    paddingHorizontal: theme.spacing[3],
+    paddingBottom: theme.spacing[2],
+    gap: theme.spacing[1.5],
+  },
+  recapLabel: {
+    color: theme.colors.foregroundExtraMuted,
+    fontSize: 10.5,
+    fontWeight: theme.fontWeight.medium,
+    letterSpacing: 0.3,
+  },
+  recapText: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.sm,
+    lineHeight: 17,
+    opacity: 0.9,
+  },
+  topicsBlock: {
+    gap: theme.spacing[1],
+  },
+  topicsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: theme.spacing[1],
+  },
+  topicPill: {
+    maxWidth: "100%",
+    paddingHorizontal: theme.spacing[1.5],
+    paddingVertical: 2,
+    borderRadius: theme.borderRadius.sm,
+    backgroundColor: theme.colors.surface2,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+  },
+  topicPillText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  recapSeparator: {
+    height: 1,
+    backgroundColor: theme.colors.border,
+    marginBottom: theme.spacing[2],
   },
   cardInfoRow: {
     flexDirection: "row",

@@ -1653,6 +1653,22 @@ export const FetchAgentHistoryRequestMessageSchema = z.object({
     .optional(),
 });
 
+export const SearchSessionRecallRequestMessageSchema = z.object({
+  type: z.literal("search_session_recall_request"),
+  requestId: z.string(),
+  query: z.string(),
+  limit: z.number().int().positive().max(100).optional(),
+  includeArchived: z.boolean().optional(),
+  workspaceId: z.string().optional(),
+});
+
+export const GetSessionRecapRequestMessageSchema = z.object({
+  type: z.literal("get_session_recap_request"),
+  requestId: z.string(),
+  workspaceId: z.string().optional(),
+  agentId: z.string().optional(),
+});
+
 export const FetchRecentProviderSessionsRequestMessageSchema = z.object({
   type: z.literal("fetch_recent_provider_sessions_request"),
   requestId: z.string(),
@@ -3930,6 +3946,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AudioPlayedMessageSchema,
   FetchAgentsRequestMessageSchema,
   FetchAgentHistoryRequestMessageSchema,
+  SearchSessionRecallRequestMessageSchema,
+  GetSessionRecapRequestMessageSchema,
   FetchRecentProviderSessionsRequestMessageSchema,
   FetchWorkspacesRequestMessageSchema,
   ProjectListRequestMessageSchema,
@@ -5106,6 +5124,58 @@ export const FetchAgentHistoryResponseMessageSchema = z.object({
     pageInfo: AgentDirectoryPageInfoSchema,
     // Older daemons truncate relevance-ranked searches instead of returning a cursor.
     searchTruncated: z.boolean().optional(),
+  }),
+});
+
+export const SessionRecallMatchSourceSchema = z.enum([
+  "timeline",
+  "om_reflection",
+  "om_observation",
+  "topic",
+]);
+
+export const SessionRecallTopicSourceSchema = z.enum(["provisional", "living", "manual"]);
+
+export const SessionRecallTopicSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  title: z.string(),
+  source: SessionRecallTopicSourceSchema.optional(),
+  createdAt: z.string(),
+});
+
+export const SessionRecallHitSchema = z.object({
+  agentId: z.string(),
+  workspaceId: z.string().nullable(),
+  title: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  projectName: z.string().nullable(),
+  matchSource: SessionRecallMatchSourceSchema,
+  snippet: z.string(),
+  matchSeq: z.number().int().nonnegative().nullable(),
+  recap: z.string().nullable(),
+  topics: z.array(SessionRecallTopicSchema),
+  updatedAt: z.string(),
+  archived: z.boolean(),
+});
+
+export const SearchSessionRecallResponseMessageSchema = z.object({
+  type: z.literal("search_session_recall_response"),
+  payload: z.object({
+    requestId: z.string(),
+    hits: z.array(SessionRecallHitSchema),
+  }),
+});
+
+export const GetSessionRecapResponseMessageSchema = z.object({
+  type: z.literal("get_session_recap_response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string().nullable(),
+    workspaceId: z.string().nullable(),
+    title: z.string().nullable(),
+    recap: z.string().nullable(),
+    topics: z.array(SessionRecallTopicSchema),
+    latestActivityAt: z.string().nullable(),
   }),
 });
 
@@ -8484,6 +8554,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentStatusMessageSchema,
   FetchAgentsResponseMessageSchema,
   FetchAgentHistoryResponseMessageSchema,
+  SearchSessionRecallResponseMessageSchema,
+  GetSessionRecapResponseMessageSchema,
   FetchRecentProviderSessionsResponseMessageSchema,
   FetchWorkspacesResponseMessageSchema,
   ProjectAddResponseSchema,
@@ -8720,6 +8792,14 @@ export type FetchAgentsResponseMessage = z.infer<typeof FetchAgentsResponseMessa
 export type FetchAgentHistoryResponseMessage = z.infer<
   typeof FetchAgentHistoryResponseMessageSchema
 >;
+export type SessionRecallMatchSource = z.infer<typeof SessionRecallMatchSourceSchema>;
+export type SessionRecallTopicSource = z.infer<typeof SessionRecallTopicSourceSchema>;
+export type SessionRecallTopic = z.infer<typeof SessionRecallTopicSchema>;
+export type SessionRecallHit = z.infer<typeof SessionRecallHitSchema>;
+export type SearchSessionRecallResponseMessage = z.infer<
+  typeof SearchSessionRecallResponseMessageSchema
+>;
+export type GetSessionRecapResponseMessage = z.infer<typeof GetSessionRecapResponseMessageSchema>;
 export type FetchRecentProviderSessionsResponseMessage = z.infer<
   typeof FetchRecentProviderSessionsResponseMessageSchema
 >;
@@ -8900,6 +8980,10 @@ export type ActivityLogPayload = z.infer<typeof ActivityLogPayloadSchema>;
 export type VoiceAudioChunkMessage = z.infer<typeof VoiceAudioChunkMessageSchema>;
 export type FetchAgentsRequestMessage = z.infer<typeof FetchAgentsRequestMessageSchema>;
 export type FetchAgentHistoryRequestMessage = z.infer<typeof FetchAgentHistoryRequestMessageSchema>;
+export type SearchSessionRecallRequestMessage = z.infer<
+  typeof SearchSessionRecallRequestMessageSchema
+>;
+export type GetSessionRecapRequestMessage = z.infer<typeof GetSessionRecapRequestMessageSchema>;
 export type FetchRecentProviderSessionsRequestMessage = z.infer<
   typeof FetchRecentProviderSessionsRequestMessageSchema
 >;
