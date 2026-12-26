@@ -204,6 +204,7 @@ function mountTimeline(
 
   const scrollContainer = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]');
   if (!scrollContainer) throw new Error("Expected agent chat scroll container");
+  expect(scrollContainer.dataset.paseoAgentId).toBe(currentInput.agentId);
   const rowElement = (id: string) => {
     const element = host.querySelector<HTMLElement>(`[data-history-row-id="${id}"]`);
     if (!element) throw new Error(`Expected row ${id}`);

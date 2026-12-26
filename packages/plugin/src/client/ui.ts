@@ -414,7 +414,42 @@ export interface CodeTextProps extends TextProps {
   tone?: CodeTextTone;
 }
 
+export interface StatusDotProps {
+  status: "success" | "warning" | "danger" | "running";
+  size?: number;
+  accessibilityLabel?: string;
+}
+
+export interface DisclosureProps {
+  label: ReactNode;
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  children: ReactNode;
+}
+
+export interface TabsProps<Value extends string = string> {
+  options: readonly SegmentedControlOption<Value>[];
+  value: Value;
+  onValueChange(value: Value): void;
+}
+
+export interface KbdProps {
+  children: string;
+}
+
+export interface PopoverProps {
+  trigger: ReactElement;
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  children: ReactNode;
+}
+
 /** Host-owned shared UI primitives for cohesive plugin surfaces. */
+export declare const StatusDot: ComponentType<StatusDotProps>;
+export declare const Disclosure: ComponentType<DisclosureProps>;
+export declare function Tabs<Value extends string>(props: TabsProps<Value>): ReactElement;
+export declare const Kbd: ComponentType<KbdProps>;
+export declare const Popover: ComponentType<PopoverProps>;
 export declare const Button: ComponentType<ButtonProps>;
 export declare const IconButton: ComponentType<IconButtonProps>;
 export declare const CopyButton: ComponentType<CopyButtonProps>;

@@ -3156,8 +3156,6 @@ export const ar: TranslationResources = {
         options: {
           light: "ضوء",
           dark: "مظلم",
-          warmDark: "داكن دافئ",
-          paperLight: "ورقي فاتح",
           lumenTwilight: "غسق Lumen",
           zinc: "الزنك",
           midnight: "منتصف الليل",
@@ -3230,6 +3228,14 @@ export const ar: TranslationResources = {
         contentWidthWide: "عريض",
         contentWidthFull: "كامل",
         contentWidthCustom: "عرض مخصص · {{width}} بكسل",
+        desktopSidebarMode: "نمط الشريط الجانبي",
+        desktopSidebarModeHint: "يحفظ شريط الأيقونات الإجراءات الأساسية بلمسة واحدة ويفتح القائمة عند الحاجة",
+        desktopSidebarModeRail: "شريط أيقونات",
+        desktopSidebarModeDock: "شريط كامل",
+        startupHome: "الصفحة الرئيسية عند البدء",
+        startupHomeHint: "الشاشة المعروضة عند فتح Paseo",
+        startupHomeBoard: "اللوحة",
+        startupHomeLastWorkspace: "آخر مساحة عمل",
       },
       syntax: {
         title: "بناء الجملة",

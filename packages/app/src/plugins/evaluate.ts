@@ -1,5 +1,6 @@
 import { requirePluginText } from "@getpaseo/plugin/client/host";
 import type { createPluginHosts } from "./hosts";
+import { isWeb } from "@/constants/platform";
 import { openExternalUrl } from "@/utils/open-external-url";
 import * as pluginUiRuntime from "./react-native/ui";
 import { useRevealedText } from "@/hooks/use-revealed-text";
@@ -44,6 +45,7 @@ import type {
 import type { ComponentType } from "react";
 import { parsePluginIcon, parseSerializablePluginIcon } from "./icons";
 import { parsePluginThemeContribution } from "./themes";
+import { panelDefaults } from "./workspace-panels/defaults";
 import { evaluatePluginSource } from "./uncaught-errors";
 
 const CONTRIBUTION_ID = /^[a-z][a-z0-9-]*$/;
@@ -63,7 +65,6 @@ function normalizePanelLocations(
   panelId: string,
   locations: PluginWorkspacePanelContribution["locations"],
 ): readonly (typeof PANEL_LOCATIONS)[number][] {
-  if (locations === undefined) return ["workspace"];
   if (!Array.isArray(locations) || locations.length === 0) {
     throw new Error(`Workspace panel ${panelId} must support at least one location`);
   }
@@ -111,6 +112,8 @@ export type PluginClientRuntime = Pick<
   | "playAudio"
   | "paseo"
   | "rpc"
+  | "openLocalPath"
+  | "revealLocalPath"
   | "openSettings"
   | "openScreen"
   | "openSurface"
@@ -121,6 +124,7 @@ export type PluginClientRuntime = Pick<
   | "addComposerPill"
   | "addHeaderButton"
 > & {
+  openWorkspace?: PluginClientContext["openWorkspace"];
   addActivityIndicator?: PluginClientContext["addActivityIndicator"];
   hosts: ReturnType<typeof createPluginHosts>;
 };
@@ -153,7 +157,7 @@ const pluginReactNativeRuntime = createPluginReactNativeRuntime(
 );
 
 export function runPluginClientBundle(
-  installation: { serverId: string; pluginId: string },
+  installation: { serverId: string; pluginId: string; signal?: AbortSignal },
   bundle: string,
   runtime: PluginClientRuntime,
   onChange: () => void = () => undefined,
@@ -285,7 +289,10 @@ export function runPluginClientBundle(
     if (typeof contribution.Component !== "function") {
       throw new Error(`Workspace panel ${normalizedId} is not a component`);
     }
-    const locations = normalizePanelLocations(normalizedId, contribution.locations);
+    const locations =
+      contribution.locations === undefined
+        ? panelDefaults(id, normalizedId).locations
+        : normalizePanelLocations(normalizedId, contribution.locations);
     workspacePanelIds.add(normalizedId);
     return register(
       collector.workspacePanels,
@@ -299,8 +306,41 @@ export function runPluginClientBundle(
       () => workspacePanelIds.delete(normalizedId),
     );
   }
+  const styles = new Map<string, HTMLStyleElement>();
+  function removeStyles() {
+    for (const style of styles.values()) style.remove();
+    styles.clear();
+  }
+  function stop() {
+    stopped = true;
+    removeStyles();
+  }
   const pluginContext: PluginClientContext = {
     ...runtime,
+    addStylesheet(styleId, css) {
+      if (!isWeb || typeof document === "undefined" || stopped || installation.signal?.aborted)
+        return;
+      if (typeof styleId !== "string" || !styleId.trim() || typeof css !== "string")
+        throw new Error("addStylesheet requires a non-empty id and CSS text");
+      let style = styles.get(styleId);
+      if (!style) {
+        if (!styles.size)
+          installation.signal?.addEventListener("abort", removeStyles, { once: true });
+        style = document.createElement("style");
+        // Keep the cascade stable across reloads, preserving registration order within a plugin.
+        const owner = `${installation.serverId}:${id}:`;
+        style.dataset.paseoPluginStyle = owner + styleId;
+        const next = Array.from(
+          document.head.querySelectorAll<HTMLStyleElement>("style[data-paseo-plugin-style]"),
+        ).find((node) => {
+          const key = node.dataset.paseoPluginStyle!;
+          return key > owner && !key.startsWith(owner);
+        });
+        styles.set(styleId, style);
+        document.head.insertBefore(style, next ?? null);
+      }
+      style.textContent = css;
+    },
     addSettingsScreen(contribution) {
       const screenId = requireId(contribution.id, "settings screen id");
       if (settingsScreenIds.has(screenId))
@@ -584,6 +624,9 @@ export function runPluginClientBundle(
           `Timeline transformer ${normalizedId} has invalid item type: ${contribution.query.itemType}`,
         );
       }
+      if (contribution.priority !== undefined && !Number.isFinite(contribution.priority)) {
+        throw new Error(`Invalid timeline transformer priority: ${normalizedId}`);
+      }
       if (typeof contribution.transform !== "function") {
         throw new Error(`Timeline transformer ${normalizedId} has no transform`);
       }
@@ -651,6 +694,8 @@ export function runPluginClientBundle(
         useSettings: (definition: import("@getpaseo/plugin").SettingsDefinition) =>
           useSettings(definition, id),
         openExternalUrl,
+        openLocalPath: runtime.openLocalPath,
+        revealLocalPath: runtime.revealLocalPath,
         getPaseoClient: (serverId: string) => runtime.hosts.getPaseoClient(serverId),
         useHosts: () =>
           React.useSyncExternalStore(
@@ -683,7 +728,7 @@ export function runPluginClientBundle(
       }
     }
   } catch (error) {
-    stopped = true;
+    stop();
     try {
       void Promise.resolve(
         typeof entryCleanup === "function" ? entryCleanup() : entryCleanup,
@@ -701,7 +746,7 @@ export function runPluginClientBundle(
   const cleanupEntry = entryCleanup;
   const cleanup = async () => {
     if (stopped) return;
-    stopped = true;
+    stop();
     try {
       await cleanupEntry();
     } finally {

@@ -1,3 +1,4 @@
+import { isPasteCard, pasteCardInfo } from "../smart-paste";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { ImageAttachment } from "@/composer/types";
 import {
@@ -70,59 +71,13 @@ export function splitComposerAttachmentsForSubmit(
       continue;
     }
 
-    if (attachment.kind === "wework_message") {
+    if (isPasteCard(attachment)) {
       agentAttachments.push({
         type: "text",
         mimeType: "text/plain",
         title: attachment.title,
         text: attachment.text,
-        externalResource: {
-          provider: "wework",
-          providerLabel: "企业微信",
-          resourceType: "message",
-          id: attachment.id,
-          identifier: attachment.subtitle,
-          title: attachment.title,
-          url: "",
-        },
-      });
-      continue;
-    }
-
-    if (attachment.kind === "internal_link") {
-      agentAttachments.push({
-        type: "text",
-        mimeType: "text/plain",
-        title: attachment.title,
-        text: attachment.text,
-        externalResource: {
-          provider: attachment.provider,
-          providerLabel: attachment.providerLabel,
-          resourceType: "link",
-          id: attachment.id,
-          identifier: attachment.subtitle,
-          title: attachment.title,
-          url: attachment.url,
-        },
-      });
-      continue;
-    }
-
-    if (attachment.kind === "session_ref") {
-      agentAttachments.push({
-        type: "text",
-        mimeType: "text/plain",
-        title: attachment.title,
-        text: attachment.text,
-        externalResource: {
-          provider: "paseo",
-          providerLabel: "Paseo 会话",
-          resourceType: "session",
-          id: attachment.id,
-          identifier: attachment.subtitle,
-          title: attachment.title,
-          url: "",
-        },
+        externalResource: pasteCardInfo(attachment),
       });
       continue;
     }

@@ -1,11 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useReducer, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Text, View, type ViewStyle } from "react-native";
+import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import type {
-  AgentTimelinePromptIndexPayload,
-  GetSessionRecapPayload,
-} from "@getpaseo/client/internal/daemon-client";
 import { ChevronDown } from "lucide-react-native";
 import { ScreenTitle } from "@/components/headers/screen-title";
 import {
@@ -15,32 +11,27 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { mutedIconColorMapping } from "@/components/ui/icon-color";
 import { isWeb } from "@/constants/platform";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import {
   requestTimelineJump,
   useActiveTimelinePromptSeq,
 } from "@/stores/timeline-jump-intent-store";
-import type { Theme } from "@/styles/theme";
+
 import {
   buildConversationChapters,
   resolveActiveChapterSeq,
   type ConversationChapter,
-  type ConversationChapterPrompt,
-  type ConversationChapterTopic,
+  type Prompt,
+  type Topic,
 } from "./conversation-chapters-model";
 
 const ThemedChevronDown = withUnistyles(ChevronDown);
-const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
 export interface ConversationChaptersClient {
-  getSessionRecap: (options?: {
-    agentId?: string;
-    workspaceId?: string;
-  }) => Promise<Pick<GetSessionRecapPayload, "topics">>;
-  listAgentTimelinePrompts: (
-    agentId: string,
-  ) => Promise<Pick<AgentTimelinePromptIndexPayload, "prompts">>;
+  getSessionRecap(input: { agentId: string; workspaceId?: string }): Promise<{ topics: Topic[] }>;
+  listAgentTimelinePrompts(agentId: string): Promise<{ prompts: Prompt[] }>;
 }
 
 export interface ConversationChaptersDropdownProps {
@@ -48,211 +39,77 @@ export interface ConversationChaptersDropdownProps {
   serverId: string | null | undefined;
   agentId: string | null | undefined;
   workspaceId?: string | null;
-  /** Desktop Web eligibility gate; when false, renders plain ScreenTitle with zero extra chrome. */
   enabled?: boolean;
-  /** Optional daemon client override (defaults to host runtime client for serverId). */
   client?: ConversationChaptersClient | null;
 }
 
-interface ChaptersFetchState {
-  key: string | null;
-  topics: readonly ConversationChapterTopic[];
-  prompts: readonly ConversationChapterPrompt[];
-}
-
-const EMPTY_FETCH_STATE: ChaptersFetchState = {
-  key: null,
-  topics: [],
-  prompts: [],
-};
-
-function ChapterLeadingDot({
-  kind,
-  active,
-}: {
-  kind: ConversationChapter["kind"];
-  active: boolean;
-}) {
-  return (
-    <View style={styles.dotSlot}>
-      <View
-        style={[
-          styles.dot,
-          kind === "topic" ? styles.dotTopic : styles.dotPrompt,
-          active ? styles.dotActive : null,
-        ]}
-      />
-    </View>
-  );
-}
-
-/**
- * Desktop workspace header title wrapped with an on-demand Chapters popover for
- * multi-turn or multi-topic agent conversations.
- *
- * When the focused tab is not an agent, or the conversation has fewer than 2
- * chapters, renders the plain static `<ScreenTitle>` with zero extra chrome.
- */
-export function ConversationChaptersDropdown({
-  title,
-  serverId,
-  agentId,
-  workspaceId,
-  enabled = true,
-  client: injectedClient,
-}: ConversationChaptersDropdownProps) {
-  const { t } = useTranslation();
-  const isEligible = isWeb && enabled && Boolean(serverId && agentId);
-  const agentKey = isEligible ? `${serverId}:${agentId}` : null;
-
-  const [open, setOpen] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [fetchState, setFetchState] = useState<ChaptersFetchState>(EMPTY_FETCH_STATE);
-  const requestSeqRef = useRef(0);
-  const lastRefreshedActiveSeqRef = useRef<number | null>(null);
-
-  const activePromptSeq = useActiveTimelinePromptSeq(
-    isEligible ? serverId : null,
-    isEligible ? agentId : null,
-  );
-
-  const refreshChapters = useCallback(() => {
-    if (!isEligible || !serverId || !agentId || !agentKey) {
-      setFetchState(EMPTY_FETCH_STATE);
-      return;
-    }
-    const resolvedClient: ConversationChaptersClient | null =
-      injectedClient !== undefined ? injectedClient : getHostRuntimeStore().getClient(serverId);
-    if (!resolvedClient) {
-      setFetchState(EMPTY_FETCH_STATE);
-      return;
-    }
-
-    const requestSeq = ++requestSeqRef.current;
-    void Promise.allSettled([
-      resolvedClient.getSessionRecap({
-        agentId,
-        ...(workspaceId ? { workspaceId } : {}),
-      }),
-      resolvedClient.listAgentTimelinePrompts(agentId),
-    ]).then(([recapResult, promptsResult]) => {
-      if (requestSeq !== requestSeqRef.current) return;
-      const topics =
-        recapResult.status === "fulfilled" && Array.isArray(recapResult.value?.topics)
-          ? recapResult.value.topics
-          : [];
-      const prompts =
-        promptsResult.status === "fulfilled" && Array.isArray(promptsResult.value?.prompts)
-          ? promptsResult.value.prompts
-          : [];
-      setFetchState({ key: agentKey, topics, prompts });
-    });
-  }, [agentId, agentKey, injectedClient, isEligible, serverId, workspaceId]);
-
-  // Reset immediately when switching away from an agent or switching agents.
-  useEffect(() => {
-    requestSeqRef.current += 1;
-    lastRefreshedActiveSeqRef.current = null;
-    setOpen(false);
-    setFetchState(EMPTY_FETCH_STATE);
-  }, [agentKey]);
-
-  // Fetch chapters on mount / agent change / title update (e.g. Living Title update).
-  useEffect(() => {
-    if (!isEligible) return;
-    refreshChapters();
-  }, [isEligible, refreshChapters, title]);
-
-  const formatUntitledTurn = useCallback(
-    (index: number) => t("workspace.chapters.untitledTurn", { index }),
-    [t],
-  );
-
-  const chapters = useMemo(() => {
-    if (!agentKey || fetchState.key !== agentKey) {
-      return [];
-    }
-    return buildConversationChapters({
-      topics: fetchState.topics,
-      prompts: fetchState.prompts,
-      formatUntitledTurn,
-    });
-  }, [agentKey, fetchState, formatUntitledTurn]);
-
-  // If the active reading position advances past known chapters (e.g. a new turn arrives),
-  // refresh silently at most once per activePromptSeq so a failed or lagging fetch cannot loop.
-  useEffect(() => {
-    if (!isEligible || activePromptSeq === null) return;
-    if (lastRefreshedActiveSeqRef.current === activePromptSeq) return;
-    const maxKnownSeq = chapters.length > 0 ? chapters[chapters.length - 1]!.seq : -1;
-    if (activePromptSeq > maxKnownSeq) {
-      lastRefreshedActiveSeqRef.current = activePromptSeq;
-      refreshChapters();
-    }
-  }, [activePromptSeq, chapters, isEligible, refreshChapters]);
-
-  const activeChapterSeq = useMemo(
-    () => resolveActiveChapterSeq(chapters, activePromptSeq),
-    [activePromptSeq, chapters],
-  );
-
-  const handleOpenChange = useCallback(
-    (nextOpen: boolean) => {
-      setOpen(nextOpen);
-      if (nextOpen) {
-        refreshChapters();
-      }
-    },
-    [refreshChapters],
-  );
-
-  const handleFocus = useCallback(() => setFocused(true), []);
-  const handleBlur = useCallback(() => setFocused(false), []);
-
-  const handleSelectChapter = useCallback(
-    (seq: number) => {
-      if (!serverId || !agentId) return;
-      requestTimelineJump({ serverId, agentId, seq });
-    },
-    [agentId, serverId],
-  );
-
-  const triggerStyle = useCallback(
-    ({ hovered, pressed, open: isMenuOpen }: { hovered: boolean; pressed: boolean; open: boolean }) =>
-      [
-        styles.trigger,
-        hovered || focused || isMenuOpen ? styles.triggerHovered : null,
-        pressed ? styles.triggerPressed : null,
-      ] as ViewStyle[],
-    [focused],
-  );
-
-  if (!isEligible || chapters.length < 2) {
+export function ConversationChaptersDropdown(props: ConversationChaptersDropdownProps) {
+  const { enabled, serverId, agentId, title } = props;
+  if (!isWeb || enabled === false || !serverId || !agentId)
     return <ScreenTitle testID="workspace-header-title">{title}</ScreenTitle>;
-  }
+  const key = JSON.stringify([serverId, agentId]);
+  return <ChapterMenu key={key} {...props} serverId={serverId} agentId={agentId} />;
+}
 
+type MenuProps = ConversationChaptersDropdownProps & { serverId: string; agentId: string };
+function ChapterMenu({ title, serverId, agentId, workspaceId, client }: MenuProps) {
+  const { t } = useTranslation();
+  const [chapters, setChapters] = useState<ConversationChapter[]>([]);
+  const [revision, refresh] = useReducer((n) => n + 1, 0);
+  const onOpenChange = useCallback((open: boolean) => {
+    if (open) refresh();
+  }, []);
+  const position = useActiveTimelinePromptSeq(serverId, agentId);
+  const lastRefresh = useRef<number | null>(null);
+  const latest = chapters.at(-1)?.seq ?? -1;
+
+  useEffect(() => {
+    const source = client === undefined ? getHostRuntimeStore().getClient(serverId) : client;
+    if (!source) {
+      setChapters([]);
+      return;
+    }
+    let cancelled = false;
+    void Promise.allSettled([
+      source.getSessionRecap({ agentId, ...(workspaceId ? { workspaceId } : {}) }),
+      source.listAgentTimelinePrompts(agentId),
+    ]).then(([recap, index]) => {
+      if (cancelled) return;
+      return setChapters(
+        buildConversationChapters({
+          topics: recap.status === "fulfilled" ? recap.value.topics : [],
+          prompts: index.status === "fulfilled" ? index.value.prompts : [],
+          formatUntitledTurn: (turn) => t("workspace.chapters.untitledTurn", { index: turn }),
+        }),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [serverId, agentId, workspaceId, client, revision, title, t]);
+
+  useEffect(() => {
+    if (position === null || position === lastRefresh.current || position <= latest) return;
+    lastRefresh.current = position;
+    refresh();
+  }, [position, latest]);
+
+  const heading = <ScreenTitle testID="workspace-header-title">{title}</ScreenTitle>;
+  if (chapters.length < 2) return heading;
+  const current = resolveActiveChapterSeq(chapters, position);
   return (
-    <DropdownMenu open={open} onOpenChange={handleOpenChange}>
+    <DropdownMenu onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
         testID="workspace-header-chapters-trigger"
         accessibilityRole="button"
         accessibilityLabel={t("workspace.chapters.triggerLabel")}
-        onFocus={handleFocus}
-        onBlur={handleBlur}
         style={triggerStyle}
       >
-        {({ hovered, open: isMenuOpen }) => (
+        {({ open }) => (
           <>
-            <ScreenTitle testID="workspace-header-title">{title}</ScreenTitle>
-            <View
-              testID="workspace-header-chapters-chevron"
-              style={[
-                styles.chevron,
-                hovered || focused || isMenuOpen ? styles.chevronVisible : styles.chevronResting,
-                isMenuOpen ? styles.chevronOpen : null,
-              ]}
-            >
-              <ThemedChevronDown size={14} strokeWidth={1.75} uniProps={mutedIconMapping} />
+            {heading}
+            <View testID="workspace-header-chapters-chevron" style={open && styles.rotated}>
+              <ThemedChevronDown size={14} uniProps={mutedIconColorMapping} />
             </View>
           </>
         )}
@@ -266,28 +123,26 @@ export function ConversationChaptersDropdown({
         <DropdownMenuLabel testID="workspace-header-chapters-heading">
           {t("workspace.chapters.heading")}
         </DropdownMenuLabel>
-        {chapters.map((chapter) => {
-          const isActive = activeChapterSeq === chapter.seq;
+        {chapters.map(({ seq, id, title: label, kind }) => {
+          const active = current === seq;
+          const leading = (
+            <View style={[styles.dot, kind === "topic" && styles.topic, active && styles.active]} />
+          );
+          const trailing = active ? (
+            <Text testID={`workspace-header-chapter-current-${seq}`} style={styles.badge}>
+              {t("workspace.chapters.current")}
+            </Text>
+          ) : null;
+          const item = {
+            leading,
+            trailing,
+            selected: active,
+            onSelect: () => requestTimelineJump({ serverId, agentId, seq }),
+          };
+          const testID = `workspace-header-chapter-item-${seq}`;
           return (
-            <DropdownMenuItem
-              key={chapter.id}
-              testID={`workspace-header-chapter-item-${chapter.seq}`}
-              selected={isActive}
-              leading={<ChapterLeadingDot kind={chapter.kind} active={isActive} />}
-              trailing={
-                isActive ? (
-                  <Text
-                    testID={`workspace-header-chapter-current-${chapter.seq}`}
-                    style={styles.currentBadge}
-                    numberOfLines={1}
-                  >
-                    {t("workspace.chapters.current")}
-                  </Text>
-                ) : null
-              }
-              onSelect={() => handleSelectChapter(chapter.seq)}
-            >
-              {chapter.title}
+            <DropdownMenuItem key={id} testID={testID} {...item}>
+              {label}
             </DropdownMenuItem>
           );
         })}
@@ -296,6 +151,10 @@ export function ConversationChaptersDropdown({
   );
 }
 
+function triggerStyle(state: Record<"hovered" | "open" | "pressed", boolean>) {
+  const { hovered, open, pressed } = state;
+  return [styles.trigger, hovered || open ? styles.hover : {}, pressed ? styles.pressed : {}];
+}
 const styles = StyleSheet.create((theme) => ({
   trigger: {
     flexDirection: "row",
@@ -307,68 +166,12 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: theme.spacing[1.5],
     paddingVertical: theme.spacing[0.5],
     borderRadius: theme.borderRadius.md,
-    ...(isWeb
-      ? {
-          cursor: "pointer" as const,
-          transitionProperty: "background-color",
-          transitionDuration: "120ms",
-          transitionTimingFunction: "ease-out",
-        }
-      : {}),
   },
-  triggerHovered: {
-    backgroundColor: theme.colors.surface2,
-  },
-  triggerPressed: {
-    backgroundColor: theme.colors.surface3,
-  },
-  chevron: {
-    flexShrink: 0,
-    alignItems: "center",
-    justifyContent: "center",
-    ...(isWeb
-      ? {
-          transitionProperty: "opacity, transform",
-          transitionDuration: "140ms",
-          transitionTimingFunction: "ease-out",
-        }
-      : {}),
-  },
-  chevronResting: {
-    opacity: 0.4,
-  },
-  chevronVisible: {
-    opacity: 0.9,
-  },
-  chevronOpen: {
-    transform: [{ rotate: "180deg" }],
-  },
-  dotSlot: {
-    width: 14,
-    height: 16,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  dot: {
-    borderRadius: 999,
-  },
-  dotTopic: {
-    width: 6,
-    height: 6,
-    backgroundColor: theme.colors.foregroundMuted,
-  },
-  dotPrompt: {
-    width: 4,
-    height: 4,
-    backgroundColor: theme.colors.foregroundExtraMuted,
-  },
-  dotActive: {
-    width: 6,
-    height: 6,
-    backgroundColor: theme.colors.accent,
-  },
-  currentBadge: {
-    fontSize: theme.fontSize.sm,
-    color: theme.colors.foregroundMuted,
-  },
+  hover: { backgroundColor: theme.colors.surfaceHover },
+  pressed: { backgroundColor: theme.colors.surfaceActive },
+  rotated: { transform: [{ rotate: "180deg" }] },
+  dot: { width: 4, height: 4, borderRadius: 3, backgroundColor: theme.colors.foregroundExtraMuted },
+  topic: { width: 6, height: 6, backgroundColor: theme.colors.foregroundMuted },
+  active: { backgroundColor: theme.colors.accent },
+  badge: { fontSize: theme.fontSize.sm, color: theme.colors.foregroundMuted },
 }));

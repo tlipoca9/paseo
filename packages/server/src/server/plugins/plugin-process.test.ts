@@ -1,6 +1,26 @@
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { createSessionSearch } from "./host-api.js";
+
+it("rejects session searches on channel errors, timeouts and shutdown", async () => {
+  const failed = createSessionSearch({ send: (_, done) => done?.(new Error("channel failed")) });
+  await expect(failed.sessions.search({})).rejects.toThrow("channel failed");
+  vi.useFakeTimers();
+  try {
+    const worker = createSessionSearch({ send: () => {} });
+    const timeout = expect(worker.sessions.search({})).rejects.toThrow("timed out");
+    await vi.runAllTimersAsync();
+    await timeout;
+    const pending = worker.sessions.search({});
+    worker.close();
+    await expect(pending).rejects.toThrow("stopping");
+    await expect(worker.sessions.search({})).rejects.toThrow("stopping");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("keeps React out of the plugin host's runtime dependency graph", async () => {
   await expect(

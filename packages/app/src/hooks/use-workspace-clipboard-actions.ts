@@ -1,3 +1,4 @@
+import { sessionReferenceHeader } from "@/composer/smart-paste";
 import { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import * as Clipboard from "expo-clipboard";
@@ -115,15 +116,8 @@ export function formatWorkspaceSessionReference(input: {
   agents?: readonly Pick<SessionReferenceAgent, "id" | "title">[];
 }): string {
   const title = input.workspaceTitle?.trim() || input.workspaceId;
-  const meta = [`workspace: ${input.workspaceId}`];
-  const cwd = input.cwd?.trim();
-  if (cwd) {
-    meta.push(`cwd: ${cwd}`);
-  }
-  const header = `[Paseo 会话引用] ${title} (${meta.join(", ")})`;
-  if (!input.agents || input.agents.length === 0) {
-    return header;
-  }
+  const header = sessionReferenceHeader(title, { workspace: input.workspaceId, cwd: input.cwd });
+  if (!input.agents?.length) return header;
   const lines = input.agents.map((agent) => {
     const agentTitle = agent.title?.trim() || agent.id;
     return `- ${agentTitle} (agentId: ${agent.id})`;
@@ -139,16 +133,11 @@ export function formatAgentSessionReference(input: {
   cwd?: string | null;
 }): string {
   const title = input.agentTitle?.trim() || input.agentId;
-  const meta = [`agentId: ${input.agentId}`];
-  const workspace = input.workspaceTitle?.trim() || input.workspaceId?.trim();
-  if (workspace) {
-    meta.push(`workspace: ${workspace}`);
-  }
-  const cwd = input.cwd?.trim();
-  if (cwd) {
-    meta.push(`cwd: ${cwd}`);
-  }
-  return `[Paseo 会话引用] ${title} (${meta.join(", ")})`;
+  return sessionReferenceHeader(title, {
+    agentId: input.agentId,
+    workspace: input.workspaceTitle?.trim() || input.workspaceId?.trim(),
+    cwd: input.cwd,
+  });
 }
 
 function resolveActiveAgentIdForWorkspace(

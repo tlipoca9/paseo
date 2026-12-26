@@ -3175,8 +3175,6 @@ export const ru: TranslationResources = {
         options: {
           light: "Светлая",
           dark: "Тёмная",
-          warmDark: "Тёплая тёмная",
-          paperLight: "Бумажная светлая",
           lumenTwilight: "Сумерки Lumen",
           zinc: "Цинк",
           midnight: "Полночь",
@@ -3251,6 +3249,14 @@ export const ru: TranslationResources = {
         contentWidthWide: "Широкий",
         contentWidthFull: "На всю ширину",
         contentWidthCustom: "Своя ширина · {{width}} пкс",
+        desktopSidebarMode: "Стиль боковой панели",
+        desktopSidebarModeHint: "Панель иконок держит основные действия под рукой и открывает список по запросу",
+        desktopSidebarModeRail: "Панель иконок",
+        desktopSidebarModeDock: "Полная панель",
+        startupHome: "Стартовый экран",
+        startupHomeHint: "Экран, открываемый при запуске Paseo",
+        startupHomeBoard: "Доска",
+        startupHomeLastWorkspace: "Последнее пространство",
       },
       syntax: {
         title: "Синтаксис",

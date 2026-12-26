@@ -5,11 +5,11 @@ import type {
   AgentSessionConfig,
   JsonValue,
 } from "@getpaseo/protocol/agent-types";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerPaseoApi } from "./contracts.js";
 import type { WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
 
 export interface PluginHookContext {
-  paseo: PaseoApi;
+  paseo: PluginServerPaseoApi;
   signal: AbortSignal;
 }
 

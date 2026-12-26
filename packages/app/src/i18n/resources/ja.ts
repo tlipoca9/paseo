@@ -3148,8 +3148,6 @@ export const ja: TranslationResources = {
         options: {
           light: "ライト",
           dark: "ダーク",
-          warmDark: "ウォームダーク",
-          paperLight: "ペーパーライト",
           lumenTwilight: "ルーメントワイライト",
           zinc: "Zinc",
           midnight: "Midnight",
@@ -3224,6 +3222,14 @@ export const ja: TranslationResources = {
         contentWidthWide: "ワイド",
         contentWidthFull: "全幅",
         contentWidthCustom: "カスタム幅 · {{width}} px",
+        desktopSidebarMode: "サイドバー表示",
+        desktopSidebarModeHint: "アイコンレールで主要操作を常時表示し、一覧は Cmd+B で開きます",
+        desktopSidebarModeRail: "アイコンレール",
+        desktopSidebarModeDock: "フルサイドバー",
+        startupHome: "起動時のホーム",
+        startupHomeHint: "Paseo 起動時に開く画面",
+        startupHomeBoard: "ボード",
+        startupHomeLastWorkspace: "前回のワークスペース",
       },
       syntax: {
         title: "構文ハイライト",

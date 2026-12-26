@@ -8,7 +8,8 @@ import {
   themeContentMaxWidth,
   type Theme,
 } from "@/styles/theme";
-import { applyRootUiFont } from "./apply-root-font";
+import { applyThemeVars } from "./apply-theme-vars";
+import { applyRootFonts } from "./apply-root-font";
 
 const ALL_THEME_KEYS = Object.keys(REGISTERED_THEMES) as (keyof typeof REGISTERED_THEMES)[];
 
@@ -104,7 +105,6 @@ export function applyAppearance(input: AppearanceInput): void {
     });
   }
 
-  // Web: apply the UI font app-wide (RN-web stamps a default font on every text
-  // element, so it can't be done through the theme alone). No-op on native.
-  applyRootUiFont(ui);
+  applyRootFonts(ui, mono);
+  applyThemeVars();
 }

@@ -2,10 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import pino from "pino";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { createStoredAgentTimeline, timelineSchema } from "../agent/timeline/index.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../database/index.js";
-import { createSqliteMemoryLedgerReader } from "./memory-ledger-reader.js";
 import { SessionRecallIndex } from "./session-recall-index.js";
 import { sessionRecallSchema } from "./session-recall-schema.js";
 
@@ -13,98 +12,6 @@ const logger = pino({ level: "silent" });
 
 function createTempDir(): string {
   return mkdtempSync(path.join(os.tmpdir(), "paseo-recall-index-"));
-}
-
-function createOmLedgerFixture(dbPath: string): void {
-  const sqlite = process.getBuiltinModule("node:sqlite")!;
-  const db = new sqlite.DatabaseSync(dbPath);
-  try {
-    db.exec(`
-      CREATE TABLE om_observations (
-        agent_id TEXT NOT NULL,
-        id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        relevance TEXT NOT NULL,
-        source_entry_ids_json TEXT NOT NULL,
-        token_count INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (agent_id, id)
-      );
-      CREATE TABLE om_reflections (
-        agent_id TEXT NOT NULL,
-        id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        supporting_obs_ids_json TEXT NOT NULL,
-        token_count INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (agent_id, id)
-      );
-      CREATE TABLE om_drops (
-        agent_id TEXT NOT NULL,
-        observation_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        reason TEXT,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (agent_id, observation_id)
-      );
-    `);
-
-    db.prepare(
-      `INSERT INTO om_reflections (
-        agent_id, id, seq, content, supporting_obs_ids_json, token_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      "agent-1",
-      "ref-1",
-      10,
-      "决定采用 SQLite FTS5 trigram 实现本地会话记忆检索，并保留降级兼容。",
-      '["obs-1"]',
-      25,
-      "2026-12-20T12:00:00.000Z",
-    );
-
-    db.prepare(
-      `INSERT INTO om_observations (
-        agent_id, id, seq, content, timestamp, relevance, source_entry_ids_json, token_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      "agent-1",
-      "obs-1",
-      5,
-      "部署流水线需要检查 build:desktop 产物大小",
-      "2026-12-20T11:30:00.000Z",
-      "high",
-      "[]",
-      12,
-      "2026-12-20T11:30:00.000Z",
-    );
-
-    db.prepare(
-      `INSERT INTO om_observations (
-        agent_id, id, seq, content, timestamp, relevance, source_entry_ids_json, token_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      "agent-1",
-      "obs-dropped",
-      6,
-      "绝不应被检索到的已丢弃观察记录 XYZ_DROPPED",
-      "2026-12-20T11:35:00.000Z",
-      "low",
-      "[]",
-      12,
-      "2026-12-20T11:35:00.000Z",
-    );
-
-    db.prepare(
-      `INSERT INTO om_drops (agent_id, observation_id, seq, reason, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run("agent-1", "obs-dropped", 7, "obsolete", "2026-12-20T11:36:00.000Z");
-  } finally {
-    db.close();
-  }
 }
 
 describe("SessionRecallIndex", () => {
@@ -120,7 +27,7 @@ describe("SessionRecallIndex", () => {
     }
   });
 
-  function setup(options?: { withOmLedger?: boolean }) {
+  function setup() {
     const dir = createTempDir();
     dirs.push(dir);
     const db = openDaemonDatabase({
@@ -130,22 +37,16 @@ describe("SessionRecallIndex", () => {
     });
     dbs.push(db);
     const timeline = createStoredAgentTimeline(db);
-    const omPath = path.join(dir, "om-ledger.sqlite");
-    if (options?.withOmLedger) {
-      createOmLedgerFixture(omPath);
-    }
-    const memoryLedgerReader = createSqliteMemoryLedgerReader({ dbPath: omPath });
     const index = new SessionRecallIndex({
       database: db,
       timeline,
-      memoryLedgerReader,
       logger,
     });
     return { dir, db, timeline, index };
   }
 
   test("indexes timeline messages and supports Chinese (>=3 and 2-char) and English search", async () => {
-    const { timeline, index } = setup({ withOmLedger: false });
+    const { timeline, index } = setup();
     await timeline.create({ agentId: "agent-a" }, {});
     await timeline.append({ agentId: "agent-a" }, [
       { item: { type: "user_message", text: "帮我排查暗色主题切换后的日志高亮问题" } },
@@ -158,6 +59,11 @@ describe("SessionRecallIndex", () => {
     ]);
 
     await index.indexAgent("agent-a", { workspaceId: "ws-1", title: "UI 主题修复" });
+
+    expect(index.search({ query: "主题修复", workspaceIds: ["ws-1"] })).toMatchObject([
+      { matchSource: "title", snippet: "UI 主题修复" },
+    ]);
+    expect(index.search({ query: "主题修复", workspaceIds: ["ws-2"] })).toEqual([]);
 
     // >= 3-char Chinese FTS5 trigram query
     const zh3 = index.search({ query: "主题切换" });
@@ -173,6 +79,17 @@ describe("SessionRecallIndex", () => {
     expect(zh2).toHaveLength(1);
     expect(zh2[0]!.agentId).toBe("agent-a");
     expect(zh2[0]!.snippet).toContain("日志");
+
+    await expect(index.searchSessions({ query: "日志", workspaceIds: ["ws-1"] })).resolves.toEqual([
+      {
+        agentId: "agent-a",
+        workspaceId: "ws-1",
+        matchSource: "timeline",
+        recap: null,
+        snippet: "帮我排查暗色主题切换后的日志高亮问题",
+        updatedAt: zh2[0]!.updatedAt,
+      },
+    ]);
 
     // Case-insensitive English FTS5 query
     const en = index.search({ query: "css.highlights" });
@@ -192,36 +109,165 @@ describe("SessionRecallIndex", () => {
     await timeline.close();
   });
 
-  test("ingests OM reflections and active observations, excluding dropped observations", async () => {
-    const { timeline, index } = setup({ withOmLedger: true });
-    await timeline.create({ agentId: "agent-1" }, {});
-    await timeline.append({ agentId: "agent-1" }, [
-      { item: { type: "user_message", text: "讨论一下会话搜索方案" } },
+  test("lists recent recaps once per agent, newest first, intersecting workspace filters", () => {
+    const { index } = setup();
+    for (const [i, workspaceId] of ["a", "b", "a", "c"].entries()) {
+      index.setRecap({
+        agentId: String(i),
+        workspaceId,
+        recap: "summary",
+        updatedAt: `2026-12-0${i + 1}`,
+      });
+    }
+    index.setRecap({ agentId: "0", recap: "latest", updatedAt: "2026-12-05" });
+    expect(index.search({ limit: 2 }).map((hit) => hit.agentId)).toEqual(["0", "3"]);
+    const scoped = index.search({ query: "  ", workspaceIds: ["a", "b"] });
+    expect(scoped.map((hit) => hit.agentId)).toEqual(["0", "2", "1"]);
+    expect(scoped[0]).toMatchObject({
+      matchSource: "recent",
+      recap: "latest",
+      updatedAt: "2026-12-05",
+    });
+    expect(index.search({ workspaceId: "b", workspaceIds: ["a"] })).toEqual([]);
+    expect(index.search({ workspaceIds: [] })).toEqual([]);
+  });
+
+  test("searches recap-only sessions with short CJK, case folding and literal LIKE characters", () => {
+    const { index } = setup();
+    index.setRecap({ agentId: "one", workspaceId: "a", recap: "部署 SQLite 100% _测试" });
+    index.setRecap({ agentId: "two", workspaceId: "b", recap: "SQLite" });
+    for (const query of ["部署", "测", "sqlite 部署", "%", "_"]) {
+      expect(index.search({ query })).toMatchObject([
+        { agentId: "one", matchSource: "recap", snippet: "部署 SQLite 100% _测试" },
+      ]);
+    }
+    expect(index.search({ query: "sqlite", workspaceIds: ["b"] })).toMatchObject([
+      { agentId: "two" },
+    ]);
+  });
+
+  test("omits the legacy watermark on a fresh database", () => {
+    const { db } = setup();
+    expect(db.read((sql) => sql.all("PRAGMA table_info(session_recall_state)"))).not.toContainEqual(
+      expect.objectContaining({ name: "last_indexed_om_seq" }),
+    );
+  });
+
+  test("reopens legacy state and retires only obsolete FTS documents on first backfill", async () => {
+    const { dir, db, index, timeline } = setup();
+    index.setRecap({ agentId: "kept", recap: "retained recap" });
+    index.recordTopic({ agentId: "kept", seq: 1, title: "retained chapter", source: "manual" });
+    db.write((sql) =>
+      sql.exec(`
+      ALTER TABLE session_recall_state ADD COLUMN last_indexed_om_seq INTEGER NOT NULL DEFAULT 0;
+      UPDATE session_recall_state SET last_indexed_om_seq=47;
+      INSERT INTO session_recall_fts(agent_id,source_kind,content) VALUES
+        ('kept','om_observation','retired'), ('kept','om_reflection','retired');`),
+    );
+    index.dispose();
+    await timeline.close();
+    dbs.pop()!.close();
+    const database = openDaemonDatabase({
+      path: path.join(dir, "paseo.db"),
+      modules: [timelineSchema, sessionRecallSchema],
+      logger,
+    });
+    dbs.push(database);
+    const reopened = new SessionRecallIndex({
+      database,
+      timeline: createStoredAgentTimeline(database),
+      logger,
+    });
+    const readSpy = vi.spyOn(database, "read");
+    const writeSpy = vi.spyOn(database, "write");
+    const backfill = reopened.backfillBatch();
+    // Backfill yields before touching SQLite so daemon cold startup never blocks on FTS scans.
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(writeSpy).not.toHaveBeenCalled();
+    await backfill;
+    expect(database.read((sql) => sql.all("SELECT source_kind FROM session_recall_fts"))).toEqual([
+      { source_kind: "topic" },
+    ]);
+    expect(reopened.search({ query: "chapter" })).toMatchObject([
+      { agentId: "kept", recap: "retained recap" },
+    ]);
+    reopened.setRecap({ agentId: "kept", recap: "updated" });
+    reopened.setRecap({ agentId: "new", recap: "new" });
+    expect(
+      database.read((sql) =>
+        sql.all("SELECT last_indexed_om_seq AS seq FROM session_recall_state ORDER BY agent_id"),
+      ),
+    ).toEqual([{ seq: 0 }, { seq: 0 }]);
+
+    // Reopening a second time must skip FTS deletion writes because legacy watermarks are cleared.
+    writeSpy.mockClear();
+    const reopenedAgain = new SessionRecallIndex({
+      database,
+      timeline: createStoredAgentTimeline(database),
+      logger,
+    });
+    await reopenedAgain.backfillBatch();
+    expect(writeSpy).not.toHaveBeenCalled();
+    reopenedAgain.dispose();
+  });
+
+  test("re-indexes manually renamed sessions even when timeline sequence is unchanged", async () => {
+    const { timeline, index } = setup();
+    await timeline.create({ agentId: "agent-rename" }, {});
+    await timeline.append({ agentId: "agent-rename" }, [
+      { item: { type: "user_message", text: "部署检查脚本说明" } },
     ]);
 
-    await index.indexAgent("agent-1", { workspaceId: "ws-om", title: "搜索方案" });
+    await index.indexAgent("agent-rename", { workspaceId: "ws-r", title: "初始标题" });
+    expect(index.search({ query: "初始标题" })).toHaveLength(1);
 
-    const reflectionHits = index.search({ query: "trigram" });
-    expect(reflectionHits).toHaveLength(1);
-    expect(reflectionHits[0]!.agentId).toBe("agent-1");
-    expect(reflectionHits[0]!.matchSource).toBe("om_reflection");
+    // Rename without appending new timeline items.
+    await index.indexAgent("agent-rename", { workspaceId: "ws-r", title: "手动改名后的会话" });
+    expect(index.search({ query: "初始标题" })).toEqual([]);
+    expect(index.search({ query: "手动改名" })).toMatchObject([
+      { agentId: "agent-rename", matchSource: "title", snippet: "手动改名后的会话" },
+    ]);
+    // Mixed title + content query continues to match on the same timeline document.
+    expect(index.search({ query: "手动改名 部署检查" })).toMatchObject([
+      { agentId: "agent-rename", matchSource: "timeline" },
+    ]);
+    await expect(
+      index.searchSessions({ query: "手动改名", workspaceIds: ["ws-r"] }),
+    ).resolves.toMatchObject([{ agentId: "agent-rename", matchSource: "title" }]);
 
-    const obsHits = index.search({ query: "build:desktop" });
-    expect(obsHits).toHaveLength(1);
-    expect(obsHits[0]!.matchSource).toBe("om_observation");
+    // Session with no timeline messages yet is still searchable by title after rename.
+    await index.indexAgent("agent-empty", { workspaceId: "ws-r", title: "空白重命名会话" });
+    await expect(index.searchSessions({ query: "空白重命名" })).resolves.toMatchObject([
+      { agentId: "agent-empty", matchSource: "title", snippet: "空白重命名会话" },
+    ]);
 
-    const droppedHits = index.search({ query: "XYZ_DROPPED" });
-    expect(droppedHits).toHaveLength(0);
-
-    // Recap falls back to latest OM reflection when explicit recap_summary is unset
-    const recap = await index.getRecap("agent-1");
-    expect(recap.recap).toContain("FTS5 trigram");
+    // Backfill recovers persisted renames on already-indexed sessions after restart.
+    const recovered = await index.backfillBatch({
+      resolveContext: (id) =>
+        id === "agent-rename"
+          ? { workspaceId: "ws-r", title: "重启恢复的新标题" }
+          : { workspaceId: "ws-r", title: "空白重命名会话" },
+    });
+    expect(recovered).toEqual({ indexedAgents: 1, remainingAgents: 0 });
+    expect(index.search({ query: "手动改名" })).toEqual([]);
+    expect(index.search({ query: "重启恢复" })).toMatchObject([
+      { agentId: "agent-rename", matchSource: "title", snippet: "重启恢复的新标题" },
+    ]);
+    // Second backfill sees matching indexed_title and performs zero work.
+    await expect(
+      index.backfillBatch({
+        resolveContext: (id) =>
+          id === "agent-rename"
+            ? { workspaceId: "ws-r", title: "重启恢复的新标题" }
+            : { workspaceId: "ws-r", title: "空白重命名会话" },
+      }),
+    ).resolves.toEqual({ indexedAgents: 0, remainingAgents: 0 });
 
     await timeline.close();
   });
 
   test("preserves superseded topic stages in search and recap", async () => {
-    const { timeline, index } = setup({ withOmLedger: false });
+    const { timeline, index } = setup();
     await timeline.create({ agentId: "agent-t" }, {});
     await timeline.append({ agentId: "agent-t" }, [
       { item: { type: "user_message", text: "第一步先处理数据库迁移" } },
@@ -268,7 +314,7 @@ describe("SessionRecallIndex", () => {
   });
 
   test("backfills unindexed agents in bounded batches and filters by workspaceId", async () => {
-    const { timeline, index } = setup({ withOmLedger: false });
+    const { timeline, index } = setup();
     for (const [agentId, text] of [
       ["agent-1", "Alpha token needle"],
       ["agent-2", "Beta token needle"],
@@ -306,6 +352,43 @@ describe("SessionRecallIndex", () => {
     await timeline.close();
   });
 
+  test("replaces the indexed prefix when an assistant row grows across batches", async () => {
+    const { db, timeline, index } = setup();
+    const scope = { agentId: "streamed" };
+    await timeline.create(scope, {});
+    for (const text of ["first", "second"]) {
+      await timeline.append(scope, [{ item: { type: "assistant_message", text } }]);
+      await index.indexAgent(scope.agentId);
+    }
+    expect(db.read((sql) => sql.all("SELECT seq, content FROM session_recall_fts"))).toEqual([
+      { seq: 1, content: "firstsecond" },
+    ]);
+    await timeline.close();
+  });
+
+  test("retires rewound messages without losing earlier or replacement turns", async () => {
+    const { timeline, index } = setup();
+    const scope = { agentId: "rewound" };
+    await timeline.create(scope, { epoch: "e" });
+    const prompt = (messageId: string) => ({
+      item: { type: "user_message" as const, text: messageId, messageId },
+      turnId: messageId,
+    });
+    await timeline.append(scope, [prompt("retained"), prompt("discarded")]);
+    await index.indexAgent(scope.agentId);
+    expect(index.search({ query: "discarded" })).toHaveLength(1);
+    const intent = await timeline.beginRewind(scope, "discarded");
+    await timeline.recordRewindCut(scope, intent.id, { kind: "at_target" });
+    await timeline.completeRewind(scope, intent.id);
+    await index.backfillBatch();
+    expect(index.search({ query: "discarded" })).toEqual([]);
+    await timeline.append(scope, [prompt("replacement")]);
+    await index.indexAgent(scope.agentId);
+    for (const query of ["retained", "replacement"])
+      expect(index.search({ query })).toHaveLength(1);
+    await timeline.close();
+  });
+
   test("preserves incremental watermark when timeline pagination hits per-run page cap", async () => {
     const db = openDaemonDatabase({
       path: ":memory:",
@@ -337,10 +420,12 @@ describe("SessionRecallIndex", () => {
         const afterSeq = options.cursor?.seq ?? 0;
         const nextRow = allRows.find((r) => r.seqStart > afterSeq);
         if (!nextRow) {
-          return { rows: [], hasNewer: false };
+          return { rows: [], hasNewer: false, endSeq: null, retirements: [] };
         }
         return {
           rows: [nextRow],
+          endSeq: nextRow.seqEnd,
+          retirements: [],
           hasNewer: nextRow.seqEnd < totalRows,
         };
       },
@@ -351,9 +436,6 @@ describe("SessionRecallIndex", () => {
       timeline: stubTimeline as unknown as ConstructorParameters<
         typeof SessionRecallIndex
       >[0]["timeline"],
-      memoryLedgerReader: {
-        readAgentMemories: () => ({ reflections: [], observations: [], maxSeq: 0 }),
-      },
       logger,
     });
 

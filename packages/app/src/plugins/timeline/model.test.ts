@@ -6,6 +6,7 @@ import { transformTimelineItem } from "./model";
 
 function plugin(input: {
   id: string;
+  priority?: number;
   transform: InstalledPlugin["timelineTransformers"][number]["transform"];
 }): InstalledPlugin {
   return {
@@ -39,6 +40,7 @@ function plugin(input: {
     timelineTransformers: [
       {
         id: "report",
+        priority: input.priority,
         query: { itemType: "tool_call" },
         transform: input.transform as Extract<
           InstalledPlugin["timelineTransformers"][number],
@@ -61,6 +63,25 @@ const toolCall = {
 };
 
 describe("plugin timeline transforms", () => {
+  it("orders all registrations by priority then plugin id, stopping at the first result", () => {
+    const calls: string[] = [];
+    const make = (id: string, priority?: number) =>
+      plugin({
+        id,
+        priority,
+        transform: () => {
+          calls.push(id);
+          return id === "z" ? undefined : { items: [] };
+        },
+      });
+    const input = { item: toolCall, phase: "complete" as const, sourceId: "source" };
+    transformTimelineItem({ ...input, plugins: [make("a", 0), make("z", 110), make("y", 100)] });
+    expect(calls).toEqual(["z", "y"]);
+    calls.length = 0;
+    transformTimelineItem({ ...input, plugins: [make("b", 0), make("a")] });
+    expect(calls).toEqual(["a"]);
+  });
+
   it("adds installation and source identity to plain transformed items", () => {
     const transformed = transformTimelineItem({
       item: toolCall,

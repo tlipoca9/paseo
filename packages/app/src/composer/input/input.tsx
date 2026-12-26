@@ -90,16 +90,8 @@ import { RenderProfile } from "@/utils/render-profiler";
 import { useComposerHeight } from "./height";
 import { ComposerInputPresentation } from "./presentation";
 import { resolveComposerInputMode, type ComposerInputMode } from "@/composer/input-mode";
-import {
-  extractInternalLinksFromClipboard,
-  handleSessionRefClipboardPaste,
-  handleWeWorkClipboardPaste,
-  pasteLinkedClipboardText,
-} from "@/composer/pasted-text";
-import type {
-  InternalLinkComposerAttachment,
-  WeWorkMessageComposerAttachment,
-} from "@/attachments/types";
+import { pasteLinkedClipboardText } from "@/composer/pasted-text";
+import type { UpdatePasteCards } from "@/composer/smart-paste";
 import type { NativePastedFile } from "@/composer/native-pasted-image";
 import {
   EditingTextInput,
@@ -184,13 +176,8 @@ export interface MessageInputProps {
   attachmentMenuItems: AttachmentMenuItem[];
   onAttachButtonRef?: (node: View | null) => void;
   onAddImages?: (images: ImageAttachment[]) => void;
-  onAddWeWorkAttachment?: (attachment: WeWorkMessageComposerAttachment) => void;
-  onUpdateWeWorkAttachment?: (
-    id: string,
-    update: { title: string; subtitle: string; text: string },
-  ) => void;
-  onAddInternalLinks?: (attachments: InternalLinkComposerAttachment[]) => void;
-  onAddSessionRef?: (attachment: import("@/attachments/types").SessionRefComposerAttachment) => void;
+  onPasteCards?: UpdatePasteCards;
+  getPasteEpoch?: () => number;
   onPasteFiles?: (files: File[]) => void;
   onPasteImages?: (files: readonly NativePastedFile[]) => void;
   client: DaemonClient | null;
@@ -544,14 +531,8 @@ interface PasteEffectArgs {
   isDictating: boolean;
   isRealtimeVoiceForCurrentAgent: boolean;
   onAddImages: ((images: ImageAttachment[]) => void) | undefined;
-  onAddWeWorkAttachment: ((attachment: WeWorkMessageComposerAttachment) => void) | undefined;
-  onUpdateWeWorkAttachment:
-    | ((id: string, update: { title: string; subtitle: string; text: string }) => void)
-    | undefined;
-  onAddInternalLinks: ((attachments: InternalLinkComposerAttachment[]) => void) | undefined;
-  onAddSessionRef:
-    | ((attachment: import("@/attachments/types").SessionRefComposerAttachment) => void)
-    | undefined;
+  onPasteCards: UpdatePasteCards | undefined;
+  getPasteEpoch: (() => number) | undefined;
   onPasteFiles: ((files: File[]) => void) | undefined;
 }
 
@@ -564,10 +545,8 @@ function usePasteEffect(args: PasteEffectArgs): void {
     isDictating,
     isRealtimeVoiceForCurrentAgent,
     onAddImages,
-    onAddWeWorkAttachment,
-    onUpdateWeWorkAttachment,
-    onAddInternalLinks,
-    onAddSessionRef,
+    onPasteCards,
+    getPasteEpoch,
     onPasteFiles,
   } = args;
 
@@ -595,30 +574,15 @@ function usePasteEffect(args: PasteEffectArgs): void {
       if (didPasteFiles) event.preventDefault();
 
       if (imageFiles.length === 0) {
+        const pasteEpoch = getPasteEpoch?.();
         if (
           !didPasteFiles &&
-          onAddSessionRef &&
-          handleSessionRefClipboardPaste(event.clipboardData, onAddSessionRef)
-        ) {
-          event.preventDefault();
-          return;
-        }
-        if (!didPasteFiles && onAddInternalLinks) {
-          const internalLinks = extractInternalLinksFromClipboard(event.clipboardData);
-          if (internalLinks.length > 0) {
-            onAddInternalLinks(internalLinks);
-          }
-        }
-        if (
-          !didPasteFiles &&
-          ((onAddWeWorkAttachment &&
-            onUpdateWeWorkAttachment &&
-            handleWeWorkClipboardPaste(event.clipboardData, {
-              onAddAttachment: onAddWeWorkAttachment,
-              onUpdateAttachment: onUpdateWeWorkAttachment,
-              isDisposed: () => disposed,
-            })) ||
-            pasteLinkedClipboardText(textarea, event.clipboardData))
+          pasteLinkedClipboardText(
+            textarea,
+            event.clipboardData,
+            onPasteCards,
+            () => disposed || (getPasteEpoch !== undefined && getPasteEpoch() !== pasteEpoch),
+          )
         ) {
           event.preventDefault();
         }
@@ -651,10 +615,8 @@ function usePasteEffect(args: PasteEffectArgs): void {
     isDictating,
     isRealtimeVoiceForCurrentAgent,
     onAddImages,
-    onAddWeWorkAttachment,
-    onUpdateWeWorkAttachment,
-    onAddInternalLinks,
-    onAddSessionRef,
+    onPasteCards,
+    getPasteEpoch,
   ]);
 }
 
@@ -1310,14 +1272,8 @@ interface ResolvedMessageInputProps {
   attachmentMenuItems: AttachmentMenuItem[];
   onAttachButtonRef: ((node: View | null) => void) | undefined;
   onAddImages: ((images: ImageAttachment[]) => void) | undefined;
-  onAddWeWorkAttachment: ((attachment: WeWorkMessageComposerAttachment) => void) | undefined;
-  onUpdateWeWorkAttachment:
-    | ((id: string, update: { title: string; subtitle: string; text: string }) => void)
-    | undefined;
-  onAddInternalLinks: ((attachments: InternalLinkComposerAttachment[]) => void) | undefined;
-  onAddSessionRef:
-    | ((attachment: import("@/attachments/types").SessionRefComposerAttachment) => void)
-    | undefined;
+  onPasteCards: UpdatePasteCards | undefined;
+  getPasteEpoch: (() => number) | undefined;
   onPasteFiles: ((files: File[]) => void) | undefined;
   onPasteImages: ((files: readonly NativePastedFile[]) => void) | undefined;
   client: DaemonClient | null;
@@ -1367,10 +1323,8 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     attachmentMenuItems: props.attachmentMenuItems,
     onAttachButtonRef: props.onAttachButtonRef,
     onAddImages: props.onAddImages,
-    onAddWeWorkAttachment: props.onAddWeWorkAttachment,
-    onUpdateWeWorkAttachment: props.onUpdateWeWorkAttachment,
-    onAddInternalLinks: props.onAddInternalLinks,
-    onAddSessionRef: props.onAddSessionRef,
+    onPasteCards: props.onPasteCards,
+    getPasteEpoch: props.getPasteEpoch,
     onPasteFiles: props.onPasteFiles,
     onPasteImages: props.onPasteImages,
     client: props.client,
@@ -1454,10 +1408,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       attachmentMenuItems,
       onAttachButtonRef,
       onAddImages,
-      onAddWeWorkAttachment,
-      onUpdateWeWorkAttachment,
-      onAddInternalLinks,
-      onAddSessionRef,
+      onPasteCards,
+      getPasteEpoch,
       onPasteFiles,
       onPasteImages,
       client,
@@ -2012,10 +1964,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       isDictating,
       isRealtimeVoiceForCurrentAgent,
       onAddImages,
-      onAddWeWorkAttachment,
-      onUpdateWeWorkAttachment,
-      onAddInternalLinks,
-      onAddSessionRef,
+      onPasteCards,
+      getPasteEpoch,
       onPasteFiles,
       isSubmitLoading,
     });

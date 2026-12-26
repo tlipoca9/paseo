@@ -26,7 +26,11 @@ import type { ContentAddressedCompileCache } from "./compile-cache.js";
 import type { CircuitBreakerStore } from "./execution-tier.js";
 import { expandTilde } from "../../utils/path.js";
 import { runPluginBuild } from "./preparation.js";
-import { PluginRuntime, type PluginWorktreeManagerRuntime } from "./runtime.js";
+import {
+  PluginRuntime,
+  type PluginRuntimeDependencies,
+  type PluginWorktreeManagerRuntime,
+} from "./runtime.js";
 import type { PluginRuntimeSubscription } from "./runtime-subscription.js";
 import { BuiltinPluginLoader, type BuiltinPlugin } from "./builtin/index.js";
 import type {
@@ -95,6 +99,7 @@ interface PluginRuntimePort {
 }
 
 interface PluginServiceDependencies {
+  searchSessions?: PluginRuntimeDependencies["searchSessions"];
   usageAgents?: AgentUsageLookup;
   usageCachePath?: string;
   tunnelManager?: TunnelManager;
@@ -175,6 +180,7 @@ export class PluginService {
     this.runtime =
       dependencies.runtime ??
       new PluginRuntime(logger, daemonVersion, {
+        searchSessions: dependencies.searchSessions,
         settingsDirectory: dependencies.settingsDirectory,
         compileCacheDirectory: dependencies.compileCacheDirectory,
         compileCache: dependencies.compileCache,

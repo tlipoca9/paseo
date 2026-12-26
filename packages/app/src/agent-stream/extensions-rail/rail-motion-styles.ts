@@ -1,68 +1,23 @@
-export const RAIL_MOTION_STYLE_ELEMENT_ID = "paseo-extensions-rail-motion";
-
 export const RAIL_MOTION_CSS = `
-.paseo-rail-panel {
-  transition: border-color 180ms ease, box-shadow 180ms ease;
-}
-.paseo-rail-pill {
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, opacity 160ms ease;
-}
-.paseo-rail-pill:hover {
-  transform: translateY(-1px);
-  opacity: 1 !important;
-}
-.paseo-rail-dot {
-  transition: background-color 240ms ease, box-shadow 240ms ease;
-}
-.paseo-rail-meter-fill {
-  transition: width 600ms cubic-bezier(0.22, 1, 0.36, 1), background-color 320ms ease;
-  position: relative;
-  overflow: hidden;
-}
-.paseo-rail-accordion {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition: grid-template-rows 210ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
-}
-.paseo-rail-accordion[data-open="true"] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-}
-.paseo-rail-accordion-inner {
-  overflow: hidden;
-  min-height: 0;
-}
-.paseo-rail-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.paseo-rail-chevron[data-open="true"] {
-  transform: rotate(90deg);
-}
-.paseo-rail-row-hover {
-  width: 100%;
-  box-sizing: border-box;
-  border-radius: 5px;
-  transition: background-color 140ms ease;
-}
-.paseo-rail-row-hover:hover {
-  background-color: rgba(128, 128, 128, 0.09);
-}
-.paseo-rail-tabular {
-  font-variant-numeric: tabular-nums;
-}
+.paseo-rail { position:absolute; top:16px; max-height:calc(100% - 32px); overflow:auto;
+  z-index:2; box-sizing:border-box; border:1px solid; border-radius:10px; padding:6px;
+  font-size:12px; line-height:18px; font-variant-numeric:tabular-nums; }
+.paseo-rail-row-hover, .paseo-rail-item {display:flex; align-items:center; gap:6px; padding:3px 6px}
+.paseo-rail-row-hover {width:100%; min-height:26px; font:inherit; color:inherit; cursor:pointer;
+  justify-content:space-between; background:transparent; border:none; border-radius:6px; transition:background-color 140ms ease}
+.paseo-rail-row-hover:hover {background:var(--rail-hover)}
+.paseo-rail-item span {overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.paseo-rail-item[data-used=true] {color:var(--rail-active); font-weight:500}
+.paseo-rail-item small {margin-left:auto}
+.paseo-rail-row-hover > span:last-child { margin-left:auto }
+.paseo-rail-group {padding:6px 6px 0; font-weight:500; text-transform:capitalize}
+.paseo-rail-accordion summary::-webkit-details-marker {display:none}
+.paseo-rail-accordion::details-content {transition:opacity 180ms ease;opacity:0}
+.paseo-rail-accordion[open]::details-content {opacity:1}
+.paseo-rail-chevron {display:flex; transition:transform 200ms ease}
+.paseo-rail-accordion[open] .paseo-rail-chevron {transform:rotate(90deg)}
 @media (prefers-reduced-motion: reduce) {
-  .paseo-rail-panel,
-  .paseo-rail-pill,
-  .paseo-rail-dot,
-  .paseo-rail-meter-fill,
-  .paseo-rail-accordion,
-  .paseo-rail-chevron,
-  .paseo-rail-row-hover {
-    transition: none !important;
-  }
+  .paseo-rail-chevron, .paseo-rail-row-hover {transition:none}
+  .paseo-rail-accordion::details-content {transition:none}
 }
 `;

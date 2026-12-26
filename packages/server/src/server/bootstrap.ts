@@ -137,7 +137,6 @@ import {
 } from "./agent/timeline/index.js";
 import { openDaemonDatabase, type DaemonDatabase } from "./database/index.js";
 import {
-  createSqliteMemoryLedgerReader,
   LivingTitleService,
   SessionRecallIndex,
   sessionRecallSchema,
@@ -667,11 +666,9 @@ export async function createPaseoDaemon(
   });
   const timeline = createStoredAgentTimeline(database);
   const agentMessageQueueStore = createSqliteAgentMessageQueueStore(database);
-  const memoryLedgerReader = createSqliteMemoryLedgerReader({ paseoHome: config.paseoHome });
   const sessionRecallIndex = new SessionRecallIndex({
     database,
     timeline,
-    memoryLedgerReader,
     logger: rootLogger.child({ module: "session-recall" }),
   });
   try {
@@ -767,6 +764,12 @@ async function assemblePaseoDaemon({
   const tunnelManager = new TunnelManager({ logger });
   const pluginRuntime: PluginService = new PluginService(logger, daemonConfigStore, daemonVersion, {
     tunnelManager,
+    searchSessions: async (input) => {
+      if (input.query?.trim()) {
+        await sessionRecallIndex.backfillBatch({ limit: 15, resolveContext: resolveRecallAgentContext });
+      }
+      return sessionRecallIndex.searchSessions(input);
+    },
     usageCachePath: path.join(config.paseoHome, "cache", "usage-reports.json"),
     usageAgents: {
       hasAgent: (id) => agentManager.getAgent(id) !== null,
@@ -1199,7 +1202,7 @@ async function assemblePaseoDaemon({
     const stored = await agentStorage.get(agentId);
     return {
       workspaceId: live?.workspaceId ?? stored?.workspaceId ?? null,
-      title: stored?.title ?? null,
+      title: stored?.title ?? live?.config.title ?? null,
     };
   };
 
@@ -1213,9 +1216,29 @@ async function assemblePaseoDaemon({
     logger: logger.child({ module: "living-title" }),
   });
 
+  const knownRecallTitles = new Map<string, string | null>();
   const unsubscribeSessionRecall = agentManager.subscribe((event) => {
     if (event.type === "agent_removed") {
+      knownRecallTitles.delete(event.agentId);
       sessionRecallIndex.removeAgent(event.agentId);
+      return;
+    }
+    if (event.type === "agent_state") {
+      if (event.agent.internal) return;
+      const agentId = event.agent.id;
+      void resolveRecallAgentContext(agentId)
+        .then((context) => {
+          const nextTitle = context.title ?? null;
+          if (knownRecallTitles.get(agentId) === nextTitle) return;
+          knownRecallTitles.set(agentId, nextTitle);
+          sessionRecallIndex.scheduleIndexAgent(agentId, {
+            title: nextTitle,
+            workspaceId: context.workspaceId ?? event.agent.workspaceId ?? null,
+          });
+        })
+        .catch((error) => {
+          logger.warn({ err: error, agentId }, "Failed resolving session recall title update");
+        });
       return;
     }
     if (event.type !== "agent_stream") {
@@ -1233,9 +1256,15 @@ async function assemblePaseoDaemon({
     if (agent?.internal) {
       return;
     }
-    sessionRecallIndex.scheduleIndexAgent(event.agentId, {
-      workspaceId: agent?.workspaceId ?? null,
-    });
+    const agentId = event.agentId;
+    void resolveRecallAgentContext(agentId)
+      .then((context) => {
+        knownRecallTitles.set(agentId, context.title ?? null);
+        sessionRecallIndex.scheduleIndexAgent(agentId, context);
+      })
+      .catch((error) => {
+        logger.warn({ err: error, agentId }, "Failed resolving session recall context");
+      });
     if (event.event.type === "turn_completed" && !agent?.background) {
       livingTitleService.scheduleTurnCompleted(event.agentId);
     }

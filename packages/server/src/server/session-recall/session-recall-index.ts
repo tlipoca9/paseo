@@ -1,831 +1,484 @@
-import type {
-  SessionRecallMatchSource,
-  SessionRecallTopic,
-  SessionRecallTopicSource,
-} from "@getpaseo/protocol/messages";
+import type { PluginSessionSearchHit, PluginSessionSearchInput } from "@getpaseo/plugin/server";
+import type { SessionRecallTopic } from "@getpaseo/protocol/messages";
 import type { Logger } from "pino";
 import type { AgentTimeline } from "../agent/timeline/index.js";
-import type { DaemonDatabase, ReadSql, SqlValue, WriteSql } from "../database/index.js";
-import type { MemoryLedgerReader } from "./memory-ledger-reader.js";
+import type { DaemonDatabase, SqlValue, WriteSql } from "../database/index.js";
 
-export interface SessionRecallIndexContext {
+interface SessionRecallIndexContext {
   workspaceId?: string | null;
   title?: string | null;
 }
-
 export interface SessionRecallStateRecord {
   agentId: string;
   workspaceId: string | null;
   lastIndexedTimelineSeq: number;
-  lastIndexedOmSeq: number;
+  indexedTitle: string | null;
   recapSummary: string | null;
   recapUpdatedAt: string | null;
   topicCount: number;
   lastTitleEvalTurn: number;
   lastTitleEvalAt: string | null;
 }
-
-export interface SessionRecallSearchOptions {
-  query: string;
-  limit?: number;
-  workspaceId?: string;
-}
-
-export interface SessionRecallSearchMatch {
-  agentId: string;
-  workspaceId: string | null;
-  matchSource: SessionRecallMatchSource;
-  snippet: string;
+interface Candidate extends Omit<PluginSessionSearchHit, "matchSource" | "snippet"> {
+  matchSource: PluginSessionSearchHit["matchSource"] | "topic";
   matchSeq: number | null;
-  recap: string | null;
-  topics: SessionRecallTopic[];
-  updatedAt: string;
+  title: string;
+  content: string;
 }
-
-export interface SessionRecallRecapResult {
-  recap: string | null;
-  topics: SessionRecallTopic[];
-  latestActivityAt: string | null;
-}
-
 export interface SessionRecallBackfillOptions {
   limit?: number;
   agentIds?: readonly string[];
-  resolveContext?: (
-    agentId: string,
-  ) => SessionRecallIndexContext | Promise<SessionRecallIndexContext>;
+  resolveContext?: (id: string) => SessionRecallIndexContext | Promise<SessionRecallIndexContext>;
 }
-
-export interface SessionRecallBackfillResult {
-  indexedAgents: number;
-  remainingAgents: number;
-}
-
 export interface SessionRecallIndexOptions {
   database: DaemonDatabase;
   timeline: Pick<AgentTimeline, "describe" | "fetch">;
-  memoryLedgerReader: MemoryLedgerReader;
-  logger: Pick<Logger, "debug" | "warn">;
+  logger: Pick<Logger, "warn">;
   debounceMs?: number;
 }
-
-interface RawStateRow {
-  agent_id: string;
-  workspace_id: string | null;
-  last_indexed_timeline_seq: number;
-  last_indexed_om_seq: number;
-  recap_summary: string | null;
-  recap_updated_at: string | null;
-  topic_count: number;
-  last_title_eval_turn: number;
-  last_title_eval_at: string | null;
+export interface Agent {
+  agentId: string;
+  workspaceId?: string | null;
 }
-
-interface RawTopicRow {
+export interface Message {
   seq: number;
-  title: string;
-  source: SessionRecallTopicSource;
-  created_at: string;
+  timestamp: string;
+  role: "user" | "assistant";
+  text: string;
 }
 
-interface RawFtsCandidate {
-  doc_key: string;
-  agent_id: string;
-  workspace_id: string | null;
-  source_kind: SessionRecallMatchSource;
-  seq: number | null;
-  title: string;
-  content: string;
-  updated_at: string;
+function clean(text: string) {
+  return text.replaceAll("\0", "").trim();
 }
 
-const DEFAULT_SEARCH_LIMIT = 20;
-const MAX_SEARCH_LIMIT = 100;
-const DEFAULT_BACKFILL_LIMIT = 25;
-const DEFAULT_DEBOUNCE_MS = 150;
-const TIMELINE_FETCH_PAGE_SIZE = 200;
-const MAX_TIMELINE_PAGES_PER_INDEX = 25;
-const MAX_SNIPPET_LENGTH = 180;
-const MAX_RECAP_FALLBACK_LENGTH = 220;
-
-function sanitizeText(value: string): string {
-  return value.replace(/\u0000/g, "").trim();
-}
-
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, "\\$&");
-}
-
-function escapeFtsPhrase(token: string): string {
-  return `"${token.replace(/"/g, '""')}"`;
-}
-
-function collapseWhitespace(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
-
-function truncateText(value: string, maxLength: number): string {
-  const collapsed = collapseWhitespace(value);
-  if (collapsed.length <= maxLength) {
-    return collapsed;
-  }
-  return `${collapsed.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
-}
-
-function buildSnippet(
-  title: string,
-  content: string,
-  tokens: readonly string[],
-  maxLength: number = MAX_SNIPPET_LENGTH,
-): string {
-  const primary = collapseWhitespace(content || title);
-  if (!primary) return "";
-  if (primary.length <= maxLength) return primary;
-
-  const lower = primary.toLowerCase();
-  let matchIndex = -1;
-  for (const token of tokens) {
-    const idx = lower.indexOf(token.toLowerCase());
-    if (idx !== -1 && (matchIndex === -1 || idx < matchIndex)) {
-      matchIndex = idx;
-    }
-  }
-
-  if (matchIndex === -1) {
-    return truncateText(primary, maxLength);
-  }
-
-  const leadingContext = 45;
-  const start = Math.max(0, matchIndex - leadingContext);
-  const end = Math.min(primary.length, start + maxLength);
-  const slice = primary.slice(start, end).trim();
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < primary.length ? "…" : "";
-  return `${prefix}${slice}${suffix}`;
-}
-
-function mapStateRow(row: RawStateRow): SessionRecallStateRecord {
-  return {
-    agentId: row.agent_id,
-    workspaceId: row.workspace_id ?? null,
-    lastIndexedTimelineSeq: Number(row.last_indexed_timeline_seq ?? 0),
-    lastIndexedOmSeq: Number(row.last_indexed_om_seq ?? 0),
-    recapSummary: row.recap_summary ?? null,
-    recapUpdatedAt: row.recap_updated_at ?? null,
-    topicCount: Number(row.topic_count ?? 0),
-    lastTitleEvalTurn: Number(row.last_title_eval_turn ?? 0),
-    lastTitleEvalAt: row.last_title_eval_at ?? null,
-  };
-}
-
-function mapTopicRow(row: RawTopicRow): SessionRecallTopic {
-  return {
-    seq: Number(row.seq),
-    title: row.title,
-    source: row.source,
-    createdAt: row.created_at,
-  };
-}
-
-function ensureStateRow(
-  sql: WriteSql,
+export async function readConversation(
+  timeline: SessionRecallIndexOptions["timeline"],
   agentId: string,
-  workspaceId?: string | null,
-): void {
-  sql.run(
-    `INSERT INTO session_recall_state (agent_id, workspace_id)
-     VALUES (?, ?)
-     ON CONFLICT (agent_id) DO UPDATE SET
-       workspace_id = COALESCE(excluded.workspace_id, session_recall_state.workspace_id)`,
-    agentId,
-    workspaceId ?? null,
-  );
+  after = 0,
+) {
+  const head = await timeline.describe({ agentId });
+  const messages: Message[] = [];
+  let clearFrom = Infinity;
+  if (!head) return { messages, seq: after, clearFrom };
+  if (head.seq < after) clearFrom = 0;
+  let seq = Math.min(after, clearFrom);
+  // Advance across non-text items too, but never skip unread pages at the batch boundary.
+  for (let i = 0; seq < head.seq && i < 25; i++) {
+    const cursor = { epoch: head.epoch, seq };
+    const page = await timeline.fetch(
+      { agentId },
+      { direction: "after", cursor, limit: 200, payloadMode: "expanded" },
+    );
+    // Rewinds advance the cursor even when a page contains only a retirement.
+    for (const cut of page.retirements) clearFrom = Math.min(clearFrom, cut.retireFromSeq);
+    for (const row of page.rows) {
+      const { item, seqStart, timestamp } = row;
+      if (item.type !== "user_message" && item.type !== "assistant_message") continue;
+      const text = clean(item.text);
+      const role = item.type === "user_message" ? "user" : "assistant";
+      if (text) messages.push({ seq: seqStart, timestamp, role, text });
+    }
+    const next = Math.max(page.endSeq ?? seq, page.hasNewer ? seq : head.seq);
+    if (next <= seq) break;
+    seq = next;
+  }
+  return { messages, seq, clearFrom };
 }
 
-function readTopicsForAgent(sql: ReadSql, agentId: string): SessionRecallTopic[] {
-  return sql
-    .all<RawTopicRow>(
-      `SELECT seq, title, source, created_at
-       FROM session_topics
-       WHERE agent_id = ?
-       ORDER BY seq ASC`,
-      agentId,
+function searchQuery(input: PluginSessionSearchInput) {
+  const query = clean(input.query ?? "").toLowerCase();
+  const tokens = query.match(/\S+/g) ?? [];
+  const params: SqlValue[] = [];
+  const scope: string[] = [];
+  if (input.workspaceId !== undefined) {
+    scope.push("workspace_id=?");
+    params.push(input.workspaceId);
+  }
+  if (input.workspaceIds) {
+    scope.push("workspace_id IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify(input.workspaceIds));
+  }
+  const sessions = `SELECT agent_id AS agentId, workspace_id AS workspaceId, recap_summary AS recap,
+    recap_updated_at AS updatedAt FROM session_recall_state WHERE ${scope.join(" AND ") || "1"}`;
+  const limit = Math.min(100, Math.max(1, input.limit ?? 20));
+  if (!tokens.length) {
+    const sql = `SELECT *, 'recent' AS matchSource, NULL AS matchSeq, '' AS title, '' AS content
+      FROM (${sessions}) WHERE recap IS NOT NULL ORDER BY updatedAt DESC, agentId LIMIT ?`;
+    return { sql, params: [...params, limit], tokens };
+  }
+  const patterns = tokens.map((t) => `%${t.replace(/[\\%_]/g, "\\$&")}%`);
+  const conditions = ["f.source_kind IN ('title','topic','timeline')"];
+  const phrases: string[] = [];
+  tokens.forEach((token, i) => {
+    if ([...token].length >= 3) phrases.push(`"${token.replaceAll('"', '""')}"`);
+    else {
+      conditions.push("(LOWER(f.title) LIKE ? ESCAPE '\\' OR LOWER(f.content) LIKE ? ESCAPE '\\')");
+      params.push(patterns[i], patterns[i]);
+    }
+  });
+  if (phrases.length) {
+    conditions.push("session_recall_fts MATCH ? AND rank MATCH 'bm25(0,0,0,0,0,0,2,1)'");
+    params.push(phrases.join(" AND "));
+  }
+  const summaries = patterns.map(() => "LOWER(recap) LIKE ? ESCAPE '\\'");
+  params.push(...patterns, limit);
+  // Rank document IDs before loading the winning text, so repeated hits cannot consume the limit.
+  const sql = `WITH sessions AS (${sessions}), hits AS (
+      SELECT s.agentId, f.updated_at AS updatedAt, f.rowid AS doc, ${phrases.length ? "rank" : "0"} AS score
+      FROM session_recall_fts f JOIN sessions s ON s.agentId=f.agent_id WHERE ${conditions.join(" AND ")}
+      UNION ALL SELECT agentId, updatedAt, NULL, 1 FROM sessions WHERE ${summaries.join(" AND ")}
+    ), ranked AS (
+      SELECT *,row_number() OVER (PARTITION BY agentId ORDER BY score,updatedAt DESC,doc DESC) AS pos FROM hits
     )
-    .map(mapTopicRow);
+    SELECT r.agentId, s.workspaceId, s.recap, r.updatedAt, COALESCE(f.source_kind,'recap') AS matchSource,
+      f.seq AS matchSeq, COALESCE(f.title,'') AS title, COALESCE(f.content,s.recap) AS content
+    FROM ranked r JOIN sessions s USING(agentId) LEFT JOIN session_recall_fts f ON f.rowid=r.doc
+    WHERE pos=1 ORDER BY score,r.updatedAt DESC,r.agentId LIMIT ?`;
+  return { sql, params, tokens };
 }
 
-function readFallbackRecapForAgent(sql: ReadSql, agentId: string): string | null {
-  const reflection = sql.get<{ content: string }>(
-    `SELECT content
-     FROM session_recall_fts
-     WHERE agent_id = ? AND source_kind = 'om_reflection'
-     ORDER BY seq DESC
-     LIMIT 1`,
-    agentId,
-  );
-  if (reflection?.content) {
-    return truncateText(reflection.content, MAX_RECAP_FALLBACK_LENGTH);
-  }
-
-  const timelineRow = sql.get<{ content: string }>(
-    `SELECT content
-     FROM session_recall_fts
-     WHERE agent_id = ? AND source_kind = 'timeline'
-     ORDER BY seq ASC
-     LIMIT 1`,
-    agentId,
-  );
-  if (timelineRow?.content) {
-    return truncateText(timelineRow.content, MAX_RECAP_FALLBACK_LENGTH);
-  }
-
-  return null;
+function match(row: Candidate, tokens: string[]): PluginSessionSearchHit {
+  const { agentId, workspaceId, recap, updatedAt, title, content } = row;
+  const titleOnly =
+    row.matchSource === "title" ||
+    (row.matchSource === "timeline" && tokens.every((t) => title.toLowerCase().includes(t)));
+  const matchSource = titleOnly || row.matchSource === "topic" ? "title" : row.matchSource;
+  const text = (titleOnly ? title : content).replace(/\s+/g, " ").trim();
+  const lower = text.toLowerCase();
+  const first = Math.min(...tokens.map((t) => lower.indexOf(t)).filter((i) => i >= 0));
+  const start = Number.isFinite(first) ? Math.max(0, first - 45) : 0;
+  const snippet =
+    matchSource === "recent"
+      ? null
+      : (start ? "…" : "") +
+        text.slice(start, start + 180) +
+        (text.length > start + 180 ? "…" : "");
+  return { agentId, workspaceId, recap, updatedAt, matchSource, snippet };
 }
 
-function readLatestActivityForAgent(sql: ReadSql, agentId: string): string | null {
-  const row = sql.get<{ latest: string | null }>(
-    `SELECT MAX(updated_at) AS latest
-     FROM session_recall_fts
-     WHERE agent_id = ?`,
-    agentId,
-  );
-  return row?.latest ?? null;
-}
-
-function upsertFtsDoc(
-  sql: WriteSql,
-  doc: {
-    docKey: string;
-    agentId: string;
-    workspaceId: string | null;
-    sourceKind: SessionRecallMatchSource;
-    seq: number | null;
-    updatedAt: string;
-    title: string;
-    content: string;
-  },
-): void {
-  sql.run("DELETE FROM session_recall_fts WHERE doc_key = ?", doc.docKey);
-  sql.run(
-    `INSERT INTO session_recall_fts (
-      doc_key, agent_id, workspace_id, source_kind, seq, updated_at, title, content
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    doc.docKey,
-    doc.agentId,
-    doc.workspaceId,
-    doc.sourceKind,
-    doc.seq,
-    doc.updatedAt,
-    sanitizeText(doc.title),
-    sanitizeText(doc.content),
-  );
-}
+const insertDocument = `INSERT INTO session_recall_fts
+  (doc_key,agent_id,workspace_id,source_kind,seq,updated_at,title,content) VALUES (?,?,?,?,?,?,?,?)`;
 
 export class SessionRecallIndex {
-  private readonly database: DaemonDatabase;
-  private readonly timeline: Pick<AgentTimeline, "describe" | "fetch">;
-  private readonly memoryLedgerReader: MemoryLedgerReader;
-  private readonly logger: Pick<Logger, "debug" | "warn">;
-  private readonly debounceMs: number;
-  private readonly pendingAgents = new Map<string, SessionRecallIndexContext>();
-  private readonly inFlightAgents = new Map<string, Promise<void>>();
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pending = new Map<string, SessionRecallIndexContext>();
+  private active = new Map<string, Promise<void>>();
+  private timer?: ReturnType<typeof setTimeout>;
   private disposed = false;
+  private cleaned = false;
+  constructor(private readonly options: SessionRecallIndexOptions) {}
 
-  constructor(options: SessionRecallIndexOptions) {
-    this.database = options.database;
-    this.timeline = options.timeline;
-    this.memoryLedgerReader = options.memoryLedgerReader;
-    this.logger = options.logger;
-    this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
-  }
-
-  dispose(): void {
+  dispose() {
     this.disposed = true;
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    this.pendingAgents.clear();
+    clearTimeout(this.timer);
+    this.pending.clear();
+    this.active.clear();
   }
 
-  scheduleIndexAgent(agentId: string, context: SessionRecallIndexContext = {}): void {
+  scheduleIndexAgent(agentId: string, context: SessionRecallIndexContext = {}) {
     if (this.disposed || !agentId) return;
-    const existing = this.pendingAgents.get(agentId);
-    this.pendingAgents.set(agentId, {
-      workspaceId: context.workspaceId !== undefined ? context.workspaceId : existing?.workspaceId,
-      title: context.title !== undefined ? context.title : existing?.title,
-    });
-    if (this.flushTimer === null) {
-      this.flushTimer = setTimeout(() => {
-        this.flushTimer = null;
-        void this.flushScheduled();
-      }, this.debounceMs);
-      this.flushTimer.unref?.();
-    }
-  }
-
-  private async flushScheduled(): Promise<void> {
-    if (this.disposed) return;
-    const batch = Array.from(this.pendingAgents.entries());
-    this.pendingAgents.clear();
-    for (const [agentId, context] of batch) {
-      if (this.disposed) return;
-      try {
-        await this.indexAgent(agentId, context);
-      } catch (error) {
-        this.logger.warn({ err: error, agentId }, "Failed incremental session recall indexing");
+    this.pending.set(agentId, { ...this.pending.get(agentId), ...context });
+    this.timer ??= setTimeout(async () => {
+      this.timer = undefined;
+      const batch = this.pending;
+      this.pending = new Map();
+      for (const [id, ctx] of batch) {
+        try {
+          await this.indexAgent(id, ctx);
+        } catch (err) {
+          this.options.logger.warn({ err, agentId: id }, "Session indexing failed");
+        }
       }
-    }
+    }, this.options.debounceMs ?? 150).unref();
   }
 
-  async indexAgent(agentId: string, context: SessionRecallIndexContext = {}): Promise<void> {
-    if (this.disposed || !agentId) return;
-    const existing = this.inFlightAgents.get(agentId);
-    if (existing) {
-      await existing;
+  private yieldBackground() {
+    return new Promise<void>((resolve) => {
+      const timer = setImmediate(resolve);
+      timer.unref?.();
+    });
+  }
+
+  private async retireLegacyDocuments() {
+    if (this.cleaned || this.disposed) return;
+    const columns = await this.options.database.readAsync<{ name: string }>({
+      sql: "PRAGMA table_info(session_recall_state)",
+    });
+    if (this.disposed) return;
+    if (!columns.some((col) => col.name === "last_indexed_om_seq")) {
+      this.cleaned = true;
       return;
     }
-    const run = this.indexAgentInternal(agentId, context).finally(() => {
-      this.inFlightAgents.delete(agentId);
+    const legacy = await this.options.database.readAsync<{ found: number }>({
+      sql: "SELECT 1 AS found FROM session_recall_state WHERE last_indexed_om_seq > 0 LIMIT 1",
     });
-    this.inFlightAgents.set(agentId, run);
-    await run;
+    if (this.disposed) return;
+    if (!legacy.length) {
+      this.cleaned = true;
+      return;
+    }
+    while (!this.disposed) {
+      const batch = await this.options.database.readAsync<{ rowid: number }>({
+        sql: "SELECT rowid FROM session_recall_fts WHERE source_kind IN ('om_reflection','om_observation') LIMIT 200",
+      });
+      if (this.disposed) return;
+      if (!batch.length) break;
+      const placeholders = batch.map(() => "?").join(",");
+      const rowids = batch.map((row) => row.rowid);
+      this.options.database.write((sql) =>
+        sql.run(`DELETE FROM session_recall_fts WHERE rowid IN (${placeholders})`, ...rowids),
+      );
+      await this.yieldBackground();
+    }
+    if (this.disposed) return;
+    this.options.database.write((sql) =>
+      sql.run(
+        "UPDATE session_recall_state SET last_indexed_om_seq = 0 WHERE last_indexed_om_seq > 0",
+      ),
+    );
+    this.cleaned = true;
   }
 
-  private async indexAgentInternal(
-    agentId: string,
-    context: SessionRecallIndexContext,
-  ): Promise<void> {
+  async indexAgent(agentId: string, context: SessionRecallIndexContext = {}) {
+    if (this.disposed || !agentId) return;
+    const previous = this.active.get(agentId);
+    if (previous) {
+      if (context.title !== undefined || context.workspaceId !== undefined) {
+        this.scheduleIndexAgent(agentId, context);
+      }
+      return previous;
+    }
+    const run = this.ingest(agentId, context).finally(() => {
+      if (this.active.get(agentId) === run) this.active.delete(agentId);
+    });
+    this.active.set(agentId, run);
+    return run;
+  }
+
+  private async ingest(agentId: string, context: SessionRecallIndexContext) {
     const state = this.getState(agentId);
-    const workspaceId =
-      context.workspaceId !== undefined ? context.workspaceId : (state?.workspaceId ?? null);
-    const title = context.title ?? "";
-
-    // 1. Incremental timeline ingestion
-    let head = null;
-    try {
-      head = await this.timeline.describe({ agentId });
-    } catch {
-      head = null;
-    }
-
-    let lastTimelineSeq = state?.lastIndexedTimelineSeq ?? 0;
-    let resetTimelineDocs = false;
-    if (head && head.seq < lastTimelineSeq) {
-      lastTimelineSeq = 0;
-      resetTimelineDocs = true;
-    }
-
-    const timelineDocs: Array<{
-      docKey: string;
-      seq: number;
-      updatedAt: string;
-      content: string;
-    }> = [];
-    let nextTimelineWatermark = lastTimelineSeq;
-
-    if (head && head.seq > lastTimelineSeq) {
-      let cursorSeq = lastTimelineSeq;
-      let reachedEnd = false;
-      for (let pageIndex = 0; pageIndex < MAX_TIMELINE_PAGES_PER_INDEX; pageIndex += 1) {
-        const page = await this.timeline.fetch(
-          { agentId },
-          {
-            direction: "after",
-            cursor: { epoch: head.epoch, seq: cursorSeq },
-            limit: TIMELINE_FETCH_PAGE_SIZE,
-            payloadMode: "expanded",
-          },
-        );
-        if (page.rows.length === 0) {
-          reachedEnd = !page.hasNewer;
-          break;
-        }
-        let maxRowSeq = cursorSeq;
-        for (const row of page.rows) {
-          if (row.seqEnd > maxRowSeq) {
-            maxRowSeq = row.seqEnd;
-          }
-          if (row.item.type === "user_message" || row.item.type === "assistant_message") {
-            const text = sanitizeText(row.item.text);
-            if (text.length > 0) {
-              timelineDocs.push({
-                docKey: `timeline:${agentId}:${row.seqStart}`,
-                seq: row.seqStart,
-                updatedAt: row.timestamp,
-                content: text,
-              });
-            }
-          }
-        }
-        nextTimelineWatermark = Math.max(nextTimelineWatermark, maxRowSeq);
-        if (!page.hasNewer || maxRowSeq <= cursorSeq) {
-          reachedEnd = !page.hasNewer;
-          break;
-        }
-        cursorSeq = maxRowSeq;
-      }
-      if (reachedEnd && head.seq > nextTimelineWatermark) {
-        nextTimelineWatermark = head.seq;
-      }
-    }
-
-    // 2. Read-only OM ledger ingestion (silently empty when absent/unreadable)
-    const omSnapshot = this.memoryLedgerReader.readAgentMemories(agentId);
-    const lastOmSeq = state?.lastIndexedOmSeq ?? 0;
-    const shouldSyncOm =
-      omSnapshot.maxSeq > lastOmSeq ||
-      (lastOmSeq === 0 &&
-        (omSnapshot.reflections.length > 0 || omSnapshot.observations.length > 0));
-
-    // 3. Persist updates atomically in one SQLite write transaction
-    if (
-      resetTimelineDocs ||
-      timelineDocs.length > 0 ||
-      nextTimelineWatermark !== (state?.lastIndexedTimelineSeq ?? 0) ||
-      shouldSyncOm ||
-      (workspaceId !== null && workspaceId !== state?.workspaceId)
-    ) {
-      this.database.write((sql) => {
-        ensureStateRow(sql, agentId, workspaceId);
-
-        if (resetTimelineDocs) {
-          sql.run(
-            "DELETE FROM session_recall_fts WHERE agent_id = ? AND source_kind = 'timeline'",
-            agentId,
-          );
-        }
-
-        for (const doc of timelineDocs) {
-          upsertFtsDoc(sql, {
-            docKey: doc.docKey,
-            agentId,
-            workspaceId,
-            sourceKind: "timeline",
-            seq: doc.seq,
-            updatedAt: doc.updatedAt,
-            title,
-            content: doc.content,
-          });
-        }
-
-        if (shouldSyncOm) {
-          sql.run(
-            "DELETE FROM session_recall_fts WHERE agent_id = ? AND source_kind IN ('om_reflection', 'om_observation')",
-            agentId,
-          );
-          for (const reflection of omSnapshot.reflections) {
-            const content = sanitizeText(reflection.content);
-            if (!content) continue;
-            upsertFtsDoc(sql, {
-              docKey: `om_reflection:${agentId}:${reflection.id}`,
-              agentId,
-              workspaceId,
-              sourceKind: "om_reflection",
-              seq: reflection.seq,
-              updatedAt: reflection.createdAt,
-              title,
-              content,
-            });
-          }
-          for (const observation of omSnapshot.observations) {
-            const content = sanitizeText(observation.content);
-            if (!content) continue;
-            upsertFtsDoc(sql, {
-              docKey: `om_observation:${agentId}:${observation.id}`,
-              agentId,
-              workspaceId,
-              sourceKind: "om_observation",
-              seq: observation.seq,
-              updatedAt: observation.createdAt,
-              title,
-              content,
-            });
-          }
-        }
-
+    const after = state?.lastIndexedTimelineSeq ?? 0;
+    const { timeline } = this.options;
+    const { messages, seq: head, clearFrom } = await readConversation(timeline, agentId, after);
+    if (!this.active.has(agentId)) return;
+    const workspaceId = context.workspaceId ?? state?.workspaceId ?? null;
+    const explicitTitle = context.title !== undefined;
+    const title = clean(context.title ?? "");
+    const previousTitle = state?.indexedTitle ?? null;
+    const titleChanged =
+      explicitTitle && (previousTitle !== null ? previousTitle !== title : title.length > 0);
+    const workspaceChanged = workspaceId !== (state?.workspaceId ?? null);
+    if (head === after && !workspaceChanged && !titleChanged) return;
+    const effectiveTitle = explicitTitle ? title : (previousTitle ?? "");
+    const nextIndexedTitle = explicitTitle ? title : previousTitle;
+    this.write({ agentId, workspaceId }, (sql) => {
+      const clear =
+        "DELETE FROM session_recall_fts WHERE agent_id=? AND source_kind='timeline' AND seq>=?";
+      if (clearFrom <= after) sql.run(clear, agentId, clearFrom);
+      for (const { seq, timestamp, text } of messages) {
+        const key = `timeline:${agentId}:${seq}`;
+        // A streamed row can span the cursor and return its full text under the same key.
+        if (seq <= after) sql.run("DELETE FROM session_recall_fts WHERE doc_key=?", key);
         sql.run(
-          `UPDATE session_recall_state
-           SET workspace_id = COALESCE(?, workspace_id),
-               last_indexed_timeline_seq = ?,
-               last_indexed_om_seq = ?
-           WHERE agent_id = ?`,
+          insertDocument,
+          key,
+          agentId,
           workspaceId,
-          nextTimelineWatermark,
-          shouldSyncOm ? omSnapshot.maxSeq : lastOmSeq,
+          "timeline",
+          seq,
+          timestamp,
+          effectiveTitle,
+          text,
+        );
+      }
+      if (titleChanged || workspaceChanged) {
+        const updated = sql.run(
+          "UPDATE session_recall_fts SET title=?, workspace_id=? WHERE agent_id=? AND source_kind='timeline'",
+          effectiveTitle,
+          workspaceId,
           agentId,
         );
-      });
-    }
+        const titleKey = `title:${agentId}`;
+        sql.run("DELETE FROM session_recall_fts WHERE doc_key=?", titleKey);
+        if (updated.changes === 0 && messages.length === 0 && effectiveTitle) {
+          sql.run(
+            insertDocument,
+            titleKey,
+            agentId,
+            workspaceId,
+            "title",
+            0,
+            new Date().toISOString(),
+            effectiveTitle,
+            "",
+          );
+        }
+      } else if (messages.length > 0) {
+        sql.run("DELETE FROM session_recall_fts WHERE doc_key=?", `title:${agentId}`);
+      }
+      const progress =
+        "UPDATE session_recall_state SET last_indexed_timeline_seq=?, indexed_title=? WHERE agent_id=?";
+      sql.run(progress, head, nextIndexedTitle, agentId);
+    });
   }
 
-  async backfillBatch(
-    options: SessionRecallBackfillOptions = {},
-  ): Promise<SessionRecallBackfillResult> {
-    if (this.disposed) {
-      return { indexedAgents: 0, remainingAgents: 0 };
-    }
-    const limit = Math.max(1, options.limit ?? DEFAULT_BACKFILL_LIMIT);
-    const pendingIds = this.findUnindexedAgentIds(options.agentIds);
-    const batch = pendingIds.slice(0, limit);
-    let indexedAgents = 0;
-
-    for (const agentId of batch) {
-      if (this.disposed) break;
-      try {
-        const context = options.resolveContext ? await options.resolveContext(agentId) : {};
-        await this.indexAgent(agentId, context);
-        indexedAgents += 1;
-      } catch (error) {
-        this.logger.warn({ err: error, agentId }, "Failed session recall backfill for agent");
+  async backfillBatch(options: SessionRecallBackfillOptions = {}) {
+    if (this.disposed) return { indexedAgents: 0, remainingAgents: 0 };
+    await this.yieldBackground();
+    if (this.disposed) return { indexedAgents: 0, remainingAgents: 0 };
+    await this.retireLegacyDocuments();
+    if (this.disposed) return { indexedAgents: 0, remainingAgents: 0 };
+    const query = `SELECT t.agent_id AS id FROM timeline_scopes t LEFT JOIN session_recall_state s USING(agent_id)
+      WHERE t.subagent_id IS NULL AND t.next_seq-1 != COALESCE(s.last_indexed_timeline_seq,0)
+      ORDER BY t.id DESC`;
+    const rows = this.options.database.read((sql) => sql.all<{ id: string }>(query));
+    const allowed = options.agentIds && new Set(options.agentIds);
+    const pending: { id: string; context?: SessionRecallIndexContext }[] = (
+      allowed ? rows.filter((row) => allowed.has(row.id)) : rows
+    ).map(({ id }) => ({ id }));
+    if (options.resolveContext) {
+      const queued = new Set(pending.map((item) => item.id));
+      const states = this.options.database.read((sql) =>
+        sql.all<{ id: string; indexedTitle: string | null }>(
+          "SELECT agent_id AS id, indexed_title AS indexedTitle FROM session_recall_state ORDER BY rowid DESC",
+        ),
+      );
+      for (const row of states) {
+        if (this.disposed) break;
+        if (queued.has(row.id) || (allowed && !allowed.has(row.id))) continue;
+        const context = await options.resolveContext(row.id);
+        if (context?.title === undefined) continue;
+        const nextTitle = clean(context.title ?? "");
+        const prevTitle = row.indexedTitle;
+        if (prevTitle !== null ? prevTitle !== nextTitle : nextTitle.length > 0) {
+          pending.push({ id: row.id, context });
+          queued.add(row.id);
+        }
       }
     }
+    const batch = pending.slice(0, Math.max(1, options.limit ?? 25));
+    let indexedAgents = 0;
+    for (const item of batch) {
+      if (this.disposed) break;
+      try {
+        await this.indexAgent(item.id, item.context ?? (await options.resolveContext?.(item.id)));
+        indexedAgents++;
+      } catch (err) {
+        this.options.logger.warn({ err, agentId: item.id }, "Session backfill failed");
+      }
+    }
+    return { indexedAgents, remainingAgents: pending.length - indexedAgents };
+  }
 
+  private write({ agentId, workspaceId }: Agent, update: (sql: WriteSql) => void) {
+    if (!agentId || this.disposed) return;
+    const ensure = `INSERT INTO session_recall_state(agent_id,workspace_id) VALUES(?,?)
+      ON CONFLICT(agent_id) DO UPDATE SET workspace_id=COALESCE(excluded.workspace_id,workspace_id)`;
+    this.options.database.write((sql) => {
+      sql.run(ensure, agentId, workspaceId ?? null);
+      update(sql);
+    });
+  }
+
+  recordTopic(
+    input: Agent & Required<Omit<SessionRecallTopic, "createdAt">> & { createdAt?: string },
+  ) {
+    const { agentId, seq, source, createdAt = new Date().toISOString() } = input;
+    const title = clean(input.title);
+    if (!title) return;
+    this.write(input, (sql) => {
+      const upsert = `INSERT OR REPLACE INTO session_topics(agent_id,seq,title,source,created_at) VALUES(?,?,?,?,?)`;
+      sql.run(upsert, agentId, seq, title, source, createdAt);
+      const key = `topic:${agentId}:${seq}`;
+      const workspace = input.workspaceId ?? null;
+      sql.run("DELETE FROM session_recall_fts WHERE doc_key=?", key);
+      sql.run(insertDocument, key, agentId, workspace, "topic", seq, createdAt, title, title);
+      const count = `UPDATE session_recall_state SET topic_count=(SELECT count(*) FROM session_topics WHERE agent_id=?) WHERE agent_id=?`;
+      sql.run(count, agentId, agentId);
+    });
+  }
+
+  setRecap(input: Agent & { recap: string | null; updatedAt?: string }) {
+    const update =
+      "UPDATE session_recall_state SET recap_summary=?,recap_updated_at=? WHERE agent_id=?";
+    const at = input.updatedAt ?? new Date().toISOString();
+    this.write(input, (sql) =>
+      sql.run(update, clean(input.recap ?? "") || null, at, input.agentId),
+    );
+  }
+
+  updateTitleEvalState(input: Agent & { lastTitleEvalTurn: number; lastTitleEvalAt?: string }) {
+    const update =
+      "UPDATE session_recall_state SET last_title_eval_turn=?,last_title_eval_at=? WHERE agent_id=?";
+    const at = input.lastTitleEvalAt ?? new Date().toISOString();
+    this.write(input, (sql) => sql.run(update, input.lastTitleEvalTurn, at, input.agentId));
+  }
+
+  getState(agentId: string) {
+    const query = `SELECT agent_id AS agentId, workspace_id AS workspaceId, last_indexed_timeline_seq AS lastIndexedTimelineSeq,
+      indexed_title AS indexedTitle,
+      recap_summary AS recapSummary, recap_updated_at AS recapUpdatedAt, topic_count AS topicCount,
+      last_title_eval_turn AS lastTitleEvalTurn, last_title_eval_at AS lastTitleEvalAt
+      FROM session_recall_state WHERE agent_id=?`;
+    return this.options.database.read(
+      (sql) => sql.get<SessionRecallStateRecord>(query, agentId) ?? null,
+    );
+  }
+
+  listTopics(agentId: string) {
+    const query =
+      "SELECT seq,title,source,created_at AS createdAt FROM session_topics WHERE agent_id=? ORDER BY seq";
+    return this.options.database.read((sql) => sql.all<SessionRecallTopic>(query, agentId));
+  }
+
+  removeAgent(agentId: string) {
+    this.pending.delete(agentId);
+    this.active.delete(agentId);
+    this.options.database.write((sql) => {
+      for (const table of ["session_recall_fts", "session_topics", "session_recall_state"])
+        sql.run(`DELETE FROM ${table} WHERE agent_id=?`, agentId);
+    });
+  }
+
+  private fallback(agentId: string) {
+    const query =
+      "SELECT content FROM session_recall_fts WHERE agent_id=? AND source_kind='timeline' ORDER BY seq LIMIT 1";
+    const row = this.options.database.read((sql) => sql.get<{ content: string }>(query, agentId));
+    const text = row?.content.replace(/\s+/g, " ");
+    return text && text.length > 220 ? text.slice(0, 219) + "…" : (text ?? null);
+  }
+
+  async getRecap(agentId: string, context: SessionRecallIndexContext = {}) {
+    await this.indexAgent(agentId, context);
+    const state = this.getState(agentId);
+    const query = "SELECT MAX(updated_at) AS at FROM session_recall_fts WHERE agent_id=?";
+    const latest = this.options.database.read((sql) =>
+      sql.get<{ at: string | null }>(query, agentId),
+    );
     return {
-      indexedAgents,
-      remainingAgents: Math.max(0, pendingIds.length - batch.length),
+      recap: state?.recapSummary ?? this.fallback(agentId),
+      topics: this.listTopics(agentId),
+      latestActivityAt: latest?.at ?? state?.recapUpdatedAt ?? null,
     };
   }
 
-  private findUnindexedAgentIds(explicitAgentIds?: readonly string[]): string[] {
-    const timelinePending = this.database.read((sql) => {
-      const rows = sql.all<{ agent_id: string }>(
-        `SELECT ts.agent_id
-         FROM timeline_scopes ts
-         LEFT JOIN session_recall_state srs ON srs.agent_id = ts.agent_id
-         WHERE ts.subagent_id IS NULL
-           AND (ts.next_seq - 1) > COALESCE(srs.last_indexed_timeline_seq, 0)
-         ORDER BY ts.id DESC`,
-      );
-      return rows.map((row) => row.agent_id);
-    });
-
-    const knownSet = new Set<string>(timelinePending);
-
-    // Include agents present in OM ledger that haven't been indexed yet.
-    const omAgentIds = this.memoryLedgerReader.listAgentIds();
-    if (omAgentIds.length > 0) {
-      const indexedOmAgents = this.database.read((sql) => {
-        const rows = sql.all<{ agent_id: string }>(
-          "SELECT agent_id FROM session_recall_state WHERE last_indexed_om_seq > 0",
-        );
-        return new Set(rows.map((row) => row.agent_id));
-      });
-      for (const id of omAgentIds) {
-        if (!indexedOmAgents.has(id)) {
-          knownSet.add(id);
-        }
-      }
-    }
-
-    if (explicitAgentIds) {
-      const allowed = new Set(explicitAgentIds);
-      return Array.from(knownSet).filter((id) => allowed.has(id));
-    }
-
-    return Array.from(knownSet);
+  search(input: PluginSessionSearchInput = {}) {
+    const { sql, params, tokens } = searchQuery(input);
+    const rows = this.options.database.read((db) => db.all<Candidate>(sql, ...params));
+    return rows.map((row) => this.withTopics(row, tokens));
   }
 
-  recordTopic(input: {
-    agentId: string;
-    workspaceId?: string | null;
-    seq: number;
-    title: string;
-    source: SessionRecallTopicSource;
-    createdAt?: string;
-  }): void {
-    const cleanTitle = sanitizeText(input.title);
-    if (!input.agentId || !cleanTitle) return;
-    const createdAt = input.createdAt ?? new Date().toISOString();
-    const workspaceId = input.workspaceId ?? null;
-
-    this.database.write((sql) => {
-      ensureStateRow(sql, input.agentId, workspaceId);
-      sql.run(
-        `INSERT INTO session_topics (agent_id, seq, title, source, created_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (agent_id, seq) DO UPDATE SET
-           title = excluded.title,
-           source = excluded.source,
-           created_at = excluded.created_at`,
-        input.agentId,
-        input.seq,
-        cleanTitle,
-        input.source,
-        createdAt,
-      );
-
-      upsertFtsDoc(sql, {
-        docKey: `topic:${input.agentId}:${input.seq}`,
-        agentId: input.agentId,
-        workspaceId,
-        sourceKind: "topic",
-        seq: input.seq,
-        updatedAt: createdAt,
-        title: cleanTitle,
-        content: cleanTitle,
-      });
-
-      const countRow = sql.get<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM session_topics WHERE agent_id = ?",
-        input.agentId,
-      );
-      sql.run(
-        `UPDATE session_recall_state
-         SET workspace_id = COALESCE(?, workspace_id),
-             topic_count = ?
-         WHERE agent_id = ?`,
-        workspaceId,
-        Number(countRow?.count ?? 0),
-        input.agentId,
-      );
-    });
+  private withTopics(row: Candidate, tokens: string[]) {
+    const hit = match(row, tokens);
+    const matchSource = row.matchSource === "topic" ? "topic" : hit.matchSource;
+    const topics = this.listTopics(row.agentId);
+    const recap = row.recap ?? this.fallback(row.agentId);
+    const snippet = hit.snippet ?? recap ?? "";
+    return { ...hit, matchSource, matchSeq: row.matchSeq, topics, recap, snippet };
   }
 
-  setRecap(input: {
-    agentId: string;
-    workspaceId?: string | null;
-    recap: string | null;
-    updatedAt?: string;
-  }): void {
-    if (!input.agentId) return;
-    const updatedAt = input.updatedAt ?? new Date().toISOString();
-    const cleanRecap = input.recap === null ? null : sanitizeText(input.recap);
-
-    this.database.write((sql) => {
-      ensureStateRow(sql, input.agentId, input.workspaceId ?? null);
-      sql.run(
-        `UPDATE session_recall_state
-         SET workspace_id = COALESCE(?, workspace_id),
-             recap_summary = ?,
-             recap_updated_at = ?
-         WHERE agent_id = ?`,
-        input.workspaceId ?? null,
-        cleanRecap,
-        updatedAt,
-        input.agentId,
-      );
-    });
-  }
-
-  updateTitleEvalState(input: {
-    agentId: string;
-    workspaceId?: string | null;
-    lastTitleEvalTurn: number;
-    lastTitleEvalAt?: string;
-  }): void {
-    if (!input.agentId) return;
-    const evalAt = input.lastTitleEvalAt ?? new Date().toISOString();
-    this.database.write((sql) => {
-      ensureStateRow(sql, input.agentId, input.workspaceId ?? null);
-      sql.run(
-        `UPDATE session_recall_state
-         SET workspace_id = COALESCE(?, workspace_id),
-             last_title_eval_turn = ?,
-             last_title_eval_at = ?
-         WHERE agent_id = ?`,
-        input.workspaceId ?? null,
-        input.lastTitleEvalTurn,
-        evalAt,
-        input.agentId,
-      );
-    });
-  }
-
-  getState(agentId: string): SessionRecallStateRecord | null {
-    return this.database.read((sql) => {
-      const row = sql.get<RawStateRow>(
-        "SELECT * FROM session_recall_state WHERE agent_id = ?",
-        agentId,
-      );
-      return row ? mapStateRow(row) : null;
-    });
-  }
-
-  listTopics(agentId: string): SessionRecallTopic[] {
-    return this.database.read((sql) => readTopicsForAgent(sql, agentId));
-  }
-
-  removeAgent(agentId: string): void {
-    this.pendingAgents.delete(agentId);
-    this.database.write((sql) => {
-      sql.run("DELETE FROM session_recall_fts WHERE agent_id = ?", agentId);
-      sql.run("DELETE FROM session_topics WHERE agent_id = ?", agentId);
-      sql.run("DELETE FROM session_recall_state WHERE agent_id = ?", agentId);
-    });
-  }
-
-  async getRecap(
-    agentId: string,
-    context: SessionRecallIndexContext = {},
-  ): Promise<SessionRecallRecapResult> {
-    await this.indexAgent(agentId, context);
-    return this.database.read((sql) => {
-      const stateRow = sql.get<RawStateRow>(
-        "SELECT * FROM session_recall_state WHERE agent_id = ?",
-        agentId,
-      );
-      const topics = readTopicsForAgent(sql, agentId);
-      const recap = stateRow?.recap_summary ?? readFallbackRecapForAgent(sql, agentId);
-      const latestActivityAt =
-        readLatestActivityForAgent(sql, agentId) ?? stateRow?.recap_updated_at ?? null;
-      return {
-        recap,
-        topics,
-        latestActivityAt,
-      };
-    });
-  }
-
-  search(options: SessionRecallSearchOptions): SessionRecallSearchMatch[] {
-    const rawQuery = sanitizeText(options.query);
-    if (!rawQuery) {
-      return [];
-    }
-    const tokens = rawQuery.split(/\s+/).filter((token) => token.length > 0);
-    if (tokens.length === 0) {
-      return [];
-    }
-
-    const limit = Math.min(
-      MAX_SEARCH_LIMIT,
-      Math.max(1, options.limit ?? DEFAULT_SEARCH_LIMIT),
-    );
-    const candidateLimit = Math.min(limit * 6, 300);
-
-    const trigramTokens = tokens.filter((token) => token.length >= 3);
-    const shortTokens = tokens.filter((token) => token.length < 3);
-
-    return this.database.read((sql) => {
-      const conditions: string[] = [];
-      const params: SqlValue[] = [];
-
-      if (trigramTokens.length > 0) {
-        conditions.push("session_recall_fts MATCH ?");
-        params.push(trigramTokens.map(escapeFtsPhrase).join(" AND "));
-      }
-
-      if (options.workspaceId) {
-        conditions.push("workspace_id = ?");
-        params.push(options.workspaceId);
-      }
-
-      for (const token of shortTokens) {
-        const pattern = `%${escapeLikePattern(token.toLowerCase())}%`;
-        conditions.push("(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')");
-        params.push(pattern, pattern);
-      }
-
-      const orderBy =
-        trigramTokens.length > 0
-          ? "ORDER BY bm25(session_recall_fts, 0, 0, 0, 0, 0, 0, 2.0, 1.0) ASC, updated_at DESC"
-          : "ORDER BY updated_at DESC";
-
-      const querySql = `
-        SELECT doc_key, agent_id, workspace_id, source_kind, seq, title, content, updated_at
-        FROM session_recall_fts
-        WHERE ${conditions.join(" AND ")}
-        ${orderBy}
-        LIMIT ?
-      `;
-      params.push(candidateLimit);
-
-      const candidates = sql.all<RawFtsCandidate>(querySql, ...params);
-      const seenAgents = new Set<string>();
-      const matches: SessionRecallSearchMatch[] = [];
-
-      for (const row of candidates) {
-        if (seenAgents.has(row.agent_id)) {
-          continue;
-        }
-        seenAgents.add(row.agent_id);
-
-        const stateRow = sql.get<RawStateRow>(
-          "SELECT * FROM session_recall_state WHERE agent_id = ?",
-          row.agent_id,
-        );
-        const topics = readTopicsForAgent(sql, row.agent_id);
-        const recap = stateRow?.recap_summary ?? readFallbackRecapForAgent(sql, row.agent_id);
-        const snippet = buildSnippet(row.title, row.content, tokens);
-
-        matches.push({
-          agentId: row.agent_id,
-          workspaceId: row.workspace_id ?? stateRow?.workspace_id ?? null,
-          matchSource: row.source_kind,
-          snippet,
-          matchSeq: row.seq !== null && row.seq !== undefined ? Number(row.seq) : null,
-          recap,
-          topics,
-          updatedAt: row.updated_at || stateRow?.recap_updated_at || "",
-        });
-
-        if (matches.length >= limit) {
-          break;
-        }
-      }
-
-      return matches;
-    });
+  async searchSessions(input: PluginSessionSearchInput): Promise<PluginSessionSearchHit[]> {
+    const query = searchQuery(input);
+    const rows = await this.options.database.readAsync<Candidate>(query);
+    return rows.map((row) => match(row, query.tokens));
   }
 }

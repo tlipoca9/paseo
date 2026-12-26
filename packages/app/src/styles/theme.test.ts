@@ -3,10 +3,8 @@ import {
   darkLumenTwilightTheme,
   darkPureBlackTheme,
   darkTheme,
-  darkWarmTheme,
   FONT_SIZE,
   getNextThemePreference,
-  lightPaperTheme,
   lightTheme,
   THEME_OPTIONS,
 } from "./theme";
@@ -33,8 +31,6 @@ describe("Theme catalog", () => {
       "light",
       "dark",
       "auto",
-      "warmDark",
-      "paperLight",
       "lumenTwilight",
       "zinc",
       "midnight",
@@ -46,13 +42,11 @@ describe("Theme catalog", () => {
     expect(getNextThemePreference("pureBlack")).toBe("light");
   });
 
-  it("provides dedicated code surfaces and info status tokens for warmDark, paperLight, lumenTwilight, and pureBlack themes", () => {
-    expect(darkWarmTheme.colors.surfaceCode).toBe("#161513");
-    expect(lightPaperTheme.colors.surfaceCode).toBe("#f4f1eb");
+  it("provides dedicated code surfaces and info status tokens for lumenTwilight, and pureBlack themes", () => {
     expect(darkLumenTwilightTheme.colors.surfaceCode).toBe("#13151c");
     expect(darkPureBlackTheme.colors.surfaceCode).not.toBe("#000000");
-    expect(darkWarmTheme.colors.statusInfo).toMatch(/^#/);
-    expect(lightPaperTheme.colors.statusInfo).toMatch(/^#/);
+    expect(darkLumenTwilightTheme.colors.statusInfo).toMatch(/^#/);
+    expect(darkPureBlackTheme.colors.statusInfo).toMatch(/^#/);
   });
 });
 
@@ -114,5 +108,30 @@ describe("Built-in light theme", () => {
         brightBlack: "#3f3f46",
       },
     });
+  });
+});
+
+describe("retired theme settings", () => {
+  it.each([
+    ["warmDark", null, "lumenTwilight"],
+    ["lumen-starlight", null, "lumenTwilight"],
+    ["paperLight", null, "light"],
+    ["lumen-daylight", null, "light"],
+    ["plugin", "paseo-lumen/theme/lumen-starlight", "lumenTwilight"],
+    ["plugin", "paseo-lumen/theme/lumen-daylight", "light"],
+    ["plugin", "other/theme/lumen-daylight", "plugin"],
+  ])("loads and persists %s / %s as %s", async (theme, pluginThemeId, target) => {
+    const { APP_SETTINGS_KEY, DEFAULT_CLIENT_SETTINGS, loadAppSettingsFromStorage } =
+      await import("@/hooks/use-settings/storage");
+    const { createInMemoryKeyValueStorage, createFakeDesktopBridge } =
+      await import("@/hooks/use-settings/fakes");
+    const storage = createInMemoryKeyValueStorage({
+      [APP_SETTINGS_KEY]: JSON.stringify({ ...DEFAULT_CLIENT_SETTINGS, theme, pluginThemeId }),
+    });
+    const deps = { storage, desktop: createFakeDesktopBridge() };
+    const expected = { theme: target, pluginThemeId: target === "plugin" ? pluginThemeId : null };
+    expect(await loadAppSettingsFromStorage(deps)).toMatchObject(expected);
+    expect(JSON.parse(storage.entries.get(APP_SETTINGS_KEY)!)).toMatchObject(expected);
+    expect(await loadAppSettingsFromStorage(deps)).toMatchObject(expected);
   });
 });

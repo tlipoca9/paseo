@@ -41,7 +41,9 @@ const theme = {
     1: 1,
   },
   colors: {
-    accent: "#20744A",
+    ring: "#20744A",
+    surfaceDisabled: "#222222",
+    borderDisabled: "#333333",
     borderAccent: "#2F3534",
   },
   fontSize: {
@@ -49,9 +51,6 @@ const theme = {
     sm: 12,
     base: 14,
     lg: 16,
-  },
-  opacity: {
-    50: 0.5,
   },
   spacing: {
     0: 0,
@@ -188,12 +187,10 @@ describe("control geometry", () => {
     expect(geometry.controlRest).toMatchObject({
       borderWidth: 1,
       borderColor: "transparent",
-      outlineColor: "transparent",
-      outlineWidth: 0,
     });
   });
 
-  it("uses the shared hover border and active focus ring values", () => {
+  it("keeps pointer states neutral and leaves keyboard rings to focus-visible", () => {
     const geometry = createControlGeometry(theme);
 
     expect(geometry.controlHover).toEqual({
@@ -201,16 +198,18 @@ describe("control geometry", () => {
     });
     expect(geometry.controlActive).toEqual({
       borderColor: "#2F3534",
-      outlineColor: "#20744A",
-      outlineOffset: 1,
-      outlineStyle: "solid",
-      outlineWidth: 2,
+    });
+    expect(geometry.controlRest).not.toHaveProperty("outlineWidth");
+    expect(geometry.controlFocusRingColor.outlineColor).toBe(theme.colors.ring);
+    expect(geometry.controlDisabled).toEqual({
+      backgroundColor: theme.colors.surfaceDisabled,
+      borderColor: theme.colors.borderDisabled,
     });
   });
 
   it("resolves disabled, focus, open, pressed, and hover into one interaction phase", () => {
     expect(getControlInteractionPhase({ disabled: true, focused: true })).toBe("rest");
-    expect(getControlInteractionPhase({ focused: true })).toBe("active");
+    expect(getControlInteractionPhase({ focused: true })).toBe("hover");
     expect(getControlInteractionPhase({ open: true })).toBe("active");
     expect(getControlInteractionPhase({ pressed: true })).toBe("active");
     expect(getControlInteractionPhase({ hovered: true })).toBe("hover");
@@ -279,6 +278,10 @@ describe("control geometry", () => {
     expect(controlHeightForLayout("sm", false)).toBe(28);
 
     // Same size name means the same label size on every control kind.
+    expect(geometry.buttonTextSm.lineHeight).toBe(17);
+    expect(geometry.buttonTextMd.lineHeight).toBe(20);
+    expect(geometry.segmentedLabelSm.lineHeight).toBe(17);
+    expect(geometry.segmentedLabelMd.lineHeight).toBe(20);
     expect(geometry.segmentedLabelSm.fontSize).toBe(12);
     expect(geometry.segmentedLabelSm.fontSize).toBe(geometry.buttonTextSm.fontSize);
     expect(geometry.segmentedLabelMd.fontSize).toBe(14);

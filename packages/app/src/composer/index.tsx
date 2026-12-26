@@ -76,7 +76,6 @@ import {
   ClipboardPaste,
   MessageSquare,
   Paperclip,
-  X,
 } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
 import { FOOTER_HEIGHT } from "@/constants/layout";
@@ -101,14 +100,13 @@ import {
   type ComposerKeyPressEvent,
   type MessageInputRef,
 } from "./input/input";
+import { isPasteCard, pasteCardInfo, type PasteCard } from "./smart-paste";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "./types";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import type { DraftCommandTarget } from "@/agent-commands";
 import { normalizePickedImageAssets } from "@/hooks/image-attachment-picker";
 import { focusWithRetries } from "@/utils/web-focus";
 import {
-  addInternalLinkAttachments,
-  addSessionRefAttachment,
   cancelComposerAgent,
   dispatchComposerAgentMessage,
   enqueueComposerAgentMessage,
@@ -171,9 +169,7 @@ import type { AgentMetric } from "@getpaseo/protocol/agent-types";
 import type {
   AttachmentMetadata,
   ComposerAttachment,
-  InternalLinkComposerAttachment,
   UserComposerAttachment,
-  WeWorkMessageComposerAttachment,
   WorkspaceFileComposerAttachment,
   WorkspaceComposerAttachment,
 } from "@/attachments/types";
@@ -537,44 +533,8 @@ function renderComposerAttachmentPill(args: RenderComposerAttachmentPillArgs): R
       />
     );
   }
-  if (attachment.kind === "wework_message") {
-    return (
-      <WeWorkMessageAttachmentPill
-        key={`wework:${attachment.id}`}
-        attachment={attachment}
-        index={index}
-        disabled={disabled}
-        onOpen={onOpen}
-        onRemove={onRemove}
-        removeLabel={labels.removeFile}
-      />
-    );
-  }
-  if (attachment.kind === "internal_link") {
-    return (
-      <InternalLinkAttachmentPill
-        key={`internal-link:${attachment.id}`}
-        attachment={attachment}
-        index={index}
-        disabled={disabled}
-        onOpen={onOpen}
-        onRemove={onRemove}
-        removeLabel={labels.removeFile}
-      />
-    );
-  }
-  if (attachment.kind === "session_ref") {
-    return (
-      <SessionRefAttachmentPill
-        key={`session-ref:${attachment.id}`}
-        attachment={attachment}
-        index={index}
-        disabled={disabled}
-        onOpen={onOpen}
-        onRemove={onRemove}
-        removeLabel={labels.removeFile}
-      />
-    );
+  if (isPasteCard(attachment)) {
+    return <PasteCardPill key={attachment.id} {...args} attachment={attachment} />;
   }
   return (
     <GithubAttachmentPill
@@ -930,133 +890,25 @@ function WorkspaceFileAttachmentPill({
   );
 }
 
-interface WeWorkMessageAttachmentPillProps {
-  attachment: WeWorkMessageComposerAttachment;
-  index: number;
-  disabled: boolean;
-  onOpen: (attachment: ComposerAttachment) => void;
-  onRemove: (index: number) => void;
-  removeLabel: string;
-}
-
-function WeWorkMessageAttachmentPill({
-  attachment,
-  index,
-  disabled,
-  onOpen,
-  onRemove,
-  removeLabel,
-}: WeWorkMessageAttachmentPillProps) {
-  const handleOpen = useCallback(() => {
-    onOpen(attachment);
-  }, [attachment, onOpen]);
-  const handleRemove = useCallback(() => {
-    onRemove(index);
-  }, [index, onRemove]);
-  const subtitle = attachment.subtitle ? `企业微信 · ${attachment.subtitle}` : "企业微信";
+function PasteCardPill(props: RenderComposerAttachmentPillArgs & { attachment: PasteCard }) {
+  const { attachment, index, disabled, onOpen, onRemove, labels } = props;
+  const { provider, providerLabel } = pasteCardInfo(attachment);
+  const subtitle =
+    attachment.kind === "session_ref"
+      ? attachment.subtitle
+      : [providerLabel, attachment.subtitle].filter(Boolean).join(" · ");
+  const open = useCallback(() => onOpen(attachment), [attachment, onOpen]);
+  const remove = useCallback(() => onRemove(index), [index, onRemove]);
   return (
     <AttachmentPill
-      testID="composer-wework-message-attachment-pill"
-      onOpen={handleOpen}
-      onRemove={handleRemove}
+      testID={`composer-${attachment.kind.replace("_", "-")}-attachment-pill`}
+      onOpen={open}
+      onRemove={remove}
       openAccessibilityLabel={attachment.title}
-      removeAccessibilityLabel={removeLabel}
+      removeAccessibilityLabel={labels.removeFile}
       disabled={disabled}
     >
-      <AttachmentLabel icon={weworkMessagePillIcon} title={attachment.title} subtitle={subtitle} />
-    </AttachmentPill>
-  );
-}
-
-interface InternalLinkAttachmentPillProps {
-  attachment: InternalLinkComposerAttachment;
-  index: number;
-  disabled: boolean;
-  onOpen: (attachment: ComposerAttachment) => void;
-  onRemove: (index: number) => void;
-  removeLabel: string;
-}
-
-function getInternalLinkPillIcon(
-  provider: InternalLinkComposerAttachment["provider"],
-): ReactElement {
-  if (provider === "gongfeng") return githubPrPillIcon;
-  if (provider === "tapd") return githubIssuePillIcon;
-  return filePillIcon;
-}
-
-function InternalLinkAttachmentPill({
-  attachment,
-  index,
-  disabled,
-  onOpen,
-  onRemove,
-  removeLabel,
-}: InternalLinkAttachmentPillProps) {
-  const handleOpen = useCallback(() => {
-    onOpen(attachment);
-  }, [attachment, onOpen]);
-  const handleRemove = useCallback(() => {
-    onRemove(index);
-  }, [index, onRemove]);
-  const subtitle = attachment.subtitle
-    ? `${attachment.providerLabel} · ${attachment.subtitle}`
-    : attachment.providerLabel;
-  return (
-    <AttachmentPill
-      testID="composer-internal-link-attachment-pill"
-      onOpen={handleOpen}
-      onRemove={handleRemove}
-      openAccessibilityLabel={attachment.title}
-      removeAccessibilityLabel={removeLabel}
-      disabled={disabled}
-    >
-      <AttachmentLabel
-        icon={getInternalLinkPillIcon(attachment.provider)}
-        title={attachment.title}
-        subtitle={subtitle}
-      />
-    </AttachmentPill>
-  );
-}
-
-interface SessionRefAttachmentPillProps {
-  attachment: Extract<ComposerAttachment, { kind: "session_ref" }>;
-  index: number;
-  disabled: boolean;
-  onOpen: (attachment: ComposerAttachment) => void;
-  onRemove: (index: number) => void;
-  removeLabel: string;
-}
-
-function SessionRefAttachmentPill({
-  attachment,
-  index,
-  disabled,
-  onOpen,
-  onRemove,
-  removeLabel,
-}: SessionRefAttachmentPillProps) {
-  const handleOpen = useCallback(() => {
-    onOpen(attachment);
-  }, [attachment, onOpen]);
-  const handleRemove = useCallback(() => {
-    onRemove(index);
-  }, [index, onRemove]);
-  return (
-    <AttachmentPill
-      testID="composer-session-ref-attachment-pill"
-      onOpen={handleOpen}
-      onRemove={handleRemove}
-      openAccessibilityLabel={attachment.title}
-      removeAccessibilityLabel={removeLabel}
-      disabled={disabled}
-    >
-      <AttachmentLabel
-        icon={sessionRefPillIcon}
-        title={attachment.title}
-        subtitle={attachment.subtitle}
-      />
+      <AttachmentLabel icon={pasteIcons[provider]} title={attachment.title} subtitle={subtitle} />
     </AttachmentPill>
   );
 }
@@ -1502,6 +1354,18 @@ function ComposerContentImpl({
   });
 
   const { settings: appSettings } = useAppSettings();
+  const pasteEpochRef = useRef(0);
+  useEffect(() => {
+    pasteEpochRef.current += 1;
+  }, [serverId, agentId, textReplacement]);
+  const getPasteEpoch = useCallback(() => pasteEpochRef.current, []);
+  const clearComposerDraft = useCallback(
+    (lifecycle: "sent" | "abandoned") => {
+      pasteEpochRef.current += 1;
+      clearDraft(lifecycle);
+    },
+    [clearDraft],
+  );
 
   const agentState = useSessionStore(useShallow(buildAgentStateSelector(serverId, agentId)));
   const supportsProviderSwitching = useSessionStore(
@@ -1727,6 +1591,14 @@ function ComposerContentImpl({
     },
     [dismissOverlays],
   );
+  const replaceComposerDraftText = useCallback(
+    (text: string, selection?: { start: number; end: number }) => {
+      pasteEpochRef.current += 1;
+      replaceUserInput(text, selection);
+    },
+    [replaceUserInput],
+  );
+
   const isComposerLockedRef = useRef(isComposerLocked);
   isComposerLockedRef.current = isComposerLocked;
   const composerInput = useMemo<ComposerInput>(
@@ -1739,7 +1611,7 @@ function ComposerContentImpl({
       isFocused: () => messageInputRef.current?.isFocused() ?? false,
       focus: takeInputFocus,
       textSource,
-      setText: replaceUserInput,
+      setText: replaceComposerDraftText,
       insertText: insertUserInput,
       attachments,
       changeAttachments: setSelectedAttachments,
@@ -1751,7 +1623,7 @@ function ComposerContentImpl({
       isComposerLocked,
       isInputLive,
       isInputRevealed,
-      replaceUserInput,
+      replaceComposerDraftText,
       setSelectedAttachments,
       takeInputFocus,
       textSource,
@@ -1768,7 +1640,7 @@ function ComposerContentImpl({
       if (blurOnSubmit) {
         messageInputRef.current?.blur();
       }
-      clearDraft("sent");
+      clearComposerDraft("sent");
       replaceUserInput("");
       setSelectedAttachments([]);
       resetSuppression();
@@ -1786,7 +1658,7 @@ function ComposerContentImpl({
     },
     [
       blurOnSubmit,
-      clearDraft,
+      clearComposerDraft,
       handlesClientCommands,
       onClientSlashCommand,
       resetSuppression,
@@ -1807,7 +1679,7 @@ function ComposerContentImpl({
         return;
       }
       if (blurOnSubmit) messageInputRef.current?.blur();
-      clearDraft("sent");
+      clearComposerDraft("sent");
       replaceUserInput("");
       setSelectedAttachments([]);
       resetSuppression();
@@ -1871,103 +1743,17 @@ function ComposerContentImpl({
     [setSelectedAttachments],
   );
 
-  const addWeWorkAttachment = useCallback(
-    (attachment: WeWorkMessageComposerAttachment) => {
-      setSelectedAttachments((prev) => [...prev, attachment]);
-    },
-    [setSelectedAttachments],
-  );
-
-  const updateWeWorkAttachment = useCallback(
-    (id: string, update: { title: string; subtitle: string; text: string }) => {
-      setSelectedAttachments((prev) => {
-        const index = prev.findIndex((item) => item.kind === "wework_message" && item.id === id);
-        if (index === -1) return prev;
-        const existing = prev[index] as WeWorkMessageComposerAttachment;
-        const next = [...prev];
-        next[index] = {
-          ...existing,
-          title: update.title,
-          subtitle: update.subtitle,
-          text: update.text,
-        };
-        return next;
-      });
-    },
-    [setSelectedAttachments],
-  );
-
-  const [inspectedWeWorkAttachment, setInspectedWeWorkAttachment] =
-    useState<WeWorkMessageComposerAttachment | null>(null);
-  const handleCloseWeWorkPreview = useCallback(() => {
-    setInspectedWeWorkAttachment(null);
-  }, []);
-
-  const addInternalLinks = useCallback(
-    (links: InternalLinkComposerAttachment[]) => {
-      setSelectedAttachments((prev) => addInternalLinkAttachments(prev, links));
-    },
-    [setSelectedAttachments],
-  );
-
-  const [inspectedInternalLinkAttachment, setInspectedInternalLinkAttachment] =
-    useState<InternalLinkComposerAttachment | null>(null);
-  const handleCloseInternalLinkPreview = useCallback(() => {
-    setInspectedInternalLinkAttachment(null);
-  }, []);
-
-  const addSessionRef = useCallback(
-    (attachment: Extract<ComposerAttachment, { kind: "session_ref" }>) => {
-      setSelectedAttachments((prev) => addSessionRefAttachment(prev, attachment));
-    },
-    [setSelectedAttachments],
-  );
-
-  const [inspectedSessionRefAttachment, setInspectedSessionRefAttachment] = useState<Extract<
-    ComposerAttachment,
-    { kind: "session_ref" }
-  > | null>(null);
-  const handleCloseSessionRefPreview = useCallback(() => {
-    setInspectedSessionRefAttachment(null);
-  }, []);
-  const weworkPreviewHeader = useMemo(
-    () =>
-      inspectedWeWorkAttachment
-        ? {
-            title: inspectedWeWorkAttachment.title,
-            subtitle: inspectedWeWorkAttachment.subtitle
-              ? `企业微信 · ${inspectedWeWorkAttachment.subtitle}`
-              : "企业微信",
-          }
-        : undefined,
-    [inspectedWeWorkAttachment],
-  );
-  const internalLinkPreviewHeader = useMemo(
-    () =>
-      inspectedInternalLinkAttachment
-        ? {
-            title: inspectedInternalLinkAttachment.title,
-            subtitle: inspectedInternalLinkAttachment.subtitle
-              ? `${inspectedInternalLinkAttachment.providerLabel} · ${inspectedInternalLinkAttachment.subtitle}`
-              : inspectedInternalLinkAttachment.providerLabel,
-          }
-        : undefined,
-    [inspectedInternalLinkAttachment],
-  );
-  const sessionRefPreviewHeader = useMemo(
-    () =>
-      inspectedSessionRefAttachment
-        ? {
-            title: inspectedSessionRefAttachment.title,
-            subtitle: `Paseo 会话 · ${inspectedSessionRefAttachment.subtitle}`,
-          }
-        : undefined,
-    [inspectedSessionRefAttachment],
-  );
-  const handleOpenInspectedInternalLink = useCallback(() => {
-    if (!inspectedInternalLinkAttachment) return;
-    void openExternalUrl(inspectedInternalLinkAttachment.url);
-  }, [inspectedInternalLinkAttachment]);
+  const [preview, setPreview] = useState<PasteCard | null>(null);
+  const previewHeader = useMemo(() => {
+    if (!preview) return undefined;
+    const { title, providerLabel: label, identifier } = pasteCardInfo(preview);
+    return { title, subtitle: [label, identifier].filter(Boolean).join(" · ") };
+  }, [preview]);
+  const openPreviewLink = useCallback(() => {
+    if (preview?.kind === "internal_link") void openExternalUrl(preview.url);
+  }, [preview]);
+  const previewId = preview?.kind === "wework_message" ? "wework" : preview?.kind.replace("_", "-");
+  const closePreview = useCallback(() => setPreview(null), []);
 
   const focusInput = useCallback(() => {
     if (isNative) return;
@@ -2190,9 +1976,12 @@ function ComposerContentImpl({
           }
           await submitMessage(submitText, submitAttachments);
         },
-        clearDraft,
+        clearDraft: clearComposerDraft,
         getDraftRevision,
-        setUserInput: replaceUserInput,
+        setUserInput: (nextText: string) => {
+          if (nextText === "") pasteEpochRef.current += 1;
+          replaceUserInput(nextText);
+        },
         setAttachments: (nextAttachments) => {
           setSelectedAttachments(composerWorkspaceAttachment.userAttachmentsOnly(nextAttachments));
         },
@@ -2211,7 +2000,7 @@ function ComposerContentImpl({
     [
       allowEmptySubmit,
       beginSubmit,
-      clearDraft,
+      clearComposerDraft,
       completeSubmit,
       enqueueMessage,
       getDraftRevision,
@@ -2409,9 +2198,7 @@ function ComposerContentImpl({
         attachment,
         setLightboxMetadata,
         openWorkspaceAttachment: openAttachment,
-        openWeWorkAttachment: setInspectedWeWorkAttachment,
-        openInternalLinkAttachment: setInspectedInternalLinkAttachment,
-        openSessionRefAttachment: setInspectedSessionRefAttachment,
+        openPasteCard: setPreview,
         openExternalUrl: (url) => {
           void openExternalUrl(url);
         },
@@ -2463,6 +2250,7 @@ function ComposerContentImpl({
 
   const handleRestoreQueuedMessage = useCallback(
     (message: RestoredQueuedMessage) => {
+      pasteEpochRef.current += 1;
       replaceUserInput(message.text);
       setSelectedAttachments(message.attachments);
       if (message.providerSwitch) {
@@ -2500,6 +2288,7 @@ function ComposerContentImpl({
       );
       if (recalledText === null) return false;
       event.preventDefault();
+      pasteEpochRef.current += 1;
       replaceUserInput(recalledText);
       return true;
     },
@@ -2990,10 +2779,8 @@ function ComposerContentImpl({
         attachmentMenuItems={attachmentMenuItems}
         onAttachButtonRef={handleAttachButtonRef}
         onAddImages={mode.showAttachments ? addImages : undefined}
-        onAddWeWorkAttachment={mode.showAttachments ? addWeWorkAttachment : undefined}
-        onUpdateWeWorkAttachment={mode.showAttachments ? updateWeWorkAttachment : undefined}
-        onAddInternalLinks={mode.showAttachments ? addInternalLinks : undefined}
-        onAddSessionRef={mode.showAttachments ? addSessionRef : undefined}
+        onPasteCards={mode.showAttachments ? setSelectedAttachments : undefined}
+        getPasteEpoch={getPasteEpoch}
         onPasteFiles={mode.showAttachments ? handlePasteFiles : undefined}
         onPasteImages={mode.showAttachments ? handleNativePasteImages : undefined}
         client={client}
@@ -3046,47 +2833,25 @@ function ComposerContentImpl({
       >
         <AttachmentLightbox source={lightboxSource} onClose={handleLightboxClose} />
         <AdaptiveModalSheet
-          visible={inspectedWeWorkAttachment !== null}
-          onClose={handleCloseWeWorkPreview}
-          testID="composer-wework-preview-modal"
-          header={weworkPreviewHeader}
+          visible={!!preview}
+          onClose={closePreview}
+          testID={previewId && `composer-${previewId}-preview-modal`}
+          header={previewHeader}
         >
-          {inspectedWeWorkAttachment ? (
-            <Text selectable style={styles.weworkPreviewText}>
-              {inspectedWeWorkAttachment.text}
-            </Text>
-          ) : null}
-        </AdaptiveModalSheet>
-        <AdaptiveModalSheet
-          visible={inspectedInternalLinkAttachment !== null}
-          onClose={handleCloseInternalLinkPreview}
-          testID="composer-internal-link-preview-modal"
-          header={internalLinkPreviewHeader}
-        >
-          {inspectedInternalLinkAttachment ? (
-            <View style={styles.internalLinkPreviewBody}>
-              <Pressable onPress={handleOpenInspectedInternalLink} accessibilityRole="link">
-                <Text selectable style={styles.internalLinkPreviewUrl}>
-                  {inspectedInternalLinkAttachment.url}
-                </Text>
-              </Pressable>
-              <Text selectable style={styles.weworkPreviewText}>
-                {inspectedInternalLinkAttachment.text}
+          {preview && (
+            <View style={styles.pastePreviewBody}>
+              {preview.kind === "internal_link" && (
+                <Pressable onPress={openPreviewLink} accessibilityRole="link">
+                  <Text selectable style={styles.internalLinkPreviewUrl}>
+                    {preview.url}
+                  </Text>
+                </Pressable>
+              )}
+              <Text selectable style={styles.pastePreviewText}>
+                {preview.text}
               </Text>
             </View>
-          ) : null}
-        </AdaptiveModalSheet>
-        <AdaptiveModalSheet
-          visible={inspectedSessionRefAttachment !== null}
-          onClose={handleCloseSessionRefPreview}
-          testID="composer-session-ref-preview-modal"
-          header={sessionRefPreviewHeader}
-        >
-          {inspectedSessionRefAttachment ? (
-            <Text selectable style={styles.weworkPreviewText}>
-              {inspectedSessionRefAttachment.text}
-            </Text>
-          ) : null}
+          )}
         </AdaptiveModalSheet>
         {/* Input area */}
         <View
@@ -3276,12 +3041,12 @@ const styles = StyleSheet.create((theme: Theme) => ({
   buttonDisabled: {
     opacity: 0.5,
   },
-  weworkPreviewText: {
+  pastePreviewText: {
     color: theme.colors.foreground,
     fontSize: theme.fontSize.sm,
     lineHeight: 20,
   },
-  internalLinkPreviewBody: {
+  pastePreviewBody: {
     gap: theme.spacing[2],
   },
   internalLinkPreviewUrl: {
@@ -3344,12 +3109,13 @@ const githubIssuePillIcon = (
   <ThemedCircleDot size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
 );
 const filePillIcon = <ThemedFileText size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />;
-const weworkMessagePillIcon = (
-  <ThemedMessageSquare size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
-);
-const sessionRefPillIcon = (
-  <ThemedCornerUpRight size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
-);
+const pasteIcons = {
+  gongfeng: githubPrPillIcon,
+  tapd: githubIssuePillIcon,
+  iwiki: filePillIcon,
+  wework: <ThemedMessageSquare size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />,
+  paseo: <ThemedCornerUpRight size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />,
+};
 
 const pendingFilePillIcon = (
   <ThemedAttachmentSpinner size={18} uniProps={iconForegroundMutedMapping} />

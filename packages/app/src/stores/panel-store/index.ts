@@ -185,7 +185,7 @@ export const usePanelStore = create<PanelState>()(
 
       openAgentListForLayout: ({ isCompact }) =>
         set((state) => {
-          if (isCompact) {
+          if (isCompact || state.layout.overlayLeftSidebar === true) {
             return setMobilePanelTargetPatch(state, "agent-list");
           }
           return state.desktop.agentListOpen ? state : dockAgentListPatch(state);
@@ -193,7 +193,7 @@ export const usePanelStore = create<PanelState>()(
 
       closeAgentListForLayout: ({ isCompact }) =>
         set((state) => {
-          if (isCompact) {
+          if (isCompact || state.layout.overlayLeftSidebar === true) {
             return setMobilePanelTargetPatch(state, "agent");
           }
           return state.desktop.agentListOpen
@@ -203,7 +203,7 @@ export const usePanelStore = create<PanelState>()(
 
       toggleAgentListForLayout: ({ isCompact }) =>
         set((state) => {
-          if (isCompact) {
+          if (isCompact || state.layout.overlayLeftSidebar === true) {
             return setMobilePanelTargetPatch(
               state,
               state.mobilePanel.target === "agent-list" ? "agent" : "agent-list",
@@ -219,7 +219,8 @@ export const usePanelStore = create<PanelState>()(
           const mobilePanel = reconcileMobilePanel(state.mobilePanel, layout);
           const layoutUnchanged =
             state.layout.isCompact === layout.isCompact &&
-            state.layout.leftSidebar === layout.leftSidebar;
+            state.layout.leftSidebar === layout.leftSidebar &&
+            state.layout.overlayLeftSidebar === layout.overlayLeftSidebar;
           return mobilePanel === state.mobilePanel && layoutUnchanged
             ? state
             : { mobilePanel, layout };

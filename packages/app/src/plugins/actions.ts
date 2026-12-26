@@ -17,6 +17,7 @@ import { pluginWorkspaceLayoutSource } from "./workspace-layout";
 export interface PluginNavigation {
   openSettings(pluginId: string, screenId: string): void;
   openSurface(pluginId: string, surfaceId: string, params?: PluginScreenParams): void;
+  openWorkspace?(input: { workspaceId: string; serverId?: string }): void;
   openWorkspacePanel(pluginId: string, panelId: string, location: PluginPanelLocation): void;
   openAgentPanel(
     pluginId: string,
@@ -43,6 +44,12 @@ export function createPluginCapabilities(
       navigation.openSettings(plugin.id, screenId);
     },
     openScreen,
+    ...(navigation.openWorkspace
+      ? {
+          openWorkspace: (input: { workspaceId: string; serverId?: string }) =>
+            navigation.openWorkspace?.(input),
+        }
+      : {}),
     composers: (selector) => pluginComposersSource(plugin).resolve(selector),
     // COMPAT(pluginSidebarAliases): added in v0.11.0, remove after 2027-03-29
     openSurface: (screenId) => openScreen({ screenId }),

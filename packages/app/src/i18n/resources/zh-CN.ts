@@ -3085,8 +3085,6 @@ export const zhCN: TranslationResources = {
         options: {
           light: "Light",
           dark: "Dark",
-          warmDark: "暖夜",
-          paperLight: "纸白",
           lumenTwilight: "暮蓝",
           zinc: "Zinc",
           midnight: "Midnight",
@@ -3157,6 +3155,14 @@ export const zhCN: TranslationResources = {
         contentWidthWide: "宽版",
         contentWidthFull: "全宽",
         contentWidthCustom: "自定义宽度 · {{width}} px",
+        desktopSidebarMode: "侧边栏样式",
+        desktopSidebarModeHint: "精简图标栏仅保留高频功能入口，按 Cmd+B 随时唤出完整工作区列表",
+        desktopSidebarModeRail: "功能图标栏",
+        desktopSidebarModeDock: "完整侧边栏",
+        startupHome: "启动首页",
+        startupHomeHint: "打开 Paseo 时默认进入的页面",
+        startupHomeBoard: "看板",
+        startupHomeLastWorkspace: "上次工作区",
       },
       syntax: {
         title: "语法",

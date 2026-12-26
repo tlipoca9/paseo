@@ -1,3 +1,5 @@
+/// <reference types="../../src/client/css-modules.d.ts" preserve="true" />
+
 export type {
   PluginHostProps,
   PluginHostNavigationActions,
@@ -134,6 +136,10 @@ export declare function useHosts(): readonly PluginHostSummary[];
 export declare function getPaseoClient(serverId: string): import("@getpaseo/client").PaseoApi;
 /** Open an absolute HTTP(S) URL using the client platform’s external opener. */
 export declare function openExternalUrl(url: string): Promise<void>;
+/** Reveal a path on a local desktop installation. Returns false when unavailable. */
+export declare function revealLocalPath(path: string, cwd?: string): Promise<boolean>;
+/** Open a path on a local desktop installation. Returns false when unavailable. */
+export declare function openLocalPath(path: string, cwd?: string): Promise<boolean>;
 
 export { defineTranslations, useTranslation } from "./translations.js";
 export type { PluginI18n } from "./translations.js";

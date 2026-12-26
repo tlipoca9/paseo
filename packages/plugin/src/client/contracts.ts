@@ -106,6 +106,8 @@ export interface PluginSidebarItemProps extends PluginHostProps {
   /** This plugin's screen open on this item's host, with its params, else null. */
   currentScreen: PluginScreenLocation | null;
   openScreen(input: PluginOpenScreenInput): void;
+  /** Dismisses the currently open screen and returns to the previous workspace when supported. */
+  closeScreen?(): void;
   /** Anchored to the item on wide layouts; a bottom sheet on compact layouts. */
   openPopover(Content: ComponentType<PluginPopoverProps>): void;
 }
@@ -265,6 +267,10 @@ interface PluginClientContextAliases {
 }
 
 export interface PluginClientContext extends PluginCommandCapabilities, PluginClientContextAliases {
+  /** Scoped to this installation and removed on unload. Native clients ignore stylesheets. */
+  addStylesheet(id: string, css: string): void;
+  revealLocalPath(path: string, cwd?: string): Promise<boolean>;
+  openLocalPath(path: string, cwd?: string): Promise<boolean>;
   readonly i18n: import("./translations.js").PluginI18n;
   /** Play a base64-encoded audio file on this client; resolves when playback ends. */
   playAudio(source: { base64: string; mimeType: string }): Promise<void>;
@@ -384,6 +390,8 @@ export type PluginTimelineTransformerContribution<
 > = ItemType extends AgentTimelineItem["type"]
   ? {
       id: string;
+      /** Higher priorities run first. Defaults to 0. Ties sort by plugin ID. */
+      priority?: number;
       query: {
         itemType: ItemType;
       };
@@ -419,6 +427,8 @@ export interface PluginCommandCapabilities {
     input: PluginWireInput<ZodInput<InputSchema>>,
   ): Promise<ZodOutput<OutputSchema>>;
   openScreen(input: PluginOpenScreenInput): void;
+  /** Opens a workspace on the host client when supported. */
+  openWorkspace?(input: { readonly workspaceId: string; readonly serverId?: string }): void;
   /** The composers `selector` names, whether or not their tabs are open; see `useComposers`. */
   composers(selector: PluginComposerSelector): readonly PluginComposer[];
   /** @deprecated Use `openScreen`. */

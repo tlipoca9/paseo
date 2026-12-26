@@ -17,6 +17,11 @@ import type { HostPickerHost } from "@/components/hosts/host-picker";
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { useAppSettings } from "@/hooks/use-settings";
+import {
+  returnToWorkspaceOrBack,
+  useHasReturnWorkspaceTarget,
+} from "@/navigation/return-to-workspace";
 import {
   useHostRuntimeClient,
   useHostRuntimeConnectionStatus,
@@ -221,10 +226,19 @@ export function PluginSurfaceScreen() {
     return pluginId || "Plugin";
   }, [params, plugin, pluginId, sidebarItem, surface]);
   const icon = sidebarItem?.icon ?? null;
+  const { settings } = useAppSettings();
+  const isHomeBoardScreen =
+    settings.startupHome === "board" &&
+    pluginId === "paseo-board" &&
+    identity?.kind === "surface" &&
+    identity.id === "board";
+  const hasReturnWorkspace = useHasReturnWorkspaceTarget(serverId);
   const close = useCallback(() => {
-    if (router.canGoBack()) router.back();
-    else router.replace(`/h/${encodeURIComponent(serverId)}`);
-  }, [serverId]);
+    if (returnToWorkspaceOrBack({ preferredServerId: serverId })) return;
+    if (!isHomeBoardScreen) {
+      router.replace(`/h/${encodeURIComponent(serverId)}`);
+    }
+  }, [isHomeBoardScreen, serverId]);
   const layout = useMemo(() => ({ compact, platform: resolvePluginPlatform() }), [compact]);
   const host = useMemo(() => ({ id: serverId, label: hostLabel }), [hostLabel, serverId]);
   const headerLeft = useMemo(
@@ -254,23 +268,26 @@ export function PluginSurfaceScreen() {
       ) : null,
     [filterHosts, identity, params, pluginId, serverId],
   );
+  const canClose = !isHomeBoardScreen || hasReturnWorkspace || router.canGoBack();
   const headerRight = useMemo(
     () => (
       <>
         {hostFilter}
-        <HeaderToggleButton
-          accessibilityLabel="Close plugin"
-          onPress={close}
-          testID="plugin-surface-close"
-          tooltipKeys={EMPTY_SHORTCUT_KEYS}
-          tooltipLabel="Close"
-          tooltipSide="bottom"
-        >
-          <ThemedX size={18} uniProps={mutedColorMapping} />
-        </HeaderToggleButton>
+        {canClose ? (
+          <HeaderToggleButton
+            accessibilityLabel="Close plugin"
+            onPress={close}
+            testID="plugin-surface-close"
+            tooltipKeys={EMPTY_SHORTCUT_KEYS}
+            tooltipLabel="Close"
+            tooltipSide="bottom"
+          >
+            <ThemedX size={18} uniProps={mutedColorMapping} />
+          </HeaderToggleButton>
+        ) : null}
       </>
     ),
-    [close, hostFilter],
+    [canClose, close, hostFilter],
   );
 
   return (

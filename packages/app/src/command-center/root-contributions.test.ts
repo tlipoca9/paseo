@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { SidebarGroupMode } from "@/stores/sidebar-view-store";
 import type { CommandCenterIconProps } from "./contributions";
-import { buildGroupingContributions, type GroupingCommandCenterSource } from "./root-contributions";
+import {
+  buildGroupingContributions,
+  selectLeftSidebarToggle,
+  type GroupingCommandCenterSource,
+} from "./root-contributions";
 
 function RecentIcon(_props: CommandCenterIconProps) {
   return null;
@@ -85,5 +89,44 @@ describe("grouping command center contributions", () => {
       expect(contributions[0]!.rank).toBe(8);
       expect(contributions[1]!.rank).toBe(9);
     }
+  });
+
+  it("routes left sidebar toggle to the overlay drawer on compact layouts and desktop rail mode", () => {
+    const mobile = () => "mobile";
+    const desktop = () => "desktop";
+    expect(
+      selectLeftSidebarToggle({
+        isCompact: false,
+        desktopSidebarMode: "rail",
+        toggleMobileAgentList: mobile,
+        toggleDesktopAgentList: desktop,
+      }),
+    ).toBe(mobile);
+    expect(
+      selectLeftSidebarToggle({
+        isCompact: true,
+        desktopSidebarMode: "dock",
+        toggleMobileAgentList: mobile,
+        toggleDesktopAgentList: desktop,
+      }),
+    ).toBe(mobile);
+    expect(
+      selectLeftSidebarToggle({
+        isCompact: false,
+        desktopSidebarMode: "dock",
+        toggleMobileAgentList: mobile,
+        toggleDesktopAgentList: desktop,
+      }),
+    ).toBe(desktop);
+    // Division layout disables desktop icon rail even if user prefers rail mode.
+    expect(
+      selectLeftSidebarToggle({
+        isCompact: false,
+        desktopSidebarMode: "rail",
+        overlayLeftSidebar: false,
+        toggleMobileAgentList: mobile,
+        toggleDesktopAgentList: desktop,
+      }),
+    ).toBe(desktop);
   });
 });

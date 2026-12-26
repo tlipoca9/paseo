@@ -6,6 +6,7 @@ import { PanelLeft } from "lucide-react-native";
 import { WINDOW_NO_DRAG_DATASET } from "@/components/desktop/titlebar-drag-region";
 import { HeaderToggleButton, headerIconSlotStyle } from "./header-toggle-button";
 import { selectIsAgentListOpen, usePanelStore } from "@/stores/panel-store";
+import { useAppSettings } from "@/hooks/use-settings";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { getShortcutOs } from "@/utils/shortcut-platform";
 import { useHasWindowChromeObstruction, useOwnsWindowChromeCorner } from "@/utils/desktop-window";
@@ -59,16 +60,29 @@ function SidebarMenuToggleButton({
   dataSet?: Record<string, string>;
 }) {
   const { t } = useTranslation();
-  const isOpen = usePanelStore((state) => selectIsAgentListOpen(state, { isCompact: isMobile }));
+  const { settings } = useAppSettings();
+  const overlayLeftSidebar = usePanelStore((state) => state.layout.overlayLeftSidebar);
+  const usesOverlayRailToggle =
+    !isMobile && (overlayLeftSidebar ?? settings.desktopSidebarMode === "rail");
+  const isOpen = usePanelStore((state) =>
+    usesOverlayRailToggle
+      ? state.mobilePanel.target === "agent-list"
+      : selectIsAgentListOpen(state, { isCompact: isMobile }),
+  );
   const toggleAgentListForLayout = usePanelStore((state) => state.toggleAgentListForLayout);
+  const toggleMobileAgentList = usePanelStore((state) => state.toggleMobileAgentList);
   const toggleShortcutKeys = useMemo(
     () => (getShortcutOs() === "mac" ? ["mod", "B"] : ["mod", "."]),
     [],
   );
 
   const handlePress = useCallback(() => {
+    if (usesOverlayRailToggle) {
+      toggleMobileAgentList();
+      return;
+    }
     toggleAgentListForLayout({ isCompact: isMobile });
-  }, [toggleAgentListForLayout, isMobile]);
+  }, [isMobile, toggleAgentListForLayout, toggleMobileAgentList, usesOverlayRailToggle]);
 
   const accessibilityState = useMemo(() => ({ expanded: isOpen }), [isOpen]);
 

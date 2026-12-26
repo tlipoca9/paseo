@@ -101,3 +101,45 @@ export function deriveSidebarStateText(
   if (contrastRatio(tertiary, surface) >= TERTIARY_TEXT_FLOOR) return tertiary;
   return stepContrast(surface, foreground, TERTIARY_TEXT_FLOOR);
 }
+
+/** Default ink for solid buttons. Preserve white wherever it meets the text floor. */
+export function deriveButtonForeground(fill: string): string {
+  return contrastRatio(fill, "#ffffff") >= 4.5 ? "#ffffff" : "#000000";
+}
+
+function solidState(fill: string, ink: string, step: number): string {
+  const toward =
+    contrastRatio(ink, "#ffffff") > contrastRatio(ink, "#000000") ? "#ffffff" : "#000000";
+  const stronger = stepContrast(fill, toward, step);
+  // Near either endpoint, use the available contrast headroom in the other direction.
+  if (contrastRatio(fill, stronger) >= step - 0.02) return stronger;
+  const softer = stepContrast(fill, ink, step);
+  return contrastRatio(softer, ink) >= 4.5 ? softer : stronger;
+}
+
+export function deriveControlColors(colors: {
+  mode: ColorScheme;
+  surface1: string;
+  foreground: string;
+  accent: string;
+  accentForeground: string;
+  destructive: string;
+  destructiveForeground: string;
+}) {
+  const { mode, surface1, foreground, accent, accentForeground } = colors;
+  const states = deriveSurfaceStates(surface1, foreground, mode);
+  const surfaceDisabled = stepContrast(surface1, foreground, 1.06);
+  return {
+    surfaceDisabled,
+    foregroundDisabled: stepContrast(surfaceDisabled, foreground, 3.25),
+    borderDisabled: stepContrast(surfaceDisabled, foreground, 1.12),
+    surfaceHover: states.hover,
+    surfaceActive: stepContrast(surface1, foreground, mode === "dark" ? 1.4 : 1.5),
+    surfaceSelected: states.selected,
+    accentHover: solidState(accent, accentForeground, 1.12),
+    accentActive: solidState(accent, accentForeground, 1.25),
+    accentTint: mixHexColors(surface1, accent, mode === "dark" ? 0.2 : 0.12),
+    destructiveHover: solidState(colors.destructive, colors.destructiveForeground, 1.12),
+    topEdgeHighlight: mode === "dark" ? "rgba(255, 255, 255, 0.08)" : "rgba(255, 255, 255, 0.7)",
+  };
+}

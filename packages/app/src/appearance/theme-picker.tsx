@@ -8,6 +8,7 @@ import { DEFAULT_THEME_PREFERENCE, useAppSettings, type AppSettings } from "@/ho
 import type { PluginThemeOption } from "@/plugins/themes";
 import {
   THEME_OPTIONS,
+  retiredThemeReplacement,
   PLUGIN_THEME_PREFERENCE,
   darkTheme,
   lightTheme,
@@ -39,7 +40,7 @@ export function ThemePicker() {
 
   const selectBuiltIn = useCallback(
     (theme: BuiltInThemePreference) => {
-      void updateSettings({ theme });
+      void updateSettings({ theme, pluginThemeId: null });
     },
     [updateSettings],
   );
@@ -58,14 +59,16 @@ export function ThemePicker() {
           onSelect={selectBuiltIn}
         />
       ))}
-      {pluginThemes.map((option) => (
-        <PluginThemeTile
-          key={option.id}
-          option={option}
-          selected={selectedPluginTheme?.id === option.id}
-          onSelect={select}
-        />
-      ))}
+      {pluginThemes
+        .filter((option) => !retiredThemeReplacement(option.id))
+        .map((option) => (
+          <PluginThemeTile
+            key={option.id}
+            option={option}
+            selected={selectedPluginTheme?.id === option.id}
+            onSelect={select}
+          />
+        ))}
     </View>
   );
 }

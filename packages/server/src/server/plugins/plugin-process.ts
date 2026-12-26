@@ -15,6 +15,7 @@ import type {
 } from "@getpaseo/plugin";
 import type {
   PluginHandlerContext,
+  PluginServerPaseoApi,
   PluginNotificationSendInput,
   PluginNotificationSendResult,
   PluginNotifications,
@@ -36,7 +37,8 @@ import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import type { ZodType } from "zod";
 import type { ProviderConnection, ProviderRegistration } from "@getpaseo/plugin/server/provider";
-import { createPaseoApi, type PaseoApi } from "@getpaseo/client/internal/paseo-api";
+import { createSessionSearch } from "./host-api.js";
+import { createPaseoApi } from "@getpaseo/client/internal/paseo-api";
 import { DaemonClientCore } from "@getpaseo/client/internal/daemon-client-core";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
@@ -130,7 +132,7 @@ function validateProviderInstallation(
 }
 
 export interface PluginWorkerChannel {
-  send(message: PluginProcessMessage, callback?: () => void): void;
+  send(message: PluginProcessMessage, callback?: (error: Error | null) => void): void;
   onMessage(handler: (message: PluginProcessRequest) => void): () => void;
   disconnect(): void;
 }
@@ -203,7 +205,8 @@ export function createPluginWorker(options: {
   >();
   let cleanup: (() => void | Promise<void>) | null = null;
   let daemonClient: DaemonClientCore | null = null;
-  let paseo: PaseoApi | null = null;
+  const search = createSessionSearch(channel);
+  let paseo: PluginServerPaseoApi | null = null;
   let stopping = false;
   function send(message: PluginProcessMessage): void {
     channel.send(message);
@@ -650,7 +653,7 @@ export function createPluginWorker(options: {
       // loss is reported directly, so a 10 s ping would only wake both sides.
       livenessHeartbeat: false,
     });
-    paseo = createPaseoApi(daemonClient);
+    paseo = { ...createPaseoApi(daemonClient), sessions: search.sessions };
     await daemonClient.connect();
     settingsStore = message.settingsDirectory
       ? new PluginSettingsStore(message.settingsDirectory, (settingsId) =>
@@ -708,6 +711,7 @@ export function createPluginWorker(options: {
     const releaseApi = paseo
       ?.dispose()
       .catch((error) => logError("Plugin API cleanup failed", error));
+    search.close();
     hooks.close();
     agentTools.close();
     subscriptions.releaseAll();
@@ -996,6 +1000,10 @@ export function createPluginWorker(options: {
     }
     if (message.type === "shutdown") {
       void shutdown();
+      return;
+    }
+    if (message.type === "sessions.result" || message.type === "sessions.error") {
+      search.receive(message);
       return;
     }
     if (handleNotificationMessage(message)) return;
@@ -1345,7 +1353,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const handlers = new Set<(message: PluginProcessRequest) => void>();
   const channel: PluginWorkerChannel = {
     send(message, callback) {
-      if (callback) process.send?.(message, () => callback());
+      if (callback) process.send?.(message, callback);
       else process.send?.(message);
     },
     onMessage(handler) {

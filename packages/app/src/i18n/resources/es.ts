@@ -3187,8 +3187,6 @@ export const es: TranslationResources = {
         options: {
           light: "Luz",
           dark: "Oscuro",
-          warmDark: "Oscuro cálido",
-          paperLight: "Papel claro",
           lumenTwilight: "Lumen crepúsculo",
           zinc: "Zinc",
           midnight: "Medianoche",
@@ -3264,6 +3262,14 @@ export const es: TranslationResources = {
         contentWidthWide: "Ancho",
         contentWidthFull: "Completo",
         contentWidthCustom: "Ancho personalizado · {{width}} px",
+        desktopSidebarMode: "Estilo de barra lateral",
+        desktopSidebarModeHint: "La barra de iconos deja las acciones clave a un clic y abre la lista bajo demanda",
+        desktopSidebarModeRail: "Barra de iconos",
+        desktopSidebarModeDock: "Barra completa",
+        startupHome: "Inicio al abrir",
+        startupHomeHint: "Pantalla inicial al abrir Paseo",
+        startupHomeBoard: "Tablero",
+        startupHomeLastWorkspace: "Último espacio",
       },
       syntax: {
         title: "Sintaxis",

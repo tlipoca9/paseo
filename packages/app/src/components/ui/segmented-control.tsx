@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   Pressable,
   Text,
@@ -47,6 +55,7 @@ interface SegmentedControlProps<T extends string> {
   /** `"recessed"` renders a warm capsule track with an elevated sliding indicator. */
   surface?: "ghost" | "recessed";
   hideLabels?: boolean;
+  asTabs?: boolean;
   /** Share the container's width equally between the segments, for a control that heads a surface. */
   fill?: boolean;
   /** Let the segments run onto more lines when they do not fit on one. */
@@ -67,6 +76,13 @@ function SegmentIcon({ icon, iconSize, iconColor }: SegmentIconProps) {
 
 const ThemedSegmentIcon = withUnistyles(SegmentIcon);
 
+const TAB_LIST_PROPS = {
+  accessibilityRole: "tablist",
+  ...(isWeb ? { onKeyDown: navigateTabs } : {}),
+} as const;
+const SEGMENT_DATASET = { paseoControl: "segment" } as const;
+const LABEL_DATASET = { paseoLabel: "" } as const;
+const disabledIconMapping = (theme: Theme) => ({ iconColor: theme.colors.foregroundDisabled });
 const selectedIconMapping = (theme: Theme) => ({ iconColor: theme.colors.foreground });
 const mutedIconMapping = (theme: Theme) => ({ iconColor: theme.colors.foregroundMuted });
 
@@ -77,6 +93,7 @@ export function SegmentedControl<T extends string>({
   size: sizeProp,
   surface = "ghost",
   hideLabels = false,
+  asTabs = false,
   fill = false,
   wrap = false,
   style,
@@ -163,6 +180,7 @@ export function SegmentedControl<T extends string>({
     transform: [{ translateX: sliderX.value }, { translateY: sliderY.value }],
   }));
 
+  const tabStop = asTabs ? getTabStop(options, value) : null;
   const containerStyle = useMemo(
     () => [
       styles.container,
@@ -176,7 +194,7 @@ export function SegmentedControl<T extends string>({
   );
 
   return (
-    <View style={containerStyle} testID={testID}>
+    <View style={containerStyle} testID={testID} {...(asTabs ? TAB_LIST_PROPS : {})}>
       {!wrap ? (
         <Animated.View
           pointerEvents="none"
@@ -196,6 +214,8 @@ export function SegmentedControl<T extends string>({
           <SegmentItem
             key={option.value}
             option={option}
+            asTabs={asTabs}
+            tabStop={option.value === tabStop}
             isSelected={isSelected}
             recessed={recessed}
             paintSelectedFill={!usesAnimatedSlider}
@@ -217,8 +237,32 @@ export function SegmentedControl<T extends string>({
   );
 }
 
+function getTabStop<T extends string>(options: SegmentedControlOption<T>[], value: T | null) {
+  const selected = options.find((option) => option.value === value && !option.disabled);
+  return (selected ?? options.find((option) => !option.disabled))?.value;
+}
+
+function navigateTabs(event: KeyboardEvent<HTMLElement>) {
+  const { key, currentTarget, target } = event;
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+  const tabs = Array.from(
+    currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not([aria-disabled="true"])'),
+  );
+  const index = tabs.findIndex((tab) => tab === target);
+  if (index === -1) return;
+  event.preventDefault();
+  const forward = (key === "ArrowRight") !== (getComputedStyle(currentTarget).direction === "rtl");
+  let next = (index + (forward ? 1 : -1) + tabs.length) % tabs.length;
+  if (key === "Home") next = 0;
+  if (key === "End") next = tabs.length - 1;
+  tabs[next].focus();
+  tabs[next].click();
+}
+
 function SegmentItem<T extends string>({
   option,
+  asTabs,
+  tabStop,
   isSelected,
   recessed,
   paintSelectedFill,
@@ -232,6 +276,8 @@ function SegmentItem<T extends string>({
   onMeasure,
 }: {
   option: SegmentedControlOption<T>;
+  asTabs: boolean;
+  tabStop: boolean;
   isSelected: boolean;
   recessed: boolean;
   paintSelectedFill: boolean;
@@ -245,8 +291,13 @@ function SegmentItem<T extends string>({
   onMeasure: (value: T, rect: SegmentRect) => void;
 }) {
   const labelStyle = useMemo(
-    () => [styles.label, labelSizeStyle, isSelected && styles.labelSelected],
-    [labelSizeStyle, isSelected],
+    () => [
+      styles.label,
+      labelSizeStyle,
+      isSelected && styles.labelSelected,
+      option.disabled && styles.labelDisabled,
+    ],
+    [labelSizeStyle, isSelected, option.disabled],
   );
   const handlePress = useCallback(() => {
     if (!option.disabled && option.value !== currentValue) {
@@ -265,8 +316,10 @@ function SegmentItem<T extends string>({
       styles.segment,
       segmentSizeStyle,
       fill && styles.segmentFill,
-      isSelected && paintSelectedFill && (recessed ? styles.segmentSelectedRecessed : styles.segmentSelected),
-      Boolean(hovered) && !isSelected && (recessed ? styles.segmentHoverRecessed : styles.segmentHover),
+      isSelected &&
+        paintSelectedFill &&
+        (recessed ? styles.segmentSelectedRecessed : styles.segmentSelected),
+      Boolean(hovered) && !isSelected && styles.segmentHover,
       pressed && !isSelected && styles.segmentPressed,
       option.disabled && styles.segmentDisabled,
     ],
@@ -276,10 +329,13 @@ function SegmentItem<T extends string>({
     () => ({ selected: isSelected, disabled: option.disabled }),
     [isSelected, option.disabled],
   );
+  const iconMapping = isSelected ? selectedIconMapping : mutedIconMapping;
   const segment = (
     <Pressable
-      accessibilityRole="button"
+      accessibilityRole={asTabs ? "tab" : "button"}
+      tabIndex={asTabs && !tabStop ? -1 : undefined}
       accessibilityState={accessibilityState}
+      dataSet={isWeb ? SEGMENT_DATASET : undefined}
       aria-selected={isSelected}
       disabled={option.disabled}
       testID={option.testID}
@@ -291,11 +347,11 @@ function SegmentItem<T extends string>({
         <ThemedSegmentIcon
           icon={option.icon}
           iconSize={iconSize}
-          uniProps={isSelected ? selectedIconMapping : mutedIconMapping}
+          uniProps={option.disabled ? disabledIconMapping : iconMapping}
         />
       ) : null}
       {hideLabels ? null : (
-        <Text style={labelStyle} numberOfLines={1}>
+        <Text dataSet={isWeb ? LABEL_DATASET : undefined} style={labelStyle} numberOfLines={1}>
           {option.label}
         </Text>
       )}
@@ -324,9 +380,10 @@ const styles = StyleSheet.create((theme) => {
       gap: theme.spacing[1],
     },
     containerRecessed: {
-      backgroundColor:
-        theme.colorScheme === "dark" ? theme.colors.surfaceCode : theme.colors.surface2,
-      padding: 3,
+      backgroundColor: theme.colorScheme === "dark" ? "rgba(0, 0, 0, 0.24)" : theme.colors.surface2,
+      borderWidth: theme.borderWidth[1],
+      borderColor: theme.colors.border,
+      padding: 2,
       gap: 2,
       alignSelf: "flex-start",
     },
@@ -352,13 +409,14 @@ const styles = StyleSheet.create((theme) => {
       borderRadius: geometry.segmentedSegmentMd.borderRadius,
     },
     sliderRecessed: {
-      backgroundColor:
-        theme.colorScheme === "dark" ? theme.colors.surface2 : theme.colors.surface1,
+      backgroundColor: theme.colorScheme === "dark" ? theme.colors.surface3 : theme.colors.surface1,
+      borderWidth: theme.borderWidth[1],
+      borderColor: theme.colorScheme === "dark" ? theme.colors.border : "transparent",
       ...(isWeb
         ? {
             boxShadow:
               theme.colorScheme === "dark"
-                ? "0 1px 3px rgba(0, 0, 0, 0.34)"
+                ? "0 1px 3px rgba(0, 0, 0, 0.42)"
                 : "0 1px 3px rgba(24, 20, 14, 0.09)",
           }
         : {}),
@@ -413,21 +471,19 @@ const styles = StyleSheet.create((theme) => {
       backgroundColor: theme.colors.surface3,
     },
     segmentSelectedRecessed: {
-      backgroundColor:
-        theme.colorScheme === "dark" ? theme.colors.surface2 : theme.colors.surface1,
+      backgroundColor: theme.colorScheme === "dark" ? theme.colors.surface3 : theme.colors.surface1,
     },
     segmentHover: {
-      backgroundColor: theme.colors.surface2,
-    },
-    segmentHoverRecessed: {
-      backgroundColor:
-        theme.colorScheme === "dark" ? "rgba(255, 255, 255, 0.04)" : "rgba(0, 0, 0, 0.04)",
+      backgroundColor: theme.colors.surfaceHover,
     },
     segmentPressed: {
-      backgroundColor: theme.colors.surface3,
+      backgroundColor: theme.colors.surfaceActive,
     },
     segmentDisabled: {
-      opacity: theme.opacity[50],
+      backgroundColor: theme.colors.surfaceDisabled,
+    },
+    labelDisabled: {
+      color: theme.colors.foregroundDisabled,
     },
     iconContainer: {
       alignItems: "center",

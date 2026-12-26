@@ -3139,8 +3139,6 @@ export const ko: TranslationResources = {
         options: {
           light: "라이트",
           dark: "다크",
-          warmDark: "웜 다크",
-          paperLight: "페이퍼 라이트",
           lumenTwilight: "루멘 트와일라잇",
           zinc: "Zinc",
           midnight: "Midnight",
@@ -3214,6 +3212,14 @@ export const ko: TranslationResources = {
         contentWidthWide: "넓게",
         contentWidthFull: "전체",
         contentWidthCustom: "사용자 지정 너비 · {{width}} px",
+        desktopSidebarMode: "사이드바 스타일",
+        desktopSidebarModeHint: "아이콘 레일에 주요 동작을 두고 Cmd+B로 전체 목록을 엽니다",
+        desktopSidebarModeRail: "아이콘 레일",
+        desktopSidebarModeDock: "전체 사이드바",
+        startupHome: "시작 홈",
+        startupHomeHint: "Paseo 실행 시 기본으로 표시할 화면",
+        startupHomeBoard: "보드",
+        startupHomeLastWorkspace: "마지막 워크스페이스",
       },
       syntax: {
         title: "구문",

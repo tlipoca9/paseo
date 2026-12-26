@@ -56,8 +56,6 @@ const CONTROL_SIZES = {
 /** Pointer-sized header controls run tighter than `sm` so they fit the 36pt header. */
 const POINTER_HEADER_CONTROL_HEIGHT = 26;
 const SEGMENTED_INSET = 2;
-const CONTROL_FOCUS_RING_WIDTH = 2;
-const CONTROL_FOCUS_RING_OFFSET = 1;
 const FIELD_TEXT_LINE_HEIGHT_RATIO = 1.4;
 
 /**
@@ -353,10 +351,10 @@ export function getControlInteractionPhase(
   if (state.disabled) {
     return "rest";
   }
-  if (state.active || state.focused || state.open || state.pressed) {
+  if (state.active || state.open || state.pressed) {
     return "active";
   }
-  if (state.hovered) {
+  if (state.hovered || state.focused) {
     return "hover";
   }
   return "rest";
@@ -419,12 +417,8 @@ export function createControlGeometry(theme: Theme) {
     // A button with only an icon is a circle of its size's height.
     buttonIconOnlySm: { width: CONTROL_HEIGHTS.sm, paddingHorizontal: 0 },
     buttonIconOnlyMd: { width: CONTROL_HEIGHTS.md, paddingHorizontal: 0 },
-    buttonTextSm: {
-      fontSize: theme.fontSize.sm,
-    },
-    buttonTextMd: {
-      fontSize: theme.fontSize.base,
-    },
+    buttonTextSm: fieldTextSm,
+    buttonTextMd: fieldTextMd,
     alert,
     formTextInputSm: {
       ...fieldControlSm,
@@ -439,26 +433,22 @@ export function createControlGeometry(theme: Theme) {
     fieldTextSm,
     fieldTextMd,
     controlRest: {
+      _web: { _classNames: "paseo-field" },
       borderWidth: controlBorderWidth,
       borderColor: "transparent",
-      outlineWidth: 0,
-      outlineColor: "transparent",
     },
     controlHover: {
       borderColor: theme.colors.borderAccent,
     },
     controlActive: {
       borderColor: theme.colors.borderAccent,
-      outlineColor: theme.colors.accent,
-      outlineOffset: CONTROL_FOCUS_RING_OFFSET,
-      outlineStyle: "solid" as const,
-      outlineWidth: CONTROL_FOCUS_RING_WIDTH,
     },
     controlFocusRingColor: {
-      outlineColor: theme.colors.accent,
+      outlineColor: theme.colors.ring,
     },
     controlDisabled: {
-      opacity: theme.opacity[50],
+      backgroundColor: theme.colors.surfaceDisabled,
+      borderColor: theme.colors.borderDisabled,
     },
     segmentedContainerSm: {
       minHeight: CONTROL_HEIGHTS.sm,
@@ -478,11 +468,7 @@ export function createControlGeometry(theme: Theme) {
       paddingHorizontal: theme.spacing[3],
       borderRadius: theme.borderRadius.full,
     },
-    segmentedLabelSm: {
-      fontSize: theme.fontSize.sm,
-    },
-    segmentedLabelMd: {
-      fontSize: theme.fontSize.base,
-    },
+    segmentedLabelSm: fieldTextSm,
+    segmentedLabelMd: fieldTextMd,
   };
 }

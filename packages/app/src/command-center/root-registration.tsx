@@ -20,6 +20,7 @@ import { withUnistyles } from "react-native-unistyles";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useToast } from "@/contexts/toast-context";
 import { getDesktopHost } from "@/desktop/host";
+import { useAppSettings } from "@/hooks/use-settings";
 import { useKeyboardShortcutOverrides } from "@/hooks/use-keyboard-shortcut-overrides";
 import { useOpenAddProject } from "@/hooks/use-open-add-project";
 import { useImportSession } from "@/hooks/use-import-session";
@@ -41,7 +42,7 @@ import { getShortcutOs } from "@/utils/shortcut-platform";
 import type { CommandCenterContribution, CommandCenterIconProps } from "./contributions";
 import { getCommandCenterIcon } from "./icon";
 import { useCommandCenterActions } from "./provider";
-import { buildGroupingContributions } from "./root-contributions";
+import { buildGroupingContributions, selectLeftSidebarToggle } from "./root-contributions";
 
 const ThemedPlus = withUnistyles(Plus, (theme) => ({ color: theme.colors.foregroundMuted }));
 const ThemedFolderPlus = withUnistyles(FolderPlus, (theme) => ({
@@ -133,9 +134,17 @@ export function CommandCenterRootActions() {
   const groupMode = useSidebarViewStore((state) => state.groupMode);
   const setGroupMode = useSidebarViewStore((state) => state.setGroupMode);
   const isCompact = useIsCompactFormFactor();
+  const { settings } = useAppSettings();
+  const overlayLeftSidebar = usePanelStore((state) => state.layout.overlayLeftSidebar);
   const toggleMobileAgentList = usePanelStore((state) => state.toggleMobileAgentList);
   const toggleDesktopAgentList = usePanelStore((state) => state.toggleDesktopAgentList);
-  const toggleAgentList = isCompact ? toggleMobileAgentList : toggleDesktopAgentList;
+  const toggleAgentList = selectLeftSidebarToggle({
+    isCompact,
+    desktopSidebarMode: settings.desktopSidebarMode,
+    overlayLeftSidebar,
+    toggleMobileAgentList,
+    toggleDesktopAgentList,
+  });
   const shortcutPlatform = useMemo(
     () => ({ isMac: getShortcutOs() === "mac", usesDesktopBindings }),
     [],

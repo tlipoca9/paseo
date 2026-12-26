@@ -31,7 +31,7 @@ import {
   webContents,
 } from "electron";
 import { createAppProtocolHandler } from "./protocol/app-protocol.js";
-import { registerDaemonManager } from "./daemon/daemon-manager.js";
+import { registerDaemonManager, resolveDesktopDaemonStatus } from "./daemon/daemon-manager.js";
 import { parsePassthroughCliArgsFromArgv, runPassthroughCli } from "./daemon/cli/passthrough.js";
 import { closeAllTransportSessions, detachLocalTransportWindow } from "./daemon/local-transport.js";
 import { registerLocalTransportPortIpc } from "./daemon/local-transport-ipc.js";
@@ -65,7 +65,7 @@ import {
   resolveWeWorkPaste,
   type WeWorkClipboardData,
 } from "./features/wework-clipboard.js";
-import { getSystemHealth } from "./features/system-health.js";
+import { createLocalPathHandler } from "./features/local-path.js";
 import { createBrowserCaptureService } from "./features/browser-capture.js";
 import { registerEditorTargetHandlers } from "./features/editor-targets/ipc.js";
 import { resolveAppIconPath } from "./features/stamped-icon.js";
@@ -743,14 +743,6 @@ ipcMain.handle("paseo:clipboard:resolve-wework", async (_event, rawInput: unknow
   return resolveWeWorkPaste(candidate as WeWorkClipboardData);
 });
 
-ipcMain.handle("paseo:system:get-health", async () => {
-  try {
-    return await getSystemHealth();
-  } catch {
-    return null;
-  }
-});
-
 protocol.registerSchemesAsPrivileged([
   {
     scheme: APP_SCHEME,
@@ -1188,13 +1180,12 @@ async function bootstrap(): Promise<void> {
   }
 
   await app.whenReady();
-  installAppSessionPermissions(session.defaultSession, {
-    trustedOrigin: resolveAppTrustedOrigin({
-      isPackaged: app.isPackaged,
-      appScheme: APP_SCHEME,
-      devServerUrl: DEV_SERVER_URL,
-    }),
+  const trustedOrigin = resolveAppTrustedOrigin({
+    isPackaged: app.isPackaged,
+    appScheme: APP_SCHEME,
+    devServerUrl: DEV_SERVER_URL,
   });
+  installAppSessionPermissions(session.defaultSession, { trustedOrigin });
   try {
     const profiles = await profileCatalog.list();
     await pruneOrphanedBrowserProfilePartitions(
@@ -1230,6 +1221,9 @@ async function bootstrap(): Promise<void> {
   registerDialogHandlers();
   registerNotificationHandlers();
   ipcMain.handle("paseo:opener:openUrl", (_event, value: unknown) => externalUrlOpener.open(value));
+  const localPath = createLocalPathHandler(shell, resolveDesktopDaemonStatus, trustedOrigin);
+  ipcMain.handle("paseo:opener:openLocalPath", localPath("open"));
+  ipcMain.handle("paseo:opener:revealLocalPath", localPath("reveal"));
   registerEditorTargetHandlers();
   registerBrowserAutomationIpc();
   browserProxy.registerIpc();

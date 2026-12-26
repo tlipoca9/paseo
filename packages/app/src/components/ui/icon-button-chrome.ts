@@ -81,12 +81,13 @@ export function iconButtonChromeStyle({
   round = false,
   style,
 }: IconButtonChromeOptions): StyleProp<ViewStyle> {
-  const highlighted = state?.active || state?.hovered || state?.pressed || state?.open;
   return [
     resolveIconButtonFrame(size, compact),
     round ? styles.round : null,
     style,
-    highlighted ? styles.highlighted : null,
+    state?.hovered ? styles.hovered : null,
+    state?.active || state?.open ? styles.selected : null,
+    state?.pressed ? styles.pressed : null,
     disabled ? styles.disabled : null,
   ];
 }
@@ -164,10 +165,17 @@ const styles = StyleSheet.create((theme) => ({
   round: {
     borderRadius: theme.borderRadius.full,
   },
-  highlighted: {
-    backgroundColor: theme.colors.interactionHighlight,
+  hovered: {
+    backgroundColor: theme.colors.surfaceHover,
+  },
+  selected: {
+    backgroundColor: theme.colors.surfaceSelected,
+  },
+  pressed: {
+    backgroundColor: theme.colors.surfaceActive,
   },
   disabled: {
-    opacity: theme.opacity[50],
+    backgroundColor: theme.colors.surfaceDisabled,
+    borderColor: theme.colors.borderDisabled,
   },
 }));

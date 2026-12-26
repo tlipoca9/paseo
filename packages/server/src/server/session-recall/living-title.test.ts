@@ -12,7 +12,6 @@ import {
   LivingTitleService,
   type LivingTitleDecision,
 } from "./living-title.js";
-import { createSqliteMemoryLedgerReader } from "./memory-ledger-reader.js";
 import { SessionRecallIndex } from "./session-recall-index.js";
 import { sessionRecallSchema } from "./session-recall-schema.js";
 
@@ -111,11 +110,9 @@ describe("LivingTitleService", () => {
     openDbs.push(db);
     const timeline = createStoredAgentTimeline(db);
     const storage = new AgentStorage(path.join(dir, "agents"), logger);
-    const memoryLedgerReader = createSqliteMemoryLedgerReader({ paseoHome: dir });
     const recallIndex = new SessionRecallIndex({
       database: db,
       timeline,
-      memoryLedgerReader,
       logger,
       debounceMs: 10,
     });
@@ -147,6 +144,7 @@ describe("LivingTitleService", () => {
 
     const service = new LivingTitleService({
       agentManager: agentManager as never,
+      providerSnapshotManager: { listProviders: async () => [] },
       agentStorage: storage,
       timeline,
       sessionRecallIndex: recallIndex,

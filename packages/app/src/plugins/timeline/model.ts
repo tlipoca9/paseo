@@ -71,34 +71,48 @@ function parseTransformResult(value: unknown): PluginTimelineTransformResult {
   return { items: items as PluginTimelineItem[] };
 }
 
+function orderTransformers(plugins: readonly InstalledPlugin[]) {
+  return plugins
+    .flatMap(({ id, timelineTransformers }) =>
+      timelineTransformers.map((transformer) => ({ id, transformer })),
+    )
+    .sort(
+      (a, b) =>
+        (b.transformer.priority ?? 0) - (a.transformer.priority ?? 0) || a.id.localeCompare(b.id),
+    );
+}
+
+// The registry publishes a fresh snapshot when registrations change. Sort once per snapshot.
+const ordered = new WeakMap<readonly InstalledPlugin[], ReturnType<typeof orderTransformers>>();
+
 export function transformTimelineItem(
   input: TimelineItemTransformInput & { plugins: readonly InstalledPlugin[] },
 ): InstalledPluginTimelineItem[] | undefined {
-  for (const plugin of input.plugins) {
-    for (const transformer of plugin.timelineTransformers) {
-      if (transformer.query.itemType !== input.item.type) continue;
-      try {
-        const transform = transformer.transform as (input: {
-          item: AgentTimelineItem;
-          phase: "streaming" | "complete";
-        }) => PluginTimelineTransformResult | undefined;
-        const output = transform({ item: input.item, phase: input.phase });
-        if (output === undefined) continue;
-        const parsed = parseTransformResult(output);
-        return parsed.items.map((transformedItem, index) => ({
-          type: "plugin",
-          id: transformedItem.id ?? `${input.sourceId}/${index}`,
-          kind: transformedItem.kind,
-          version: transformedItem.version,
-          data: JSON.parse(JSON.stringify(transformedItem.data)) as PluginTimelineData,
-          pluginId: plugin.id,
-        }));
-      } catch (error) {
-        console.warn(
-          `[Plugins] Timeline transformer failed: ${plugin.id}/${transformer.id}`,
-          error,
-        );
-      }
+  let transformers = ordered.get(input.plugins);
+  if (!transformers) {
+    transformers = orderTransformers(input.plugins);
+    ordered.set(input.plugins, transformers);
+  }
+  for (const { id: pluginId, transformer } of transformers) {
+    if (transformer.query.itemType !== input.item.type) continue;
+    try {
+      const transform = transformer.transform as (input: {
+        item: AgentTimelineItem;
+        phase: "streaming" | "complete";
+      }) => PluginTimelineTransformResult | undefined;
+      const output = transform({ item: input.item, phase: input.phase });
+      if (output === undefined) continue;
+      const parsed = parseTransformResult(output);
+      return parsed.items.map((transformedItem, index) => ({
+        type: "plugin",
+        id: transformedItem.id ?? `${input.sourceId}/${index}`,
+        kind: transformedItem.kind,
+        version: transformedItem.version,
+        data: JSON.parse(JSON.stringify(transformedItem.data)) as PluginTimelineData,
+        pluginId,
+      }));
+    } catch (error) {
+      console.warn(`[Plugins] Timeline transformer failed: ${pluginId}/${transformer.id}`, error);
     }
   }
   return undefined;

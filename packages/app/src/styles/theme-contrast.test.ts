@@ -244,3 +244,62 @@ describe("built-in themes", () => {
     },
   );
 });
+
+describe.each(themes.filter(({ name }) => !name.startsWith("plugin ")))(
+  "$name control contrast",
+  ({ name, theme: { colors } }) => {
+    it("keeps body and secondary text readable on primary surfaces", () => {
+      const surfaces = [colors.surface0, colors.surface1];
+      if (name === "lumenTwilight") {
+        surfaces.push(colors.surface2, colors.surfaceSidebar, colors.surfaceCode);
+      }
+      for (const surface of surfaces) {
+        for (const ink of [colors.foreground, colors.foregroundMuted]) {
+          expect(contrastRatio(ink, surface), `${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    });
+
+    it("keeps solid button labels readable across interaction states", () => {
+      for (const fill of [colors.accent, colors.accentHover, colors.accentActive]) {
+        expect(contrastRatio(colors.accentForeground, fill), fill).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const fill of [colors.destructive, colors.destructiveHover]) {
+        expect(contrastRatio(colors.destructiveForeground, fill), fill).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    it.each(["Success", "Warning", "Danger", "Info"] as const)(
+      "checks the composited %s badge on surface2",
+      (tone) => {
+        const tint = colors[`status${tone}Tint`];
+        expect(tint).toMatch(/^#[\da-f]{8}$/i);
+        const background = mixHexColors(
+          colors.surface2,
+          tint.slice(0, 7),
+          parseInt(tint.slice(7), 16) / 255,
+        );
+        expect(contrastRatio(colors[`status${tone}`], background)).toBeGreaterThanOrEqual(3);
+      },
+    );
+
+    it.each(["Success", "Warning", "Danger", "Running"] as const)(
+      "keeps the 6pt %s dot visible on sidebar and raised surfaces",
+      (tone) => {
+        for (const surface of [colors.surfaceSidebar, colors.surface1]) {
+          expect(contrastRatio(colors[`statusDot${tone}`], surface)).toBeGreaterThanOrEqual(3);
+        }
+      },
+    );
+
+    it("keeps disabled controls readable and quieter than enabled controls", () => {
+      const { surfaceDisabled, foregroundDisabled, borderDisabled } = colors;
+      expect(contrastRatio(foregroundDisabled, surfaceDisabled)).toBeGreaterThanOrEqual(3);
+      expect(contrastRatio(foregroundDisabled, colors.foreground)).toBeGreaterThanOrEqual(1.5);
+      expect(contrastRatio(foregroundDisabled, surfaceDisabled)).toBeLessThan(
+        contrastRatio(colors.foregroundMuted, surfaceDisabled),
+      );
+      expect(contrastRatio(borderDisabled, surfaceDisabled)).toBeGreaterThan(1.05);
+    });
+  },
+);

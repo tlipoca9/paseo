@@ -5,6 +5,7 @@
   "license": "Apache-2.0",
   "files": [
     "dist",
+    "src/client/css-modules.d.ts",
     "!dist/**/*.map"
   ],
   "type": "module",

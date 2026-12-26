@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import { createPluginWorker, type PluginWorkerChannel } from "./plugin-process.js";
-import type { PluginProcessMessage, PluginProcessRequest } from "./plugin-process-protocol.js";
+import type { PluginProcessRequest } from "./plugin-process-protocol.js";
 
 export class InternalPluginChild extends EventEmitter {
   connected = true;
@@ -16,11 +16,11 @@ export class InternalPluginChild extends EventEmitter {
   constructor(contribute: PluginServerContribution) {
     super();
     const channel: PluginWorkerChannel = {
-      send: (message: PluginProcessMessage, callback?: () => void) => {
+      send: (message, callback) => {
         const copy = structuredClone(message);
         queueMicrotask(() => {
           if (this.connected) this.emit("message", copy);
-          callback?.();
+          callback?.(this.connected ? null : new Error("Plugin child is disconnected"));
         });
       },
       onMessage: (handler) => {

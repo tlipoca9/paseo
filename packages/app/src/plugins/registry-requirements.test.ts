@@ -42,6 +42,8 @@ function registry(version: string) {
         workspaceLayout: () => {
           throw new Error("Layouts are not used here");
         },
+        openLocalPath: async () => false,
+        revealLocalPath: async () => false,
         openPanel() {},
         addComposerPill: () => ({ update() {}, remove() {} }),
         addHeaderButton: () => ({ update() {}, remove() {} }),

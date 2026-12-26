@@ -9,8 +9,31 @@ import type { PluginNotifications } from "./notifications.js";
 import type { TunnelProviderRegistration } from "./tunnel.js";
 import type { WorktreeManagerRegistration } from "./worktree.js";
 
+export interface PluginSessionSearchInput {
+  query?: string;
+  workspaceId?: string;
+  workspaceIds?: string[];
+  limit?: number;
+}
+
+export interface PluginSessionSearchHit {
+  agentId: string;
+  workspaceId: string | null;
+  recap: string | null;
+  snippet: string | null;
+  matchSource: "title" | "timeline" | "recap" | "recent";
+  updatedAt: string;
+}
+
+export interface PluginServerPaseoApi extends PaseoApi {
+  readonly sessions: {
+    /** An empty query lists recent recaps. Workspace filters intersect. */
+    search(input: PluginSessionSearchInput): Promise<PluginSessionSearchHit[]>;
+  };
+}
+
 export interface PluginHandlerContext {
-  paseo: PaseoApi;
+  paseo: PluginServerPaseoApi;
 }
 
 /** What a subscription handler receives beside its input. */

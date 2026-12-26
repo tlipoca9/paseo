@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { WeWorkMessageComposerAttachment } from "@/attachments/types";
+import type { WeWorkMessageComposerAttachment, UserComposerAttachment } from "@/attachments/types";
 import type { DesktopHostBridge, ResolvedWeWorkPaste, WeWorkClipboardData } from "@/desktop/host";
 import { openComposerAttachment } from "@/composer/actions";
 import { splitComposerAttachmentsForSubmit } from "@/composer/attachments/submit";
-import {
-  extractInternalLinksFromClipboard,
-  handleWeWorkClipboardPaste,
-} from "@/composer/pasted-text.web";
+import { pasteLinkedClipboardText } from "@/composer/pasted-text.web";
+import { submitAgentInput } from "@/composer/submit";
 import { isUserComposerAttachment } from "@/stores/draft-store/state";
 
 function setDesktopBridge(bridge: DesktopHostBridge | undefined): void {
@@ -17,11 +15,29 @@ function setDesktopBridge(bridge: DesktopHostBridge | undefined): void {
   });
 }
 
-function makeClipboard(plainText: string): Pick<DataTransfer, "getData"> {
+function editor() {
+  let cards: UserComposerAttachment[] = [];
   return {
-    getData: (type: string) => (type === "text/plain" ? plainText : ""),
+    get cards() {
+      return cards;
+    },
+    removeAll() {
+      cards = [];
+    },
+    paste(plain: string, disposed = () => false) {
+      const clipboard = { getData: (type: string) => (type === "text/plain" ? plain : "") };
+      return pasteLinkedClipboardText(
+        documentStub,
+        clipboard,
+        (update) => {
+          cards = update(cards);
+        },
+        disposed,
+      );
+    },
   };
 }
+const documentStub = {} as HTMLElement;
 
 describe("WeWork Smart Paste attachment card", () => {
   afterEach(() => {
@@ -50,22 +66,18 @@ describe("WeWork Smart Paste attachment card", () => {
       },
     });
 
-    const added: WeWorkMessageComposerAttachment[] = [];
-    const updated: Array<{ id: string; update: ResolvedWeWorkPaste }> = [];
-
-    const handled = handleWeWorkClipboardPaste(makeClipboard("今晚 8 点发布 v0.18"), {
-      onAddAttachment: (att) => added.push(att),
-      onUpdateAttachment: (id, update) => updated.push({ id, update }),
-    });
-
+    const input = editor();
+    const handled = input.paste("今晚 8 点发布 v0.18");
+    const added = input.cards.find((card) => card.kind === "wework_message");
+    expect(added?.id).toMatch(/^wework_/);
     expect(handled).toBe(true);
-    expect(added).toHaveLength(1);
-    expect(added[0]).toMatchObject({
+    expect(input.cards).toHaveLength(1);
+    expect(input.cards[0]).toMatchObject({
       kind: "wework_message",
       title: "今晚 8 点发布 v0.18",
       subtitle: "R:1970325000123456 · 2024-11-25 16:00",
     });
-    expect(updated).toHaveLength(0);
+    expect(input.cards[0]).not.toHaveProperty("messages");
 
     resolvePending!({
       title: "今晚 8 点发布 v0.18",
@@ -75,15 +87,15 @@ describe("WeWork Smart Paste attachment card", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(updated).toHaveLength(1);
-    expect(updated[0]).toEqual({
-      id: added[0]!.id,
-      update: {
+    expect(input.cards).toEqual([
+      {
+        id: added?.id,
+        kind: "wework_message",
         title: "今晚 8 点发布 v0.18",
         subtitle: "发布群 · 张三 · 2024-11-25 16:00",
         text: "> 今晚 8 点发布 v0.18\n\n- conversation: 发布群, ref: wxwork-message:1",
       },
-    });
+    ]);
   });
 
   it("lets partial WeWork selection paste cleanly and attaches a card only if background wxwork resolves", async () => {
@@ -98,46 +110,159 @@ describe("WeWork Smart Paste attachment card", () => {
       },
     });
 
-    const added: WeWorkMessageComposerAttachment[] = [];
-    const handled = handleWeWorkClipboardPaste(makeClipboard("部分选中的报错日志"), {
-      onAddAttachment: (att) => added.push(att),
-      onUpdateAttachment: () => {},
-    });
-
+    const input = editor();
+    const handled = input.paste("部分选中的报错日志");
     // Returns false so normal plain-text paste runs without inline bracketed text.
     expect(handled).toBe(false);
-    expect(added).toHaveLength(0);
+    expect(input.cards).toHaveLength(0);
 
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(added).toHaveLength(1);
-    expect(added[0]).toMatchObject({
+    expect(input.cards).toHaveLength(1);
+    expect(input.cards[0]).toMatchObject({
       kind: "wework_message",
       title: "刚才出现部分选中的报错日志",
       subtitle: "告警群 · 李四 · 2026-11-26 10:30",
     });
   });
 
-  it("does nothing on partial selection when wxwork enrichment returns null or rejects", async () => {
+  it.each(["null", "rejection"])("keeps plain text on partial resolution %s", async (failure) => {
     setDesktopBridge({
       clipboard: {
         readWeWorkData: () => ({ kind: "partial", plainText: "普通片段" }),
-        resolveWeWorkPaste: async () => null,
+        resolveWeWorkPaste: async () => {
+          if (failure === "rejection") throw Error("offline");
+          return null;
+        },
       },
     });
 
-    const added: WeWorkMessageComposerAttachment[] = [];
+    const input = editor();
+    expect(input.paste("普通片段")).toBe(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(input.cards).toHaveLength(0);
+  });
+
+  it("never restores removed cards or attaches a resolved selection after disposal", async () => {
+    const input = editor();
+    const card = { title: "预览", subtitle: "群", text: "正文" };
+    setDesktopBridge({
+      clipboard: {
+        readWeWorkData: () => ({
+          ...card,
+          kind: "messages",
+          plainText: "正文",
+          messages: [{ conversationId: "R:7" }],
+        }),
+        resolveWeWorkPaste: async () => card,
+      },
+    });
+    expect(input.paste("正文")).toBe(true);
+    input.removeAll();
+    const empty = input.cards;
+    await Promise.resolve();
+    expect(input.cards).toBe(empty);
+    setDesktopBridge({
+      clipboard: {
+        readWeWorkData: () => ({ kind: "partial", plainText: "正文" }),
+        resolveWeWorkPaste: async () => card,
+      },
+    });
+    expect(input.paste("正文", () => true)).toBe(false);
+    await Promise.resolve();
+    expect(input.cards).toEqual([]);
+  });
+
+  it("drops late partial WeWork enrichment once the draft has been submitted", async () => {
+    let resolvePending: ((value: ResolvedWeWorkPaste | null) => void) | null = null;
+    setDesktopBridge({
+      clipboard: {
+        readWeWorkData: () => ({ kind: "partial", plainText: "部分报错日志" }),
+        resolveWeWorkPaste: () =>
+          new Promise<ResolvedWeWorkPaste | null>((resolve) => {
+            resolvePending = resolve;
+          }),
+      },
+    });
+
+    let epoch = 0;
+    let draftText = "部分报错日志";
+    let cards: UserComposerAttachment[] = [];
+    const pasteEpoch = epoch;
+    const clipboard = { getData: (type: string) => (type === "text/plain" ? draftText : "") };
     expect(
-      handleWeWorkClipboardPaste(makeClipboard("普通片段"), {
-        onAddAttachment: (att) => added.push(att),
-        onUpdateAttachment: () => {},
-      }),
+      pasteLinkedClipboardText(
+        documentStub,
+        clipboard,
+        (update) => {
+          cards = update(cards);
+        },
+        () => epoch !== pasteEpoch,
+      ),
     ).toBe(false);
 
+    // Submit clears the draft before wxwork enrichment returns.
+    const result = await submitAgentInput({
+      message: draftText,
+      attachments: cards,
+      isAgentRunning: false,
+      canSubmit: true,
+      queueMessage: async () => {},
+      submitMessage: async () => {},
+      clearDraft: () => {
+        epoch += 1;
+      },
+      setUserInput: (next) => {
+        if (next === "") epoch += 1;
+        draftText = next;
+      },
+      setAttachments: (next) => {
+        cards = next;
+      },
+      getDraftRevision: () => epoch,
+      setSendError: () => {},
+      setIsProcessing: () => {},
+    });
+    expect(result).toBe("submitted");
+    expect(cards).toEqual([]);
+
+    resolvePending!({
+      title: "迟到的企微卡片",
+      subtitle: "告警群 · 张三",
+      text: "> 迟到的企微卡片",
+    });
     await Promise.resolve();
     await Promise.resolve();
-    expect(added).toHaveLength(0);
+    expect(cards).toEqual([]);
+  });
+
+  it("prioritizes an exact session and replaces the same reference in mixed text", () => {
+    const input = editor();
+    const readWeWorkData = vi.fn(() => null);
+    setDesktopBridge({ clipboard: { readWeWorkData } });
+    expect(input.paste("[Paseo 会话引用] 旧标题 (agentId: abc)")).toBe(true);
+    expect(readWeWorkData).not.toHaveBeenCalled();
+    const ref = "[Paseo 会话引用] 新标题 (agentId: abc)";
+    expect(input.paste(`看下\n${ref}\nhttps://iwiki.woa.com/p/1`)).toBe(false);
+    expect(input.cards).toMatchObject([
+      { kind: "session_ref", title: "新标题", text: ref },
+      { kind: "internal_link", title: "iWiki 文档 #1" },
+    ]);
+    expect(splitComposerAttachmentsForSubmit(input.cards).attachments[0]).toMatchObject({
+      type: "text",
+      title: "新标题",
+      text: ref,
+      externalResource: {
+        provider: "paseo",
+        providerLabel: "Paseo 会话",
+        resourceType: "session",
+        id: "session_ref:abc",
+        identifier: "agent abc",
+        url: "",
+      },
+    });
   });
 
   it("validates draft persistence, opens preview callback, and submits as a text AgentAttachment with externalResource", () => {
@@ -151,15 +276,15 @@ describe("WeWork Smart Paste attachment card", () => {
 
     expect(isUserComposerAttachment(attachment)).toBe(true);
 
-    const openWeWorkAttachment = vi.fn();
+    const openPasteCard = vi.fn();
     openComposerAttachment({
       attachment,
       setLightboxMetadata: vi.fn(),
       openWorkspaceAttachment: vi.fn(() => false),
       openExternalUrl: vi.fn(),
-      openWeWorkAttachment,
+      openPasteCard,
     });
-    expect(openWeWorkAttachment).toHaveBeenCalledWith(attachment);
+    expect(openPasteCard).toHaveBeenCalledWith(attachment);
 
     const submitted = splitComposerAttachmentsForSubmit([attachment]);
     expect(submitted.images).toEqual([]);
@@ -183,10 +308,13 @@ describe("WeWork Smart Paste attachment card", () => {
   });
 
   it("extracts internal dev link cards from clipboard text without mutating pasted text and submits via externalResource", () => {
-    const clipboard = makeClipboard(
-      "麻烦看下 MR https://git.woa.com/org/sandstorm/-/merge_requests/88 和文档 https://iwiki.woa.com/p/40123456。",
-    );
-    const links = extractInternalLinksFromClipboard(clipboard);
+    const input = editor();
+    expect(
+      input.paste(
+        "麻烦看下 MR https://git.woa.com/org/sandstorm/-/merge_requests/88 和文档 https://iwiki.woa.com/p/40123456。",
+      ),
+    ).toBe(false);
+    const links = input.cards;
     expect(links).toHaveLength(2);
     expect(links[0]).toMatchObject({
       kind: "internal_link",

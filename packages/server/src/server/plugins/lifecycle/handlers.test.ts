@@ -8,9 +8,10 @@ import {
   PluginHookHandlers,
 } from "./index.js";
 
-const paseo = createPaseoApi(
-  new DaemonClient({ url: "ws://127.0.0.1:1/ws", clientId: "lifecycle-unit" }),
-);
+const paseo = {
+  ...createPaseoApi(new DaemonClient({ url: "ws://127.0.0.1:1/ws", clientId: "lifecycle-unit" })),
+  sessions: { search: async () => [] },
+};
 
 test("removing an old registration twice preserves a newer registration for the same hook", async () => {
   const hooks = new PluginHookHandlers(() => {});

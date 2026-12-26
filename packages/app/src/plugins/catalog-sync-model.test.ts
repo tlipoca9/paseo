@@ -175,6 +175,8 @@ function harness() {
         workspaceLayout: () => {
           throw new Error("Layouts are not used here");
         },
+        openLocalPath: async () => false,
+        revealLocalPath: async () => false,
         openPanel() {},
         addComposerPill: () => ({ update() {}, remove() {} }),
         addHeaderButton: () => ({ update() {}, remove() {} }),
@@ -729,6 +731,8 @@ function approvalHarness(initial?: Record<string, Record<string, "approved" | "d
         workspaceLayout: () => {
           throw new Error("Layouts are not used here");
         },
+        openLocalPath: async () => false,
+        revealLocalPath: async () => false,
         openPanel() {},
         addComposerPill: () => ({ update() {}, remove() {} }),
         addHeaderButton: () => ({ update() {}, remove() {} }),

@@ -32,11 +32,14 @@ export type LeftSidebarPresentation = "overlay" | "dock" | "hidden" | "suspended
 /** The panels app chrome presents, which decide the mobile panel targets that can stay selected. */
 export interface PanelLayout extends PanelLayoutInput {
   leftSidebar: LeftSidebarPresentation;
+  /** True when the desktop icon rail owns the left edge and the full list opens as an overlay. */
+  overlayLeftSidebar?: boolean;
 }
 
 export interface PanelCoreState {
   mobilePanel: MobilePanelSelection;
   desktop: DesktopSidebarState;
+  layout?: PanelLayout;
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -55,7 +58,9 @@ export function clampTreeRailWidth(width: number): number {
 }
 
 export function selectIsAgentListOpen(state: PanelCoreState, input: PanelLayoutInput): boolean {
-  return input.isCompact ? state.mobilePanel.target === "agent-list" : state.desktop.agentListOpen;
+  return input.isCompact || state.layout?.overlayLeftSidebar === true
+    ? state.mobilePanel.target === "agent-list"
+    : state.desktop.agentListOpen;
 }
 
 /**

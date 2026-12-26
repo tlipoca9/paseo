@@ -142,7 +142,12 @@ import { installWebScrollbarStyles } from "@/styles/install-web-scrollbar-styles
 import { installRenderBudgetRuntime } from "@/render-budget/runtime";
 import type { HostProfile } from "@/types/host-connection";
 import {
+  DesktopIconRail,
+  DESKTOP_ICON_RAIL_WIDTH,
+} from "@/components/sidebar/desktop-icon-rail";
+import {
   useHasWindowChromeObstruction,
+  WindowChromeInsetOffset,
   WindowChromeProvider,
   WindowChromeRegion,
   WindowChromeSafeArea,
@@ -494,7 +499,14 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
   const isWorkspaceFocusModeEnabled = isWorkspaceRoute && isFocusModeEnabled;
   const chromeEnabled = chromeEnabledOverride ?? daemons.length > 0;
   const hasMountedDesktopSidebar = useLatchedBoolean(chromeEnabled);
-  const toggleAgentList = isCompactLayout ? toggleMobileAgentList : toggleDesktopAgentList;
+  const showDesktopIconRail =
+    chromeEnabled &&
+    !isCompactLayout &&
+    !isWorkspaceFocusModeEnabled &&
+    settings.desktopSidebarMode === "rail" &&
+    divisionLayout === null;
+  const toggleAgentList =
+    isCompactLayout || showDesktopIconRail ? toggleMobileAgentList : toggleDesktopAgentList;
   const toggleDesktopSidebars = useCallback(() => {
     // The focused workspace owns its layout key, its checkout, and therefore the
     // only correct answer to "is the explorer open". Let it decide when there is
@@ -541,7 +553,7 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
     chromeEnabled,
     isCompactLayout,
     isMounted: desktopSidebarMounted,
-    isOpen: isDesktopAgentListOpen,
+    isOpen: showDesktopIconRail ? false : isDesktopAgentListOpen,
     divisionLayout,
     canShare: canDesktopAppSidebarShare({
       contentMinimumWidth: appContentMinimumWidth,
@@ -562,8 +574,12 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
   const applyPanelLayout = usePanelStore((state) => state.applyPanelLayout);
   // Publishes the layout to the store, which owns the panel targets each layout allows.
   useLayoutEffect(() => {
-    applyPanelLayout({ isCompact: isCompactLayout, leftSidebar: sidebarPresentation });
-  }, [applyPanelLayout, isCompactLayout, sidebarPresentation]);
+    applyPanelLayout({
+      isCompact: isCompactLayout,
+      leftSidebar: sidebarPresentation,
+      overlayLeftSidebar: showDesktopIconRail,
+    });
+  }, [applyPanelLayout, isCompactLayout, showDesktopIconRail, sidebarPresentation]);
   const hasTopLeftWindowControls = useHasWindowChromeObstruction("top-left");
   const appChromeLayout = resolveDesktopAppChromeLayout({
     desktopSidebarRendered: desktopSidebarVisible,
@@ -581,6 +597,15 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
   if (isWeb) {
     themedSidebarChrome = <AppearanceStyleBoundary>{sidebarChrome}</AppearanceStyleBoundary>;
   }
+  const desktopIconRail = showDesktopIconRail ? (
+    isWeb ? (
+      <AppearanceStyleBoundary>
+        <DesktopIconRail />
+      </AppearanceStyleBoundary>
+    ) : (
+      <DesktopIconRail />
+    )
+  ) : null;
   const workspaceChrome = (
     <WindowLayoutSurface compact={isCompactLayout} style={rowStyle}>
       <WorkspaceLayoutModePublisher />
@@ -589,17 +614,20 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
           {themedSidebarChrome}
         </WindowChromeRegion>
       ) : null}
+      {desktopIconRail}
       <WindowLayoutDivisionGap
         layout={divisionLayout}
         sidebarVisible={desktopSidebarVisible}
         compact={isCompactLayout}
       />
       <WorkspaceExplorerOpenGesture enabled={chromeEnabled && isCompactLayout}>
-        <WindowChromeRegion
-          corners={isCompactLayout && chromeEnabled ? "both" : appChromeLayout.contentCorners}
-        >
-          <View style={flexStyle}>{children}</View>
-        </WindowChromeRegion>
+        <WindowChromeInsetOffset left={showDesktopIconRail ? DESKTOP_ICON_RAIL_WIDTH : 0}>
+          <WindowChromeRegion
+            corners={isCompactLayout && chromeEnabled ? "both" : appChromeLayout.contentCorners}
+          >
+            <View style={flexStyle}>{children}</View>
+          </WindowChromeRegion>
+        </WindowChromeInsetOffset>
       </WorkspaceExplorerOpenGesture>
     </WindowLayoutSurface>
   );

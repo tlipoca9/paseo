@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSessionRefPaste } from "./session-ref-paste";
+import { parseSessionRefPaste } from "./smart-paste";
 
 describe("parseSessionRefPaste", () => {
   it("parses a workspace session reference with multiple agents as exact match", () => {

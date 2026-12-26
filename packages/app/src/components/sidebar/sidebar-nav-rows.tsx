@@ -6,6 +6,7 @@ import { View, type StyleProp, type ViewStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
 import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
+import { returnToWorkspaceOrBack } from "@/navigation/return-to-workspace";
 import { PluginSidebarItem } from "@/plugins/sidebar-items";
 import { canCreateWorktreeForProjectKind } from "@/projects/host-projects";
 import { useHostFeature } from "@/runtime/host-features";
@@ -133,17 +134,22 @@ const SidebarNewWorkspaceRow = memo(function SidebarNewWorkspaceRow({
 function SidebarHistoryRow({ onBeforeNavigate }: SidebarNavRowProps) {
   const { t } = useTranslation();
   const pathname = usePathname();
+  const isActive = pathname.includes("/sessions");
   const handlePress = useCallback(() => {
     onBeforeNavigate?.();
+    if (isActive) {
+      returnToWorkspaceOrBack();
+      return;
+    }
     router.push(buildSessionsRoute());
-  }, [onBeforeNavigate]);
+  }, [isActive, onBeforeNavigate]);
 
   return (
     <SidebarHeaderRow
       icon={History}
       label={t(builtinSidebarNavLabelKey("history"))}
       onPress={handlePress}
-      isActive={pathname.includes("/sessions")}
+      isActive={isActive}
       testID="sidebar-sessions"
       variant="compact"
     />
@@ -173,17 +179,22 @@ function SidebarSearchRow() {
 function SidebarSchedulesRow({ onBeforeNavigate }: SidebarNavRowProps) {
   const { t } = useTranslation();
   const pathname = usePathname();
+  const isActive = pathname.includes("/schedules");
   const handlePress = useCallback(() => {
     onBeforeNavigate?.();
+    if (isActive) {
+      returnToWorkspaceOrBack();
+      return;
+    }
     router.push(buildSchedulesRoute());
-  }, [onBeforeNavigate]);
+  }, [isActive, onBeforeNavigate]);
 
   return (
     <SidebarHeaderRow
       icon={CalendarClock}
       label={t(builtinSidebarNavLabelKey("schedules"))}
       onPress={handlePress}
-      isActive={pathname.includes("/schedules")}
+      isActive={isActive}
       testID="sidebar-schedules"
       variant="compact"
     />

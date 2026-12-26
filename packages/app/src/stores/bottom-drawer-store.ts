@@ -1,22 +1,17 @@
 import { create } from "zustand";
+import { combine } from "zustand/middleware";
 
 export const DEFAULT_BOTTOM_DRAWER_HEIGHT = 320;
 export const MIN_BOTTOM_DRAWER_HEIGHT = 220;
 export const MAX_BOTTOM_DRAWER_HEIGHT = 680;
 export const TERMINAL_DRAWER_TAB_ID = "terminal";
 
-export interface WorkspaceBottomDrawerState {
-  open: boolean;
-  activeTabId: string | null;
-  claimedTerminalIds: readonly string[];
-  activeTerminalId: string | null;
-}
-
-export const CLOSED_BOTTOM_DRAWER_STATE: WorkspaceBottomDrawerState = {
+export type WorkspaceBottomDrawerState = typeof CLOSED_BOTTOM_DRAWER_STATE;
+export const CLOSED_BOTTOM_DRAWER_STATE = {
   open: false,
-  activeTabId: TERMINAL_DRAWER_TAB_ID,
-  claimedTerminalIds: [],
-  activeTerminalId: null,
+  activeTabId: TERMINAL_DRAWER_TAB_ID as string | null,
+  claimedTerminalIds: [] as readonly string[],
+  activeTerminalId: null as string | null,
 };
 
 export function pluginDrawerTabId(pluginId: string, panelId: string): string {
@@ -31,183 +26,71 @@ export function normalizeDrawerTabId(pluginId: string, panelId: string): string 
   return pluginDrawerTabId(pluginId, trimmed);
 }
 
-export function clampBottomDrawerHeight(height: number, maxContainerHeight?: number): number {
-  const dynamicMax =
-    typeof maxContainerHeight === "number" && Number.isFinite(maxContainerHeight) && maxContainerHeight > 0
-      ? Math.max(MIN_BOTTOM_DRAWER_HEIGHT, Math.min(MAX_BOTTOM_DRAWER_HEIGHT, Math.round(maxContainerHeight * 0.65)))
-      : MAX_BOTTOM_DRAWER_HEIGHT;
+export function clampBottomDrawerHeight(height: number, container = 0) {
   if (!Number.isFinite(height)) return DEFAULT_BOTTOM_DRAWER_HEIGHT;
-  return Math.max(MIN_BOTTOM_DRAWER_HEIGHT, Math.min(dynamicMax, Math.round(height)));
+  const max = container > 0 ? Math.round(container * 0.65) : MAX_BOTTOM_DRAWER_HEIGHT;
+  return Math.max(
+    MIN_BOTTOM_DRAWER_HEIGHT,
+    Math.min(Math.round(height), MAX_BOTTOM_DRAWER_HEIGHT, max),
+  );
 }
 
-interface BottomDrawerStoreState {
-  byWorkspace: Record<string, WorkspaceBottomDrawerState>;
-  height: number;
-  open: (workspaceKey: string, tabId?: string) => void;
-  close: (workspaceKey: string) => void;
-  toggle: (workspaceKey: string, tabId?: string) => void;
-  setActiveTab: (workspaceKey: string, tabId: string) => void;
-  claimTerminal: (workspaceKey: string, terminalId: string) => void;
-  releaseTerminal: (workspaceKey: string, terminalId: string) => void;
-  setActiveTerminal: (workspaceKey: string, terminalId: string | null) => void;
-  setHeight: (height: number, maxContainerHeight?: number) => void;
-  resetWorkspace: (workspaceKey: string) => void;
-}
-
-export const useBottomDrawerStore = create<BottomDrawerStoreState>((set) => ({
-  byWorkspace: {},
-  height: DEFAULT_BOTTOM_DRAWER_HEIGHT,
-
-  open(workspaceKey, tabId) {
-    if (!workspaceKey) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey] ?? CLOSED_BOTTOM_DRAWER_STATE;
-      const nextActiveTabId = tabId ?? current.activeTabId ?? TERMINAL_DRAWER_TAB_ID;
-      if (current.open && current.activeTabId === nextActiveTabId) {
-        return state;
-      }
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: { ...current, open: true, activeTabId: nextActiveTabId },
-        },
-      };
-    });
-  },
-
-  close(workspaceKey) {
-    if (!workspaceKey) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey];
-      if (!current || !current.open) return state;
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: { ...current, open: false },
-        },
-      };
-    });
-  },
-
-  toggle(workspaceKey, tabId) {
-    if (!workspaceKey) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey] ?? CLOSED_BOTTOM_DRAWER_STATE;
-      if (current.open) {
-        if (tabId && current.activeTabId !== tabId) {
-          return {
-            byWorkspace: {
-              ...state.byWorkspace,
-              [workspaceKey]: { ...current, open: true, activeTabId: tabId },
-            },
-          };
-        }
-        return {
-          byWorkspace: {
-            ...state.byWorkspace,
-            [workspaceKey]: { ...current, open: false },
-          },
-        };
-      }
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: {
-            ...current,
-            open: true,
-            activeTabId: tabId ?? current.activeTabId ?? TERMINAL_DRAWER_TAB_ID,
-          },
-        },
-      };
-    });
-  },
-
-  setActiveTab(workspaceKey, tabId) {
-    if (!workspaceKey || !tabId) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey] ?? CLOSED_BOTTOM_DRAWER_STATE;
-      if (current.activeTabId === tabId) return state;
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: { ...current, activeTabId: tabId },
-        },
-      };
-    });
-  },
-
-  claimTerminal(workspaceKey, terminalId) {
-    if (!workspaceKey || !terminalId) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey] ?? CLOSED_BOTTOM_DRAWER_STATE;
-      const claimedTerminalIds = current.claimedTerminalIds.includes(terminalId)
-        ? current.claimedTerminalIds
-        : [...current.claimedTerminalIds, terminalId];
-      if (claimedTerminalIds === current.claimedTerminalIds && current.activeTerminalId === terminalId) {
-        return state;
-      }
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: { ...current, claimedTerminalIds, activeTerminalId: terminalId },
-        },
-      };
-    });
-  },
-
-  releaseTerminal(workspaceKey, terminalId) {
-    if (!workspaceKey || !terminalId) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey];
-      if (!current) return state;
-      const nextClaimed = current.claimedTerminalIds.filter((id) => id !== terminalId);
-      const nextActive =
-        current.activeTerminalId === terminalId ? (nextClaimed.at(-1) ?? null) : current.activeTerminalId;
-      if (
-        nextClaimed.length === current.claimedTerminalIds.length &&
-        nextActive === current.activeTerminalId
-      ) {
-        return state;
-      }
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: {
-            ...current,
-            claimedTerminalIds: nextClaimed,
-            activeTerminalId: nextActive,
-          },
-        },
-      };
-    });
-  },
-
-  setActiveTerminal(workspaceKey, terminalId) {
-    if (!workspaceKey) return;
-    set((state) => {
-      const current = state.byWorkspace[workspaceKey] ?? CLOSED_BOTTOM_DRAWER_STATE;
-      if (current.activeTerminalId === terminalId) return state;
-      return {
-        byWorkspace: {
-          ...state.byWorkspace,
-          [workspaceKey]: { ...current, activeTerminalId: terminalId },
-        },
-      };
-    });
-  },
-
-  setHeight(height, maxContainerHeight) {
-    const nextHeight = clampBottomDrawerHeight(height, maxContainerHeight);
-    set((state) => (state.height === nextHeight ? state : { height: nextHeight }));
-  },
-
-  resetWorkspace(workspaceKey) {
-    if (!workspaceKey) return;
-    set((state) => {
-      if (!(workspaceKey in state.byWorkspace)) return state;
-      const next = { ...state.byWorkspace };
-      delete next[workspaceKey];
-      return { byWorkspace: next };
-    });
-  },
-}));
+type Drawer = WorkspaceBottomDrawerState;
+const initial = { byWorkspace: {} as Record<string, Drawer>, height: DEFAULT_BOTTOM_DRAWER_HEIGHT };
+export const useBottomDrawerStore = create(
+  combine(initial, (set, get) => {
+    const read = (key: string) => get().byWorkspace[key] ?? CLOSED_BOTTOM_DRAWER_STATE;
+    function update(key: string, patch: Partial<Drawer>) {
+      const current = read(key);
+      if (!key || !(Object.keys(patch) as (keyof Drawer)[]).some((k) => current[k] !== patch[k]))
+        return;
+      set({ byWorkspace: { ...get().byWorkspace, [key]: { ...current, ...patch } } });
+    }
+    function open(key: string, tab?: string) {
+      const activeTabId = tab ?? read(key).activeTabId ?? TERMINAL_DRAWER_TAB_ID;
+      update(key, { open: true, activeTabId });
+    }
+    const close = (key: string) => update(key, { open: false });
+    return {
+      open,
+      close,
+      toggle(key: string, tab?: string) {
+        const current = read(key);
+        if (current.open && (!tab || tab === current.activeTabId)) close(key);
+        else open(key, tab);
+      },
+      setActiveTab(key: string, activeTabId: string) {
+        if (activeTabId) update(key, { activeTabId });
+      },
+      setActiveTerminal(key: string, activeTerminalId: string | null) {
+        update(key, { activeTerminalId });
+      },
+      claimTerminal(key: string, id: string) {
+        if (!id) return;
+        const ids = read(key).claimedTerminalIds;
+        update(key, {
+          claimedTerminalIds: ids.includes(id) ? ids : [...ids, id],
+          activeTerminalId: id,
+        });
+      },
+      releaseTerminal(key: string, id: string) {
+        if (!id) return;
+        const { claimedTerminalIds: ids, activeTerminalId } = read(key);
+        const rest = ids.includes(id) ? ids.filter((value) => value !== id) : ids;
+        update(key, {
+          claimedTerminalIds: rest,
+          activeTerminalId: activeTerminalId === id ? (rest.at(-1) ?? null) : activeTerminalId,
+        });
+      },
+      setHeight(value: number, container?: number) {
+        const height = clampBottomDrawerHeight(value, container);
+        if (get().height !== height) set({ height });
+      },
+      resetWorkspace(key: string) {
+        if (!key || !get().byWorkspace[key]) return;
+        const { [key]: _removed, ...byWorkspace } = get().byWorkspace;
+        set({ byWorkspace });
+      },
+    };
+  }),
+);

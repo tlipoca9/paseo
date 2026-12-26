@@ -17,6 +17,7 @@ import {
 } from "@/components/sidebar/sidebar-popover";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useToast } from "@/contexts/toast-context";
+import { returnToWorkspaceOrBack } from "@/navigation/return-to-workspace";
 import { useHostRuntimeClient, useHosts } from "@/runtime/host-runtime";
 import type { Theme } from "@/styles/theme";
 import { createPluginClientStateSource } from "../client-state/source";
@@ -194,6 +195,11 @@ function SidebarItemContent({
     },
     [onBeforeNavigate, plugin, showPopover],
   );
+  const closeScreen = useCallback(() => {
+    showPopover(null);
+    onBeforeNavigate?.();
+    returnToWorkspaceOrBack({ preferredServerId: plugin.serverId });
+  }, [onBeforeNavigate, plugin.serverId, showPopover]);
   const openPopover = useCallback(
     (Content: PopoverContent) => {
       anchorToFallback(fallbackAnchorRef);
@@ -217,8 +223,8 @@ function SidebarItemContent({
     [anchorTo, item.id, item.title, offerAnchor, plugin, releaseAnchor, section],
   );
   const itemProps = useMemo<PluginSidebarItemProps>(
-    () => ({ ...hostProps, currentScreen, openScreen, openPopover }),
-    [currentScreen, hostProps, openPopover, openScreen],
+    () => ({ ...hostProps, currentScreen, openScreen, closeScreen, openPopover }),
+    [closeScreen, currentScreen, hostProps, openPopover, openScreen],
   );
   const Item = item.Component;
   const Popover = popover;

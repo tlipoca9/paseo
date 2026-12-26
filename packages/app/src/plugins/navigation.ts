@@ -29,6 +29,12 @@ export function createPluginNavigation(input: {
         buildPluginSurfaceRoute(serverId, pluginId, { kind: "surface", id: surfaceId }, params),
       );
     },
+    openWorkspace(target) {
+      navigateToWorkspace({
+        serverId: target.serverId ?? serverId,
+        workspaceId: target.workspaceId,
+      });
+    },
     openWorkspacePanel(pluginId, panelId, location) {
       if (!workspaceId) throw new Error("No active workspace");
       if (location === "drawer") {

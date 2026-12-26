@@ -1340,6 +1340,38 @@ describe("PluginCompiler ContentAddressedCompileCache integration", () => {
     return { directory: entries.directory, cacheDirectory };
   }
 
+  it("bundles CSS as text and invalidates the disk cache when only CSS changes", async () => {
+    const { directory, cacheDirectory } = await createCachedPlugin("css-text");
+    const css = path.join(directory, "client", "layout.css");
+    const entry = path.join(directory, "index.client.tsx");
+    await writeFile(
+      entry,
+      `import styles from "./client/layout.css";
+      export default client => client.addStylesheet("layout", styles);`,
+    );
+    const first = ".panel { display: grid; }";
+    await writeFile(css, first);
+    const compiler = new PluginCompiler({
+      compileCache: new ContentAddressedCompileCache({ cacheDirectory }),
+    });
+    try {
+      const cold = await compiler.compileDirectory(directory, "0.18.2");
+      expect(cold.cacheHit).toBe(false);
+      const registered: string[][] = [];
+      const exports = new Function(`return ${cold.clientBundle}`)()(() => undefined);
+      exports.default({ addStylesheet: (...args: string[]) => registered.push(args) });
+      expect(registered).toEqual([["layout", first]]);
+      expect((await compiler.compileDirectory(directory, "0.18.2")).cacheHit).toBe(true);
+      const second = ".panel { display: flex; }";
+      await writeFile(css, second);
+      const changed = await compiler.compileDirectory(directory, "0.18.2");
+      expect(changed.cacheHit).toBe(false);
+      expect(changed.clientBundle).toContain(second);
+    } finally {
+      await compiler.dispose();
+    }
+  });
+
   it("hits disk cache after restart in < 5ms with 0 worker spawns, 0 esbuild calls, and valid V8 bytecode", async () => {
     const { directory, cacheDirectory } = await createCachedPlugin("cached-demo", {
       runtime: {

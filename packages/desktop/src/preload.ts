@@ -148,6 +148,10 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
       ipcRenderer.invoke("paseo:notification:send", payload),
   },
   opener: {
+    openLocalPath: (serverId: string, path: string, cwd?: string) =>
+      ipcRenderer.invoke("paseo:opener:openLocalPath", serverId, path, cwd),
+    revealLocalPath: (serverId: string, path: string, cwd?: string) =>
+      ipcRenderer.invoke("paseo:opener:revealLocalPath", serverId, path, cwd),
     openUrl: (url: string) => ipcRenderer.invoke("paseo:opener:openUrl", url),
   },
   editor: {
@@ -173,9 +177,6 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
       ipcRenderer.sendSync("paseo:clipboard:read-wework-data", plainText) as unknown,
     resolveWeWorkPaste: (input: unknown) =>
       ipcRenderer.invoke("paseo:clipboard:resolve-wework", input) as Promise<unknown>,
-  },
-  system: {
-    getHealth: () => ipcRenderer.invoke("paseo:system:get-health") as Promise<unknown>,
   },
   menu: {
     showContextMenu: (input?: Record<string, unknown>) =>

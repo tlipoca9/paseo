@@ -29,6 +29,7 @@ import {
   FONT_SIZE,
   PLUGIN_THEME_PREFERENCE,
   THEME_OPTIONS,
+  retiredThemeReplacement,
   type ThemePreference,
 } from "@/styles/theme";
 import { DEFAULT_MOTION_FEEL, type MotionFeel } from "@/styles/motion";
@@ -85,12 +86,18 @@ const legacyContentMaxWidthSchema = clampedNumber(600, 4000);
 const contentWidthPresetSchema = z.enum(["default", "wide", "full"]);
 export type ContentWidthPreset = z.infer<typeof contentWidthPresetSchema>;
 type ContentWidth = ContentWidthPreset | number;
+export type DesktopSidebarMode = "rail" | "dock";
+export type StartupHomePreference = "board" | "last-workspace";
+export const DEFAULT_DESKTOP_SIDEBAR_MODE: DesktopSidebarMode = "rail";
+export const DEFAULT_STARTUP_HOME: StartupHomePreference = "board";
 
 export interface AppSettings {
   theme: ThemePreference;
   /** Which contributed theme `theme: "plugin"` selects. */
   pluginThemeId: string | null;
   motionFeel: MotionFeel;
+  desktopSidebarMode: DesktopSidebarMode;
+  startupHome: StartupHomePreference;
   language: AppLanguage;
   sendBehavior: SendBehavior;
   serviceUrlBehavior: ServiceUrlBehavior;
@@ -156,6 +163,8 @@ export const DEFAULT_CLIENT_SETTINGS: AppSettings = {
   theme: DEFAULT_THEME_PREFERENCE,
   pluginThemeId: null,
   motionFeel: DEFAULT_MOTION_FEEL,
+  desktopSidebarMode: DEFAULT_DESKTOP_SIDEBAR_MODE,
+  startupHome: DEFAULT_STARTUP_HOME,
   language: "system",
   sendBehavior: "steer",
   serviceUrlBehavior: "ask",
@@ -232,11 +241,24 @@ const DEFAULT_STORED_APP_SETTINGS = {
   needsWrite: false,
 } satisfies StoredAppSettingsFallback;
 
+function normalizeTheme(theme: string, pluginThemeId: string | null) {
+  const replacement = retiredThemeReplacement(
+    theme === PLUGIN_THEME_PREFERENCE ? pluginThemeId : theme,
+  );
+  return {
+    theme: replacement ?? ThemePreferenceSchema.catch(DEFAULT_THEME_PREFERENCE).parse(theme),
+    pluginThemeId: replacement ? null : pluginThemeId,
+    migrated: replacement !== null,
+  };
+}
+
 const StoredAppSettingsSchema = z
   .looseObject({
-    theme: ThemePreferenceSchema.catch(DEFAULT_THEME_PREFERENCE),
+    theme: z.string().catch(DEFAULT_THEME_PREFERENCE),
     pluginThemeId: z.string().nullable().catch(null),
     motionFeel: z.enum(["calm", "lively", "reduced"]).catch(DEFAULT_MOTION_FEEL),
+    desktopSidebarMode: z.enum(["rail", "dock"]).catch(DEFAULT_DESKTOP_SIDEBAR_MODE),
+    startupHome: z.enum(["board", "last-workspace"]).catch(DEFAULT_STARTUP_HOME),
     language: z
       .enum(["system", "ar", "en", "es", "fr", "ja", "ko", "pt-BR", "ru", "zh-CN"])
       .catch("system"),
@@ -326,7 +348,9 @@ const StoredAppSettingsSchema = z
   })
   .transform(({ contentMaxWidth, ...stored }) => {
     const { legacyPullRequestsInSidePane, ...openInSidePane } = stored.openInSidePane;
+    const { theme, pluginThemeId, migrated } = normalizeTheme(stored.theme, stored.pluginThemeId);
     const needsWrite =
+      migrated ||
       contentMaxWidth !== undefined ||
       (stored.uiBaseFontSize === undefined && stored.uiFontSize !== undefined) ||
       stored.contentFontSize === undefined;
@@ -346,6 +370,8 @@ const StoredAppSettingsSchema = z
     const chatDisplay = stored.chatDisplay ?? (groupsToolCalls ? "collapseToolCalls" : "full");
     return {
       ...stored,
+      theme,
+      pluginThemeId,
       contentWidth: stored.contentWidth ?? contentMaxWidth ?? "default",
       openInSidePane,
       pullRequestOpenLocation:

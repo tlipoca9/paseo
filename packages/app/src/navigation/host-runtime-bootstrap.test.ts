@@ -439,6 +439,17 @@ describe("resolveHostIndexRoute", () => {
       }),
     ).toEqual("/open-project");
   });
+
+  it("prefers the configured home route over restoring the last workspace", () => {
+    expect(
+      resolveHostIndexRoute({
+        serverId: "server-saved",
+        workspaceSelection: { serverId: "server-saved", workspaceId: "workspace-a" },
+        workspaceSelectionStatus: "exists",
+        homeRoute: "/h/server-saved/plugin/paseo-board/surface/board",
+      }),
+    ).toEqual("/h/server-saved/plugin/paseo-board/surface/board");
+  });
 });
 
 describe("host runtime app lifecycle", () => {

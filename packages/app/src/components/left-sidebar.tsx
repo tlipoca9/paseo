@@ -56,7 +56,6 @@ import {
 } from "@/components/sidebar-resize-handle-layout";
 import { HostPicker } from "@/components/hosts/host-picker";
 import { SidebarDisplayPreferencesMenu } from "@/components/sidebar/display-preferences/menu";
-import { SidebarGroupModeSwitcher } from "@/components/sidebar/sidebar-group-mode-switcher";
 import { SidebarSeparator } from "@/components/sidebar/sidebar-separator";
 import { SidebarToastRegion } from "@/components/sidebar/sidebar-toast-region";
 import { SidebarSelectionHost } from "@/sidebar-selection";
@@ -101,7 +100,11 @@ import { PluginSidebarItem } from "@/plugins/sidebar-items";
 import { builtinSidebarNavLabelKey } from "@/sidebar-nav/model";
 import { useSidebarNavItems } from "@/sidebar-nav/use-sidebar-nav-items";
 import { usePanelStore } from "@/stores/panel-store";
-import { useOwnsWindowChromeCorner, WindowChromeSafeArea } from "@/utils/desktop-window";
+import {
+  useHasWindowChromeObstruction,
+  useOwnsWindowChromeCorner,
+  WindowChromeSafeArea,
+} from "@/utils/desktop-window";
 import { useCloseAgentListGesture } from "@/mobile-panels/gestures";
 import { useLeftPanelWidth } from "@/mobile-panels/provider";
 import { MobilePanelOverlay } from "@/mobile-panels/presentation";
@@ -763,6 +766,7 @@ function DesktopSidebar({
   overlay,
 }: DesktopSidebarProps) {
   const ownsTopLeft = useOwnsWindowChromeCorner("top-left");
+  const hasTopLeftObstruction = useHasWindowChromeObstruction("top-left");
   const hasActiveHostFilter = useSidebarViewStore((state) => state.hostFilters.length > 0);
   const setSidebarWidth = usePanelStore((state) => state.setSidebarWidth);
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -857,8 +861,10 @@ function DesktopSidebar({
   );
   const inTopBand = useTopBand() !== null;
   // Windows and Linux draw their window controls top-right, so the sidebar has no chrome
-  // row there. The strip above the scrolling rows is then its window drag surface.
-  const showsChromeRow = ownsTopLeft || Boolean(DEV_BUILD_LABEL);
+  // row there. On macOS, both docked sidebars owning top-left AND desktop overlay drawers
+  // anchored at (0,0) sit underneath the traffic lights and sidebar toggle, so both need it.
+  const showsChromeRow =
+    ownsTopLeft || (overlay && hasTopLeftObstruction) || Boolean(DEV_BUILD_LABEL);
   // With every top item hidden the sidebar starts at the Workspaces section, as before the
   // nav scroller existed: no strip above it and no divider below it.
   const hasNavRows = useVisibleSidebarNavItems().length > 0;
@@ -962,14 +968,11 @@ function DesktopSidebar({
   );
 }
 
-function WorkspacesSectionHeader({
-  showGroupSwitcher = false,
-}: {
-  showGroupSwitcher?: boolean;
-}) {
+function WorkspacesSectionHeader() {
+  const { t } = useTranslation();
   return (
     <View>
-      <SidebarSectionHeader title="Workspaces">
+      <SidebarSectionHeader title={t("shell.commandCenter.workspaces")}>
         <Tooltip delayDuration={300}>
           <TooltipTrigger asChild>
             <View>
@@ -981,14 +984,13 @@ function WorkspacesSectionHeader({
           </TooltipContent>
         </Tooltip>
       </SidebarSectionHeader>
-      {showGroupSwitcher ? <SidebarGroupModeSwitcher /> : null}
     </View>
   );
 }
 
-// Stable elements so the sidebar list's listHeaderComponent prop keeps identity across renders.
+// Stable element so the sidebar list's listHeaderComponent prop keeps identity across renders.
 const workspacesSectionHeaderElement = <WorkspacesSectionHeader />;
-const desktopWorkspacesSectionHeaderElement = <WorkspacesSectionHeader showGroupSwitcher />;
+const desktopWorkspacesSectionHeaderElement = workspacesSectionHeaderElement;
 
 // Static styles for Animated.Views — must NOT use Unistyles dynamic theme to
 // avoid the "Unable to find node on an unmounted component" crash when Unistyles

@@ -1,5 +1,18 @@
+import type { DesktopSidebarMode } from "@/hooks/use-settings/storage";
 import type { SidebarGroupMode } from "@/stores/sidebar-view-store";
 import type { CommandCenterContribution, CommandCenterIcon } from "./contributions";
+
+export function selectLeftSidebarToggle<T extends () => void>(options: {
+  isCompact: boolean;
+  desktopSidebarMode: DesktopSidebarMode;
+  overlayLeftSidebar?: boolean;
+  toggleMobileAgentList: T;
+  toggleDesktopAgentList: T;
+}): T {
+  const usesOverlay =
+    options.isCompact || (options.overlayLeftSidebar ?? options.desktopSidebarMode === "rail");
+  return usesOverlay ? options.toggleMobileAgentList : options.toggleDesktopAgentList;
+}
 
 export interface GroupingCommandCenterSource {
   groupMode: SidebarGroupMode;

@@ -136,6 +136,12 @@ function stopAll(signal) {
 
 registerDevRunnerShutdownSignals({ signalSource: process, stop: stopAll });
 
+execFileSync(
+  process.execPath,
+  [path.join(appDir, "src/components/markdown/fence/mermaid/build-runtime.mjs")],
+  { cwd: appDir, stdio: "inherit" },
+);
+
 spawnChild("metro", "npx", ["expo", "start", "--port", String(expoPort)], {
   cwd: appDir,
   detached: true,

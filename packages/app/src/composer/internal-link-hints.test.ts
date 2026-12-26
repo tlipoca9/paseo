@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractInternalLinkAttachments } from "./internal-link-hints";
+import { extractInternalLinkAttachments } from "./smart-paste";
 
 describe("extractInternalLinkAttachments", () => {
   it("extracts Gongfeng MR, issue, and repo links with clean titles and subtitles", () => {
@@ -14,6 +14,7 @@ describe("extractInternalLinkAttachments", () => {
 
     expect(extractInternalLinkAttachments(input)).toEqual([
       {
+        kind: "internal_link",
         id: "internal_link:gongfeng:https://git.woa.com/org/sandstorm/-/merge_requests/123",
         provider: "gongfeng",
         providerLabel: "工蜂",
@@ -23,6 +24,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://git.woa.com/org/sandstorm/-/merge_requests/123\n[工蜂链接，请优先使用 gongfeng MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:gongfeng:https://git.woa.com/org/sub/paseo/merge_requests/456/diffs",
         provider: "gongfeng",
         providerLabel: "工蜂",
@@ -32,6 +34,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://git.woa.com/org/sub/paseo/merge_requests/456/diffs\n[工蜂链接，请优先使用 gongfeng MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:gongfeng:https://git.woa.com/org/sandstorm/issues/45",
         provider: "gongfeng",
         providerLabel: "工蜂",
@@ -41,6 +44,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://git.woa.com/org/sandstorm/issues/45\n[工蜂链接，请优先使用 gongfeng MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:gongfeng:https://git.woa.com/org/sandstorm",
         provider: "gongfeng",
         providerLabel: "工蜂",
@@ -50,6 +54,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://git.woa.com/org/sandstorm\n[工蜂链接，请优先使用 gongfeng MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:gongfeng:https://git.woa.com",
         provider: "gongfeng",
         providerLabel: "工蜂",
@@ -71,6 +76,7 @@ describe("extractInternalLinkAttachments", () => {
 
     expect(extractInternalLinkAttachments(input)).toEqual([
       {
+        kind: "internal_link",
         id: "internal_link:tapd:https://tapd.woa.com/123456/prong/stories/view/100001",
         provider: "tapd",
         providerLabel: "TAPD",
@@ -80,6 +86,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://tapd.woa.com/123456/prong/stories/view/100001\n[TAPD 链接，请优先使用 tapd_mcp_http MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:tapd:https://www.tapd.cn/123456/bugtrace/bugs/view?bug_id=100002",
         provider: "tapd",
         providerLabel: "TAPD",
@@ -89,6 +96,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://www.tapd.cn/123456/bugtrace/bugs/view?bug_id=100002\n[TAPD 链接，请优先使用 tapd_mcp_http MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:tapd:https://tapd.woa.com/123456/prong/tasks/view/100003",
         provider: "tapd",
         providerLabel: "TAPD",
@@ -98,6 +106,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://tapd.woa.com/123456/prong/tasks/view/100003\n[TAPD 链接，请优先使用 tapd_mcp_http MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:tapd:https://tapd.woa.com/my_worktable",
         provider: "tapd",
         providerLabel: "TAPD",
@@ -118,6 +127,7 @@ describe("extractInternalLinkAttachments", () => {
 
     expect(extractInternalLinkAttachments(input)).toEqual([
       {
+        kind: "internal_link",
         id: "internal_link:iwiki:https://iwiki.woa.com/p/4012345678",
         provider: "iwiki",
         providerLabel: "iWiki",
@@ -127,6 +137,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://iwiki.woa.com/p/4012345678\n[iWiki 链接，请优先使用 iWiki MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:iwiki:https://iwiki.woa.com/space/agent-runtime",
         provider: "iwiki",
         providerLabel: "iWiki",
@@ -136,6 +147,7 @@ describe("extractInternalLinkAttachments", () => {
         text: "https://iwiki.woa.com/space/agent-runtime\n[iWiki 链接，请优先使用 iWiki MCP 读取详情]",
       },
       {
+        kind: "internal_link",
         id: "internal_link:iwiki:https://iwiki.woa.com/home",
         provider: "iwiki",
         providerLabel: "iWiki",
@@ -175,11 +187,14 @@ describe("extractInternalLinkAttachments", () => {
   it("enriches card title from descriptive anchor text while preserving parsed identifier in subtitle", () => {
     const titlesByUrl = new Map([
       ["https://iwiki.woa.com/p/40123456", "镜像预热计费灰度方案"],
-      ["https://git.woa.com/org/sandstorm/-/merge_requests/123", "https://git.woa.com/org/sandstorm/-/merge_requests/123"],
+      [
+        "https://git.woa.com/org/sandstorm/-/merge_requests/123",
+        "https://git.woa.com/org/sandstorm/-/merge_requests/123",
+      ],
     ]);
     const extracted = extractInternalLinkAttachments(
       "https://iwiki.woa.com/p/40123456 https://git.woa.com/org/sandstorm/-/merge_requests/123",
-      { titlesByUrl },
+      titlesByUrl,
     );
     expect(extracted[0]).toMatchObject({
       title: "镜像预热计费灰度方案",

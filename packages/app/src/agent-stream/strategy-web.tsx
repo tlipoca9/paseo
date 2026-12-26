@@ -1994,6 +1994,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         // Let clicks focus the feed for browser keyboard scrolling without adding a Tab stop.
         tabIndex={-1}
         data-testid="agent-chat-scroll"
+        data-paseo-agent-id={props.agentId}
         data-overlay-scrollbar={scrollEnabled && !isMobileBreakpoint ? "true" : undefined}
         id={`agent-chat-scroll-${shouldUseVirtualizer ? "web-dom-virtualized" : "web-dom-scroll"}`}
         style={scrollContainerStyle}

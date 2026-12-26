@@ -79,6 +79,85 @@ test.each(["React Native", "native"])(
   },
 );
 
+test("paseo.sessions.search reaches daemon recall through shared and isolated workers", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    await client.patchDaemonConfig({ pluginsEnabled: true });
+    const index = daemon.daemon.sessionRecallIndex;
+    const updatedAt = "2026-12-20T10:00:00.000Z";
+    const agent = { agentId: "one", workspaceId: "alpha" };
+    index.setRecap({ ...agent, recap: "部署 pipeline", updatedAt });
+    index.setRecap({ agentId: "two", workspaceId: "beta", recap: "部署 elsewhere", updatedAt });
+    index.recordTopic({
+      ...agent,
+      title: "Initial plan",
+      seq: 1,
+      source: "manual",
+      createdAt: updatedAt,
+    });
+    const pids = [];
+    for (const [id, isolation] of [
+      ["recall-a", "shared"],
+      ["recall-b", "shared"],
+      ["recall-c", "process"],
+    ]) {
+      const dir = await mkdtemp(path.join(tmpdir(), "paseo-recall-plugin-"));
+      roots.push(dir);
+      await writeFile(
+        path.join(dir, "paseo-plugin.json"),
+        JSON.stringify({
+          id,
+          requirements: { paseo: ">=0.18.0" },
+          runtime: { isolation },
+        }),
+      );
+      await writeFile(
+        path.join(dir, "index.server.ts"),
+        `
+        import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        const search=defineRpc({name:"search",input:z.unknown(),output:z.unknown()});
+        export default function contribute(server){
+          server.handle(search,async (input,{paseo})=>({pid:process.pid,hits:await paseo.sessions.search(input)}));
+          return ()=>{};
+        }`,
+      );
+      await expect(client.installDirectoryPlugin(dir)).resolves.toMatchObject({
+        status: "running",
+      });
+      const [recent, summary, title] = await Promise.all([
+        client.invokePluginRpc(id, "search", { workspaceId: "alpha" }),
+        client.invokePluginRpc(id, "search", { query: "部署", workspaceIds: ["alpha"], limit: 1 }),
+        client.invokePluginRpc(id, "search", { query: "plan" }),
+      ]);
+      const hit = { ...agent, recap: "部署 pipeline", updatedAt };
+      expect(recent).toEqual({
+        pid: expect.any(Number),
+        hits: [{ ...hit, snippet: null, matchSource: "recent" }],
+      });
+      expect(summary).toEqual({
+        pid: expect.any(Number),
+        hits: [{ ...hit, snippet: hit.recap, matchSource: "recap" }],
+      });
+      expect(title).toEqual({
+        pid: expect.any(Number),
+        hits: [{ ...hit, snippet: "Initial plan", matchSource: "title" }],
+      });
+      await expect(client.invokePluginRpc(id, "search", { workspaceIds: "alpha" })).rejects.toThrow(
+        /workspaceIds/,
+      );
+      pids.push(z.object({ pid: z.number() }).parse(recent).pid);
+    }
+    expect(pids[0]).toBe(pids[1]);
+    expect(pids[2]).not.toBe(pids[0]);
+  } finally {
+    await client.close();
+    await daemon.close();
+  }
+});
+
 test("plugin handlers create workspaces and agents through their Paseo API", async () => {
   const pluginDirectory = await mkdtemp(path.join(tmpdir(), "paseo-api-plugin-"));
   const workspaceDirectory = await mkdtemp(path.join(tmpdir(), "paseo-api-workspace-"));

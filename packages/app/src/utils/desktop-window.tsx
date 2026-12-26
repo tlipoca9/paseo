@@ -284,6 +284,31 @@ export function WindowChromeRegion({
   );
 }
 
+/**
+ * Reduces inherited top-left window chrome obstruction by `left` px when a leading
+ * desktop rail already consumes that horizontal span under the traffic lights.
+ */
+export function WindowChromeInsetOffset({
+  left = 0,
+  children,
+}: {
+  left?: number;
+  children: ReactNode;
+}) {
+  const obstruction = useContext(WindowChromeContext);
+  const adjusted = useMemo<WindowChromeObstruction>(() => {
+    if (left <= 0 || !obstruction.topLeft) return obstruction;
+    return {
+      ...obstruction,
+      topLeft: {
+        ...obstruction.topLeft,
+        width: Math.max(0, obstruction.topLeft.width - left),
+      },
+    };
+  }, [left, obstruction]);
+  return <WindowChromeContext.Provider value={adjusted}>{children}</WindowChromeContext.Provider>;
+}
+
 /** Restarts ownership for a new physical viewport such as a Modal or full-window overlay. */
 export function WindowChromeRootRegion({
   corners,

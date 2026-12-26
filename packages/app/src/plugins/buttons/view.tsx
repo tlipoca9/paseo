@@ -87,12 +87,18 @@ function ButtonIcon({
   view,
   icon,
   active = false,
+  disabled = false,
 }: {
   view: ButtonView;
   icon: PluginButtonIcon;
   active?: boolean;
+  disabled?: boolean;
 }) {
-  const color = active ? view.props.theme.colors.foreground : view.props.theme.colors.foregroundMuted;
+  const color = disabled
+    ? view.props.theme.colors.foregroundDisabled
+    : active
+      ? view.props.theme.colors.foreground
+      : view.props.theme.colors.foregroundMuted;
   const size = view.entry.placement === "composer" ? 14 : 16;
   const Icon = pluginIconComponent(icon);
   return (
@@ -297,7 +303,7 @@ function ButtonControl({ view }: { view: ButtonView }) {
           <LoadingSpinner size={14} color={props.theme.colors.foregroundMuted} />
         </View>
       ) : (
-        <ButtonIcon view={view} icon={button.icon} active={isHighlighted} />
+        <ButtonIcon view={view} icon={button.icon} active={isHighlighted} disabled={disabled} />
       )}
       {label ? (
         <Text
@@ -305,6 +311,7 @@ function ButtonControl({ view }: { view: ButtonView }) {
           style={[
             composer ? styles.composerLabel : styles.label,
             isHighlighted && styles.labelActive,
+            disabled && styles.labelDisabled,
           ]}
         >
           {label}
@@ -314,7 +321,13 @@ function ButtonControl({ view }: { view: ButtonView }) {
         <View testID="plugin-button-chevron">
           <Chevron
             size={12}
-            color={isHighlighted ? props.theme.colors.foreground : props.theme.colors.foregroundMuted}
+            color={
+              disabled
+                ? props.theme.colors.foregroundDisabled
+                : isHighlighted
+                  ? props.theme.colors.foreground
+                  : props.theme.colors.foregroundMuted
+            }
           />
         </View>
       ) : null}
@@ -702,7 +715,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   button: { flexShrink: 1, minWidth: 0, maxWidth: 160 },
   active: { backgroundColor: theme.colors.surface2 },
-  disabled: { opacity: theme.opacity[50] },
+  disabled: {
+    backgroundColor: theme.colors.surfaceDisabled,
+    borderColor: theme.colors.borderDisabled,
+  },
   tooltipLabel: { fontSize: theme.fontSize.sm, color: theme.colors.foreground },
   composerLabel: {
     fontSize: theme.fontSize.sm,
@@ -711,6 +727,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   label: { fontSize: theme.fontSize.sm, color: theme.colors.foregroundMuted, flexShrink: 1 },
   labelActive: { color: theme.colors.foreground },
+  labelDisabled: { color: theme.colors.foregroundDisabled },
   icon: {
     width: 16,
     height: 16,

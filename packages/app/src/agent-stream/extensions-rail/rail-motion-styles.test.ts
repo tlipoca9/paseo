@@ -16,7 +16,6 @@ describe("RAIL_MOTION_CSS", () => {
   it("preserves single-shot interactive transitions and reduced-motion suppression", () => {
     expect(RAIL_MOTION_CSS).toContain(".paseo-rail-accordion");
     expect(RAIL_MOTION_CSS).toContain(".paseo-rail-chevron");
-    expect(RAIL_MOTION_CSS).toContain(".paseo-rail-meter-fill");
     expect(RAIL_MOTION_CSS).toContain(".paseo-rail-row-hover");
     expect(RAIL_MOTION_CSS).toContain("@media (prefers-reduced-motion: reduce)");
   });

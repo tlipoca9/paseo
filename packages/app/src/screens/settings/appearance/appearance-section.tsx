@@ -27,7 +27,9 @@ import {
   useAppSettings,
   type AppSettings,
   type ContentWidthPreset,
+  type DesktopSidebarMode,
   type MotionFeel,
+  type StartupHomePreference,
 } from "@/hooks/use-settings";
 import { DEFAULT_MONO_FONT_STACK, DEFAULT_UI_FONT_STACK } from "@/styles/theme";
 import { isNative } from "@/constants/platform";
@@ -223,12 +225,80 @@ function ContentWidthRow({
       </View>
       <SegmentedControl<ContentWidthPreset>
         testID="content-width-options"
+        surface="recessed"
         value={typeof value === "number" ? null : value}
         onValueChange={onChange}
         options={[
           { value: "default", label: t("settings.appearance.layout.contentWidthDefault") },
           { value: "wide", label: t("settings.appearance.layout.contentWidthWide") },
           { value: "full", label: t("settings.appearance.layout.contentWidthFull") },
+        ]}
+      />
+    </View>
+  );
+}
+
+function DesktopSidebarModeRow({
+  value,
+  onChange,
+}: {
+  value: DesktopSidebarMode;
+  onChange: (value: DesktopSidebarMode) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <View style={[styles.contentWidthRow, styles.rowBorderTop]}>
+      <View>
+        <Text style={settingsStyles.rowTitle}>
+          {t("settings.appearance.layout.desktopSidebarMode")}
+        </Text>
+        <Text style={settingsStyles.rowHint}>
+          {t("settings.appearance.layout.desktopSidebarModeHint")}
+        </Text>
+      </View>
+      <SegmentedControl<DesktopSidebarMode>
+        testID="desktop-sidebar-mode-options"
+        surface="recessed"
+        value={value}
+        onValueChange={onChange}
+        options={[
+          { value: "rail", label: t("settings.appearance.layout.desktopSidebarModeRail") },
+          { value: "dock", label: t("settings.appearance.layout.desktopSidebarModeDock") },
+        ]}
+      />
+    </View>
+  );
+}
+
+function StartupHomeRow({
+  value,
+  onChange,
+}: {
+  value: StartupHomePreference;
+  onChange: (value: StartupHomePreference) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <View style={[styles.contentWidthRow, styles.rowBorderTop]}>
+      <View>
+        <Text style={settingsStyles.rowTitle}>{t("settings.appearance.layout.startupHome")}</Text>
+        <Text style={settingsStyles.rowHint}>
+          {t("settings.appearance.layout.startupHomeHint")}
+        </Text>
+      </View>
+      <SegmentedControl<StartupHomePreference>
+        testID="startup-home-options"
+        surface="recessed"
+        value={value}
+        onValueChange={onChange}
+        options={[
+          { value: "board", label: t("settings.appearance.layout.startupHomeBoard") },
+          {
+            value: "last-workspace",
+            label: t("settings.appearance.layout.startupHomeLastWorkspace"),
+          },
         ]}
       />
     </View>
@@ -333,6 +403,20 @@ export function AppearanceSection() {
   const handleContentWidthChange = useCallback(
     (contentWidth: ContentWidthPreset) => {
       void updateSettings({ contentWidth });
+    },
+    [updateSettings],
+  );
+
+  const handleDesktopSidebarModeChange = useCallback(
+    (desktopSidebarMode: DesktopSidebarMode) => {
+      void updateSettings({ desktopSidebarMode });
+    },
+    [updateSettings],
+  );
+
+  const handleStartupHomeChange = useCallback(
+    (startupHome: StartupHomePreference) => {
+      void updateSettings({ startupHome });
     },
     [updateSettings],
   );
@@ -509,6 +593,13 @@ export function AppearanceSection() {
       <SettingsSection title={t("settings.appearance.layout.title")}>
         <View style={settingsStyles.card}>
           <ContentWidthRow value={settings.contentWidth} onChange={handleContentWidthChange} />
+          {!isNative ? (
+            <DesktopSidebarModeRow
+              value={settings.desktopSidebarMode}
+              onChange={handleDesktopSidebarModeChange}
+            />
+          ) : null}
+          <StartupHomeRow value={settings.startupHome} onChange={handleStartupHomeChange} />
         </View>
       </SettingsSection>
       <SettingsSection title={t("settings.appearance.motion.title")}>
@@ -581,6 +672,10 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "flex-start",
     gap: theme.spacing[2],
     padding: theme.spacing[4],
+  },
+  rowBorderTop: {
+    borderTopWidth: theme.borderWidth[1],
+    borderTopColor: theme.colors.border,
   },
   unit: {
     color: theme.colors.foregroundMuted,

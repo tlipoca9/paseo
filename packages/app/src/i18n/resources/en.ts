@@ -1,4 +1,4 @@
-import { pluginGallery } from "./plugin-gallery";
+import { pluginGalleryEn } from "./plugin-gallery.en";
 
 export const en = {
   pluginCombobox: {
@@ -2913,7 +2913,7 @@ export const en = {
       daemon: "Daemon",
     },
     plugins: {
-      gallery: pluginGallery.en,
+      gallery: pluginGalleryEn,
       title: "Plugins",
       screens: {
         open: "Open",
@@ -3274,8 +3274,6 @@ export const en = {
         options: {
           light: "Light",
           dark: "Dark",
-          warmDark: "Warm dark",
-          paperLight: "Paper light",
           lumenTwilight: "Lumen twilight",
           zinc: "Zinc",
           midnight: "Midnight",
@@ -3348,6 +3346,14 @@ export const en = {
         contentWidthWide: "Wide",
         contentWidthFull: "Full",
         contentWidthCustom: "Custom width · {{width}} px",
+        desktopSidebarMode: "Sidebar style",
+        desktopSidebarModeHint: "Compact icon rail keeps global actions one click away and opens the full list on demand",
+        desktopSidebarModeRail: "Icon rail",
+        desktopSidebarModeDock: "Full sidebar",
+        startupHome: "Startup home",
+        startupHomeHint: "Screen shown when Paseo opens on desktop",
+        startupHomeBoard: "Board",
+        startupHomeLastWorkspace: "Last workspace",
       },
       syntax: {
         title: "Syntax",

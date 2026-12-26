@@ -20,6 +20,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import type {
   PluginHookEvents,
+  PluginServerPaseoApi,
   PluginHookAgent,
   PluginTurnFinishDecision,
   PluginTurnFinishEvent,
@@ -256,7 +257,17 @@ interface RemoteTunnelExposure {
   resolveClosed(): void;
 }
 
+const sessionSearchInput = z
+  .object({
+    query: z.string().optional(),
+    workspaceId: z.string().optional(),
+    workspaceIds: z.array(z.string()).optional(),
+    limit: z.number().int().positive().optional(),
+  })
+  .strict();
+
 export interface PluginRuntimeDependencies {
+  searchSessions?: PluginServerPaseoApi["sessions"]["search"];
   settingsDirectory?: string;
   compileCacheDirectory?: string;
   compileCache?: ContentAddressedCompileCache;
@@ -1945,6 +1956,10 @@ export class PluginRuntime {
       this.maybeScheduleIdleUnload(loaded);
       return;
     }
+    if (message.type === "sessions.search") {
+      void this.handleSessionSearch(loaded, message);
+      return;
+    }
     if (message.type === "notification.send") {
       void this.handleNotificationSend(loaded, message);
       return;
@@ -1981,6 +1996,24 @@ export class PluginRuntime {
       return true;
     }
     return false;
+  }
+
+  private async handleSessionSearch(
+    loaded: LoadedPlugin,
+    { requestId, input }: Extract<PluginProcessMessage, { type: "sessions.search" }>,
+  ): Promise<void> {
+    const child = loaded.child;
+    if (!child?.connected) return;
+    let reply: PluginProcessRequest;
+    try {
+      const search = this.dependencies.searchSessions;
+      if (!search) throw new Error("Session recall is unavailable");
+      const result = await search(sessionSearchInput.parse(input));
+      reply = { type: "sessions.result", requestId, result };
+    } catch (error) {
+      reply = { type: "sessions.error", requestId, error: describeError(error) };
+    }
+    if (child.connected) await send(child, reply).catch(() => undefined);
   }
 
   private async handleNotificationSend(

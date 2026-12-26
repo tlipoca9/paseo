@@ -1,4 +1,6 @@
 import { createPlayAudio, type AudioEngine } from "@/audio";
+import { getDesktopHost } from "@/desktop/host";
+import { getDesktopDaemonStatus } from "@/desktop/daemon/desktop-daemon";
 import { getPluginClientApi } from "./client-state/api";
 import type { PluginClientOpenPanelOptions } from "@getpaseo/plugin/client";
 import { subscribePluginRpc } from "@getpaseo/plugin/client/host";
@@ -24,8 +26,35 @@ export function createPluginClientRuntime(
     installation,
     createPluginNavigation({ serverId: installation.serverId, workspaceId: null }),
   );
+  async function isLocalHost(serverId: string) {
+    if (!serverId || installation.lifetime.signal.aborted) return false;
+    const localId = await installation.queryClient.fetchQuery({
+      queryKey: ["desktop-daemon-server-id"],
+      queryFn: async () => (await getDesktopDaemonStatus()).serverId.trim(),
+      staleTime: (query) => (query.state.data ? Infinity : 0),
+    });
+    return serverId === localId;
+  }
+  function localPathAction(action: "openLocalPath" | "revealLocalPath") {
+    return async (path: string, cwd?: string) => {
+      try {
+        const invoke = getDesktopHost()?.opener?.[action];
+        if (
+          !invoke ||
+          !(await isLocalHost(installation.serverId)) ||
+          installation.lifetime.signal.aborted
+        )
+          return false;
+        return await invoke(installation.serverId, path, cwd);
+      } catch {
+        return false;
+      }
+    };
+  }
   return {
     ...capabilities,
+    openLocalPath: localPathAction("openLocalPath"),
+    revealLocalPath: localPathAction("revealLocalPath"),
     i18n: installation.i18n,
     playAudio: createPlayAudio(audio, installation.lifetime.signal),
     hosts: getPluginClientApi(installation).hosts,

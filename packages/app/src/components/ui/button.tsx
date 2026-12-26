@@ -36,6 +36,7 @@ export type ButtonVariant =
   | "danger-subtle"
   | "destructive";
 
+const LABEL_DATASET = { paseoLabel: "" } as const;
 const BUTTON_MOTION_DATASET = { paseoControl: "button" } as const;
 
 type LeftIcon =
@@ -84,6 +85,7 @@ function ButtonIcon({ loading, leftIcon, iconSize, iconColor }: ButtonIconProps)
 
 const ThemedButtonIcon = withUnistyles(ButtonIcon);
 
+const disabledIconMapping = (theme: Theme) => ({ iconColor: theme.colors.foregroundDisabled });
 const foregroundIconMapping = (theme: Theme) => ({ iconColor: theme.colors.foreground });
 const foregroundMutedIconMapping = (theme: Theme) => ({
   iconColor: theme.colors.foregroundMuted,
@@ -124,14 +126,23 @@ const styles = StyleSheet.create((theme) => {
       borderColor: theme.colors.accent,
     },
     filledHovered: {
-      opacity: 0.92,
+      backgroundColor: theme.colors.accentHover,
+      borderColor: theme.colors.accentHover,
+    },
+    filledPressed: {
+      backgroundColor: theme.colors.accentActive,
+      borderColor: theme.colors.accentActive,
+    },
+    destructiveHovered: {
+      backgroundColor: theme.colors.destructiveHover,
+      borderColor: theme.colors.destructiveHover,
     },
     secondary: {
       backgroundColor: theme.colors.surface2,
       borderColor: theme.colors.border,
     },
     secondaryHovered: {
-      backgroundColor: theme.colors.surface3,
+      backgroundColor: theme.colors.surfaceHover,
       borderColor: theme.colors.borderAccent,
     },
     outline: {
@@ -139,7 +150,7 @@ const styles = StyleSheet.create((theme) => {
       borderColor: theme.colors.borderAccent,
     },
     surfaceHovered: {
-      backgroundColor: theme.colors.surface2,
+      backgroundColor: theme.colors.surfaceHover,
     },
     ghost: {
       backgroundColor: "transparent",
@@ -154,10 +165,11 @@ const styles = StyleSheet.create((theme) => {
       borderColor: theme.colors.destructive,
     },
     pressed: {
-      opacity: isWeb ? 0.96 : 0.85,
+      backgroundColor: theme.colors.surfaceActive,
     },
-    disabled: {
-      opacity: theme.opacity[50],
+    disabled: geometry.controlDisabled,
+    textDisabled: {
+      color: theme.colors.foregroundDisabled,
     },
     text: {
       color: theme.colors.foreground,
@@ -187,6 +199,27 @@ const styles = StyleSheet.create((theme) => {
     },
   };
 });
+
+function buttonFills(variant: ButtonVariant, hovered: boolean): [ViewStyle, ViewStyle, ViewStyle] {
+  switch (variant) {
+    case "default":
+      return [styles.default, styles.filledHovered, styles.filledPressed];
+    case "secondary":
+      return [styles.secondary, styles.secondaryHovered, styles.pressed];
+    case "outline":
+      return [styles.outline, styles.surfaceHovered, styles.pressed];
+    case "ghost":
+      return [styles.ghost, styles.surfaceHovered, styles.pressed];
+    case "danger-subtle":
+      return [
+        styles.dangerSubtle,
+        styles.destructive,
+        hovered ? styles.destructiveHovered : styles.dangerSubtle,
+      ];
+    case "destructive":
+      return [styles.destructive, styles.destructiveHovered, styles.destructiveHovered];
+  }
+}
 
 export function Button({
   children,
@@ -220,18 +253,7 @@ export function Button({
   const size = sizeProp ?? containedSize ?? "md";
   const isDisabled = disabled || loading;
 
-  const [variantStyle, variantHoverStyle]: [ViewStyle, ViewStyle] =
-    variant === "default"
-      ? [styles.default, styles.filledHovered]
-      : variant === "secondary"
-        ? [styles.secondary, styles.secondaryHovered]
-        : variant === "outline"
-          ? [styles.outline, styles.surfaceHovered]
-          : variant === "ghost"
-            ? [styles.ghost, styles.surfaceHovered]
-            : variant === "danger-subtle"
-              ? [styles.dangerSubtle, styles.destructive]
-              : [styles.destructive, styles.filledHovered];
+  const [variantStyle, variantHoverStyle, pressedStyle] = buttonFills(variant, hovered);
 
   const isIconOnly = children == null && leftIcon != null;
   const sizeStyle = size === "sm" ? styles.sm : styles.md;
@@ -243,17 +265,30 @@ export function Button({
   const handleHoverOut = useCallback(() => setHovered(false), []);
 
   const pressableStyle = useCallback(
-    ({ pressed, hovered: pointerHovered }: PressableStateCallbackType & { hovered?: boolean }): StyleProp<ViewStyle> => [
+    ({
+      pressed,
+      hovered: pointerHovered,
+    }: PressableStateCallbackType & { hovered?: boolean }): StyleProp<ViewStyle> => [
       styles.base,
       sizeStyle,
       isIconOnly ? iconOnlyStyle : null,
       variantStyle,
       (hovered || Boolean(pointerHovered)) && !isDisabled ? variantHoverStyle : null,
-      pressed && !isDisabled ? styles.pressed : null,
+      style,
+      pressed && !isDisabled ? pressedStyle : null,
       isDisabled ? styles.disabled : null,
+    ],
+    [
+      sizeStyle,
+      isIconOnly,
+      iconOnlyStyle,
+      variantStyle,
+      hovered,
+      isDisabled,
+      variantHoverStyle,
+      pressedStyle,
       style,
     ],
-    [sizeStyle, isIconOnly, iconOnlyStyle, variantStyle, hovered, isDisabled, variantHoverStyle, style],
   );
 
   const resolvedTextStyle = useMemo(
@@ -267,8 +302,9 @@ export function Button({
       textStyle,
       isGhostHovered ? styles.textGhostHovered : null,
       isDangerSubtleHovered ? styles.textDangerSubtleHovered : null,
+      isDisabled ? styles.textDisabled : null,
     ],
-    [size, variant, textStyle, isGhostHovered, isDangerSubtleHovered],
+    [size, variant, textStyle, isGhostHovered, isDangerSubtleHovered, isDisabled],
   );
 
   const accessibilityState = useMemo(
@@ -277,6 +313,7 @@ export function Button({
   );
 
   function resolveIconMapping() {
+    if (isDisabled) return disabledIconMapping;
     if (variant === "default") {
       return accentForegroundIconMapping;
     }
@@ -310,7 +347,11 @@ export function Button({
         uniProps={resolveIconMapping()}
       />
       {children != null ? (
-        <Text numberOfLines={numberOfLines} style={resolvedTextStyle}>
+        <Text
+          dataSet={isWeb ? LABEL_DATASET : undefined}
+          numberOfLines={numberOfLines}
+          style={resolvedTextStyle}
+        >
           {children}
         </Text>
       ) : null}

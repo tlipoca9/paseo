@@ -3,7 +3,7 @@ import {
   type ReactNode,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +21,7 @@ import {
   type PluginThemeOption,
 } from "@/plugins/themes";
 import { PLUGIN_THEME_NAMES, PLUGIN_THEME_PREFERENCE, THEME_TO_UNISTYLES } from "@/styles/theme";
+import { watchAppearance } from "./apply-theme-vars";
 import { applyAppearance } from "./apply";
 import { applyMotionFeel, runWithViewTransition } from "./apply-motion";
 import { AppearanceSystemBars } from "./system-bars";
@@ -69,7 +70,8 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
 
   const contentMaxWidth = resolveContentMaxWidth(settings);
   const previousThemeKeyRef = useRef<string | null>(null);
-  useEffect(() => {
+  useLayoutEffect(watchAppearance, []);
+  useLayoutEffect(() => {
     if (isLoading) return;
     applyMotionFeel(settings.motionFeel);
     const nextThemeKey = `${settings.theme}:${selected?.id ?? ""}`;

@@ -63,6 +63,8 @@ export interface DesktopNotificationBridge {
 }
 
 export interface DesktopOpenerBridge {
+  openLocalPath?: (serverId: string, path: string, cwd?: string) => Promise<boolean>;
+  revealLocalPath?: (serverId: string, path: string, cwd?: string) => Promise<boolean>;
   openUrl?: (url: string) => Promise<void>;
 }
 
@@ -304,43 +306,6 @@ export interface DesktopClipboardBridge {
   resolveWeWorkPaste?: (input: WeWorkClipboardData) => Promise<ResolvedWeWorkPaste | null>;
 }
 
-export type DesktopSystemServiceStatus = "ok" | "warn" | "error" | "unknown";
-
-export interface DesktopSystemServiceNode {
-  id: string;
-  name: string;
-  status: DesktopSystemServiceStatus;
-  summary: string;
-  detail?: string;
-  children?: DesktopSystemServiceNode[];
-}
-
-export interface DesktopSystemHealthSnapshot {
-  timestamp: number;
-  cpu: {
-    percent: number;
-    cores: number;
-    loadAvg1m: number;
-  };
-  memory: {
-    usedBytes: number;
-    totalBytes: number;
-    percent: number;
-  };
-  disk: {
-    mount: string;
-    usedBytes: number;
-    freeBytes: number;
-    totalBytes: number;
-    percent: number;
-  } | null;
-  services: DesktopSystemServiceNode[];
-}
-
-export interface DesktopSystemBridge {
-  getHealth?: () => Promise<DesktopSystemHealthSnapshot | null>;
-}
-
 export interface DesktopLocalTransportBridge {
   requestPort?: (input: { requestId: string; portId?: string }) => void;
 }
@@ -364,7 +329,6 @@ export interface DesktopHostBridge {
   editor?: DesktopEditorBridge;
   webUtils?: DesktopWebUtilsBridge;
   clipboard?: DesktopClipboardBridge;
-  system?: DesktopSystemBridge;
   menu?: DesktopMenuBridge;
   browser?: DesktopBrowserBridge;
 }

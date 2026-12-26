@@ -1,3 +1,4 @@
+import type { UserComposerAttachment } from "@/attachments/types";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMarkdownClipboardContent } from "@/utils/rich-clipboard";
 import { pasteLinkedClipboardText } from "./pasted-text.web";
@@ -21,6 +22,24 @@ function clipboard(html: string, text: string): DataTransfer {
 }
 
 describe("pasted prompt links", () => {
+  it("keeps descriptive HTML link titles and deduplicates cards across pastes", () => {
+    const input = editor();
+    const url = "https://git.woa.com/org/paseo/-/issues/51";
+    const data = clipboard(`<a href="${url}/">  发布   排查 </a>`, "发布 排查");
+    let cards: UserComposerAttachment[] = [];
+    for (let i = 0; i < 2; i++) {
+      expect(
+        pasteLinkedClipboardText(input, data, (update) => {
+          cards = update(cards);
+        }),
+      ).toBe(true);
+    }
+    expect(cards).toMatchObject([
+      { kind: "internal_link", url, title: "发布 排查", subtitle: "paseo #51 · org/paseo" },
+    ]);
+    expect(input.value).toContain(url);
+  });
+
   it.each([
     "https://example.com/1",
     "https://example.com/日本語",

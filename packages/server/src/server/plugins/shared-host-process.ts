@@ -95,17 +95,10 @@ export function startSharedPluginHostProcess(): void {
     },
   });
 
-  function sendHost(message: SharedHostMessage, callback?: () => void): void {
-    if (!hostChannel.isConnected()) {
-      callback?.();
-      return;
-    }
-    if (callback) {
-      hostChannel.send(message, () => callback());
-      return;
-    }
-    hostChannel.send(message);
-  }
+  const sendHost: (
+    message: SharedHostMessage,
+    callback?: (error: Error | null) => void,
+  ) => boolean = hostChannel.send.bind(hostChannel);
 
   function closeSlot(slot: ActiveSlot, code: number | null, signal: NodeJS.Signals | null): void {
     if (slot.closed) return;
@@ -206,7 +199,7 @@ export function startSharedPluginHostProcess(): void {
     const channel: PluginWorkerChannel = {
       send(payload, callback) {
         if (activeSlot.closed) {
-          callback?.();
+          callback?.(new Error("Plugin compartment is closed"));
           return;
         }
         sendHost({ type: "compartment.message", slotId: message.slotId, payload }, callback);

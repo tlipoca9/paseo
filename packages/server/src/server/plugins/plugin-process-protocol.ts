@@ -1,6 +1,7 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type {
   PluginHookAgent,
+  PluginSessionSearchHit,
   PluginNotificationSendResult,
   TunnelEvent,
   TunnelProviderStatus,
@@ -208,6 +209,8 @@ export type PluginProcessRequest =
       input: ProviderInput;
     }
   | { type: "provider.close"; connectionId: string }
+  | { type: "sessions.result"; requestId: string; result: PluginSessionSearchHit[] }
+  | { type: "sessions.error"; requestId: string; error: string }
   | { type: "notification.result"; requestId: string; result: PluginNotificationSendResult }
   | { type: "notification.error"; requestId: string; error: string }
   | { type: "shutdown" }
@@ -259,6 +262,7 @@ export type PluginProcessMessage =
     }
   | { type: "provider.event"; connectionId: string; event: ProviderEvent }
   | { type: "provider.closed"; connectionId: string; error?: string }
+  | { type: "sessions.search"; requestId: string; input: unknown }
   | { type: "notification.send"; requestId: string; input: unknown }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
@@ -529,6 +533,31 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         error: z.string(),
       })
       .strict(),
+    z
+      .object({
+        type: z.literal("sessions.result"),
+        requestId: z.string().min(1),
+        result: z.array(
+          z
+            .object({
+              agentId: z.string(),
+              workspaceId: z.string().nullable(),
+              recap: z.string().nullable(),
+              snippet: z.string().nullable(),
+              matchSource: z.enum(["title", "timeline", "recap", "recent"]),
+              updatedAt: z.string(),
+            })
+            .strict(),
+        ),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("sessions.error"),
+        requestId: z.string().min(1),
+        error: z.string(),
+      })
+      .strict(),
     z.object({ type: z.literal("shutdown") }).strict(),
     z.object({ type: z.literal("paseo_frame"), ...frameFields }).strict(),
     z.object({ type: z.literal("paseo_close") }).strict(),
@@ -538,6 +567,13 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
 export const PluginProcessMessageSchema: z.ZodType<PluginProcessMessage> = z.discriminatedUnion(
   "type",
   [
+    z
+      .object({
+        type: z.literal("sessions.search"),
+        requestId: z.string().min(1),
+        input: z.unknown(),
+      })
+      .strict(),
     z.object({ type: z.literal("settings.changed"), settingsId: z.string() }).strict(),
     z.object({ type: z.literal("hooks.changed"), hooks: hooksSchema }).strict(),
     z

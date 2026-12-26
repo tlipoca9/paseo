@@ -1,7 +1,12 @@
 import { Platform, type ViewStyle } from "react-native";
 import { isWeb } from "@/constants/platform";
 import { darkHighlightColors, lightHighlightColors } from "@getpaseo/highlight/themes";
-import { deriveSurfaceStates, deriveTreeGuide } from "./derive-colors";
+import {
+  deriveButtonForeground,
+  deriveControlColors,
+  deriveSurfaceStates,
+  deriveTreeGuide,
+} from "./derive-colors";
 
 export const baseColors = {
   // Base colors
@@ -307,6 +312,7 @@ function buildSemanticColors(input: SharedSemanticInput) {
   const isLight = mode === "light";
   return {
     ...rest,
+    ...deriveControlColors(input),
     surfaceSidebarHover: rest.surfaceSidebarHover ?? sidebarStates.hover,
     surfaceSidebarSelected: rest.surfaceSidebarSelected ?? sidebarStates.selected,
     foregroundSidebarHover: rest.foregroundSidebarHover ?? rest.foregroundExtraMuted,
@@ -479,8 +485,8 @@ export function buildDarkSemanticColors(tint: DarkThemeConfig) {
     surfaceCode: tint.surfaceCode ?? tint.surfaceSidebar,
     surfaceWorkspace: tint.surface1,
     interactionHighlight: "rgba(255, 255, 255, 0.08)",
-    accentForeground: tint.accentForeground ?? "#ffffff",
-    destructiveForeground: "#ffffff",
+    accentForeground: tint.accentForeground ?? deriveButtonForeground(tint.accent),
+    destructiveForeground: deriveButtonForeground(tint.destructive),
     popover: tint.surface2,
     primary: foreground,
     primaryForeground: tint.surface0,
@@ -575,25 +581,6 @@ const claudeDarkColors = darkTint([
   "#1f1f1e", "#262523", "#2f2d2b", "#4a4745", "#605d5b", "#1a1918",
   "#ada9a5", "#78746f", "#2c2a27", "#36332f", "#d97757", "#e89a7f", "#cf513e",
 ]);
-
-// Warm Dark — warm charcoal surfaces with clay-terracotta accent
-const warmDarkColors = darkTint(
-  [
-    "#1f1e1b", "#262521", "#302e29", "#3a3732", "#4b4740", "#191816",
-    "#afa99e", "#8e887e", "#2c2a25", "#3b3831", "#b85c3c", "#e59678", "#b84a40",
-  ],
-  { surfaceCode: "#161513", foreground: "#f2efe9", terminalBlack: "#161513", terminalBrightBlack: "#4b4740" },
-);
-
-// Paper Light — warm cotton paper surfaces with deep ink and clay accent
-const paperLightColors = lightTint(
-  [
-    "#faf8f4", "#ffffff", "#ede8de", "#e2dcd0", "#d4cdc0", "#f3f0ea",
-    "#211f1c", "#5e5950", "#6e685e", "#e6e1d7", "#d4cec2", "#b35334", "#9c462b",
-    "#211f1c", "#faf8f4", "#b03a32", "#211f1c", "#5e5950",
-  ],
-  { surfaceCode: "#f4f1eb" },
-);
 
 // Lumen Twilight — serene twilight indigo surfaces with lavender accent
 const lumenTwilightColors = darkTint(
@@ -777,7 +764,6 @@ export function buildDarkTheme(semanticColors: ReturnType<typeof buildDarkSemant
 }
 
 export const darkTheme = buildDarkTheme(paseoDarkColors);
-export const darkWarmTheme = buildDarkTheme(warmDarkColors);
 export const darkLumenTwilightTheme = buildDarkTheme(lumenTwilightColors);
 export const darkZincTheme = buildDarkTheme(zincDarkColors);
 export const darkMidnightTheme = buildDarkTheme(midnightDarkColors);
@@ -817,7 +803,6 @@ export function buildLightTheme(semanticColors: ReturnType<typeof buildLightSema
 }
 
 export const lightTheme = buildLightTheme(lightSemanticColors);
-export const lightPaperTheme = buildLightTheme(paperLightColors);
 
 // Keep compatibility with existing code
 export const theme = darkTheme;
@@ -836,8 +821,6 @@ export const THEME_OPTIONS = [
   themeOption("light", "primary", "light", lightTheme, "#ffffff"),
   themeOption("dark", "primary", "dark", darkTheme, "#2D8B62"),
   { name: "auto", group: "primary" },
-  themeOption("warmDark", "variant", "darkWarm", darkWarmTheme, "#B85C3C"),
-  themeOption("paperLight", "variant", "lightPaper", lightPaperTheme, "#FAF8F4"),
   themeOption("lumenTwilight", "variant", "darkLumenTwilight", darkLumenTwilightTheme, "#5F52D6"),
   themeOption("zinc", "variant", "darkZinc", darkZincTheme, "#808080"),
   themeOption("midnight", "variant", "darkMidnight", darkMidnightTheme, "#4A6BA8"),
@@ -847,6 +830,22 @@ export const THEME_OPTIONS = [
 ] as const;
 
 export const PLUGIN_THEME_PREFERENCE = "plugin";
+// COMPAT(lumenThemes): migrate the retired fork palettes and Lumen contributions.
+export function retiredThemeReplacement(id: string | null) {
+  switch (id) {
+    case "warmDark":
+    case "lumen-starlight":
+    case "paseo-lumen/theme/lumen-starlight":
+      return "lumenTwilight";
+    case "paperLight":
+    case "lumen-daylight":
+    case "paseo-lumen/theme/lumen-daylight":
+      return "light";
+    default:
+      return null;
+  }
+}
+
 export const PLUGIN_THEME_NAMES = {
   light: "pluginLight",
   dark: "pluginDark",

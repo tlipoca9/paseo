@@ -51,6 +51,8 @@ describe("daemon E2E - session recall RPCs", () => {
       recap: "实现了 FTS5 trigram 会话记忆检索并验证通过。",
     });
 
+    expect((await ctx.client.searchSessionRecall({ query: "  " })).hits).toEqual([]);
+
     // Search with 2-char Chinese fallback
     const zh2 = await ctx.client.searchSessionRecall({ query: "日志" });
     expect(zh2.hits).toHaveLength(1);
@@ -65,10 +67,26 @@ describe("daemon E2E - session recall RPCs", () => {
     expect(en.hits[0]?.agentId).toBe(agent.id);
     expect(en.hits[0]?.matchSeq).toBe(2);
 
+    const summary = await ctx.client.searchSessionRecall({ query: "验证通过" });
+    expect(summary.hits).toMatchObject([
+      {
+        agentId: agent.id,
+        matchSource: "topic",
+        matchSeq: null,
+        snippet: "实现了 FTS5 trigram 会话记忆检索并验证通过。",
+      },
+    ]);
+
+    // Manual rename on an already-indexed session updates FTS via agent_state subscription.
+    await ctx.daemon.daemon.agentManager.setTitle(agent.id, "重命名后的会话标题");
+    await expect
+      .poll(async () => (await ctx.client.searchSessionRecall({ query: "重命名后" })).hits)
+      .toMatchObject([{ agentId: agent.id, title: "重命名后的会话标题" }]);
+
     // Fetch recap by agentId and by workspaceId
     const recapByAgent = await ctx.client.getSessionRecap({ agentId: agent.id });
     expect(recapByAgent.agentId).toBe(agent.id);
-    expect(recapByAgent.title).toBe("FTS5 记忆检索测试");
+    expect(recapByAgent.title).toBe("重命名后的会话标题");
     expect(recapByAgent.recap).toBe("实现了 FTS5 trigram 会话记忆检索并验证通过。");
     expect(recapByAgent.topics).toHaveLength(1);
 

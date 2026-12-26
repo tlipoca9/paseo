@@ -3189,8 +3189,6 @@ export const fr: TranslationResources = {
         options: {
           light: "Clair",
           dark: "Sombre",
-          warmDark: "Sombre chaleureux",
-          paperLight: "Papier clair",
           lumenTwilight: "Lumen crépuscule",
           zinc: "Zinc",
           midnight: "Minuit",
@@ -3266,6 +3264,14 @@ export const fr: TranslationResources = {
         contentWidthWide: "Large",
         contentWidthFull: "Pleine largeur",
         contentWidthCustom: "Largeur personnalisée · {{width}} px",
+        desktopSidebarMode: "Style de barre latérale",
+        desktopSidebarModeHint: "La barre d’icônes garde les actions principales accessibles et ouvre la liste à la demande",
+        desktopSidebarModeRail: "Barre d’icônes",
+        desktopSidebarModeDock: "Barre complète",
+        startupHome: "Page de démarrage",
+        startupHomeHint: "Écran affiché à l’ouverture de Paseo",
+        startupHomeBoard: "Tableau",
+        startupHomeLastWorkspace: "Dernier espace",
       },
       syntax: {
         title: "Syntaxe",

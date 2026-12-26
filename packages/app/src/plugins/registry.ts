@@ -254,7 +254,7 @@ export class PluginRegistry {
       const runtime = this.dependencies.createRuntime(installation, audio);
       const evaluateBundle = getPluginBundleEvaluator();
       const evaluated = evaluateBundle(
-        { serverId, pluginId: entry.id },
+        { serverId, pluginId: entry.id, signal: installation.lifetime.signal },
         entry.clientBundle,
         runtime,
         () => this.publish(),

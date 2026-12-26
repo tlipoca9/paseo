@@ -1,0 +1,262 @@
+/* RNW sets font-family on individual nodes. Keep marked code subtrees independent. */
+:is(#root, #overlay-root) *:not([data-pmono], [data-pmono] *, .paseo-kbd, .paseo-kbd *) {
+  font-family: var(--paseo-ui-font);
+}
+
+/* A single filled primary action, neutral controls, then secondary hints.
+   Geometry and typography follow the host's spacing, radius and font ramps. */
+:is(
+  .paseo-btn,
+  .paseo-icon-btn,
+  .paseo-seg,
+  .paseo-seg > :where(button),
+  .paseo-disclosure,
+  .paseo-input
+) {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding-inline: var(--paseo-spacing-3);
+  padding-block: 0;
+  margin: 0;
+  font: 500 var(--paseo-font-size-ui) / 1 var(--paseo-ui-font);
+  line-height: 1;
+  color: var(--paseo-fg);
+  background-color: var(--paseo-surface-2);
+  border: 1px solid var(--paseo-border);
+  border-radius: var(--paseo-radius-control);
+  transition-property: color, background-color, border-color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+
+:is(.paseo-btn, .paseo-icon-btn, .paseo-seg, .paseo-seg > :where(button), .paseo-disclosure) {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--paseo-spacing-2);
+  cursor: pointer;
+}
+
+.paseo-btn {
+  border-radius: var(--paseo-radius-pill);
+}
+
+.paseo-icon-btn {
+  width: 32px;
+  padding-inline: 0;
+}
+
+.paseo-disclosure {
+  justify-content: flex-start;
+}
+
+:is(
+  .paseo-icon-btn,
+  .paseo-disclosure,
+  .paseo-seg > :where(button),
+  .paseo-btn:where([data-variant="ghost"])
+) {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--paseo-fg-muted);
+}
+
+.paseo-seg {
+  gap: 2px;
+  padding-inline: 2px;
+  background-color: var(--paseo-surface-0);
+  cursor: default;
+}
+
+.paseo-seg > button {
+  min-height: 26px;
+  padding-inline: var(--paseo-spacing-2);
+  border-radius: var(--paseo-radius-sm);
+  font-size: var(--paseo-font-size-sm);
+}
+
+.paseo-input {
+  min-width: 0;
+  background-color: var(--paseo-surface-1);
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.paseo-search {
+  display: contents;
+}
+
+.paseo-input::placeholder {
+  color: var(--paseo-fg-muted);
+}
+
+@media (hover: hover) {
+  :is(
+    .paseo-btn,
+    .paseo-icon-btn,
+    .paseo-seg > :where(button),
+    .paseo-disclosure,
+    .paseo-input
+  ):hover {
+    color: var(--paseo-fg);
+    background-color: var(--paseo-surface-hover);
+  }
+}
+
+:is(.paseo-btn, .paseo-icon-btn, .paseo-seg > :where(button)):is(
+  [aria-selected="true"],
+  [aria-pressed="true"]
+) {
+  color: var(--paseo-fg);
+  background-color: var(--paseo-surface-selected);
+}
+
+:is(.paseo-btn, .paseo-icon-btn, .paseo-seg > :where(button), .paseo-disclosure):active {
+  background-color: var(--paseo-surface-active);
+}
+
+.paseo-btn[data-variant="primary"] {
+  color: var(--paseo-accent-fg);
+  background-color: var(--paseo-accent);
+  border-color: transparent;
+}
+
+.paseo-btn[data-variant="destructive"] {
+  color: var(--paseo-danger-fg);
+  background-color: var(--paseo-danger);
+  border-color: transparent;
+}
+
+@media (hover: hover) {
+  .paseo-btn:where([data-variant="primary"]):hover {
+    background-color: var(--paseo-accent-hover);
+  }
+  .paseo-btn:where([data-variant="destructive"]):hover {
+    background-color: var(--paseo-danger-hover);
+  }
+}
+
+.paseo-btn:where([data-variant="primary"]):active {
+  background-color: var(--paseo-accent-active);
+}
+
+.paseo-btn:where([data-variant="destructive"]):active {
+  background-color: var(--paseo-danger-hover);
+}
+
+:is(
+    .paseo-btn,
+    .paseo-icon-btn,
+    .paseo-seg > :where(button),
+    .paseo-input,
+    .paseo-disclosure
+  ):focus:not(:focus-visible),
+.paseo-input[data-paseo-pointer-focus]:focus {
+  border-color: var(--paseo-border-strong);
+  outline: none;
+}
+
+:is(
+  .paseo-btn,
+  .paseo-icon-btn,
+  .paseo-seg > :where(button),
+  .paseo-input,
+  .paseo-disclosure,
+  [data-paseo-control],
+  .paseo-field
+):focus-visible,
+[role="button"]:has(> .paseo-field):focus-visible,
+.paseo-field:has(:focus-visible:not([data-paseo-pointer-focus])),
+.paseo-search > :has(input:focus-visible:not([data-paseo-pointer-focus])) {
+  outline: 2px solid var(--paseo-ring);
+  outline-offset: 1px;
+}
+
+:is(.paseo-btn, .paseo-icon-btn, .paseo-seg > :where(button), .paseo-input, .paseo-disclosure):is(
+  :disabled,
+  [aria-disabled="true"]
+) {
+  cursor: not-allowed;
+  color: var(--paseo-fg-disabled);
+  background-color: var(--paseo-surface-disabled);
+  border-color: var(--paseo-border-disabled);
+}
+
+.paseo-card,
+.paseo-modal {
+  box-sizing: border-box;
+  padding: var(--paseo-spacing-4);
+  color: var(--paseo-fg);
+  background: var(--paseo-surface-1);
+  border: 1px solid var(--paseo-border);
+  border-radius: var(--paseo-radius-panel);
+  box-shadow: inset 0 1px var(--paseo-top-edge);
+}
+
+.paseo-modal {
+  padding: var(--paseo-spacing-6);
+  border-radius: var(--paseo-radius-sheet);
+  box-shadow:
+    inset 0 1px var(--paseo-top-edge),
+    var(--paseo-shadow-lg);
+}
+
+.paseo-badge,
+.paseo-kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--paseo-spacing-1);
+  padding: 2px var(--paseo-spacing-2);
+  background: var(--paseo-surface-2);
+  color: var(--paseo-fg-muted);
+  border-radius: var(--paseo-radius-sm);
+  font: 500 var(--paseo-font-size-sm) / 1.25 var(--paseo-ui-font);
+}
+
+.paseo-kbd {
+  padding-inline: var(--paseo-spacing-1);
+  font-family: var(--paseo-mono-font);
+  border: 1px solid var(--paseo-border-strong);
+}
+
+/* Label leaves only. Never translate a mixed icon, shortcut or avatar container. */
+:is(span.paseo-label, [data-paseo-label]):not(
+  :has(*),
+  svg *,
+  kbd *,
+  .paseo-kbd *,
+  .paseo-dot *,
+  .paseo-avatar *,
+  svg,
+  kbd,
+  .paseo-kbd,
+  .paseo-dot,
+  [data-paseo-dot],
+  .paseo-avatar
+) {
+  position: relative;
+  top: var(--paseo-optical-y);
+}
+
+@media (pointer: coarse) {
+  :is(.paseo-btn, .paseo-icon-btn, .paseo-input, .paseo-disclosure, .paseo-seg > :where(button)) {
+    min-height: 44px;
+  }
+  .paseo-icon-btn {
+    width: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(
+    .paseo-btn,
+    .paseo-icon-btn,
+    .paseo-seg,
+    .paseo-seg > :where(button),
+    .paseo-input,
+    .paseo-disclosure
+  ) {
+    transition: none;
+  }
+}

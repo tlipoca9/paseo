@@ -1,7 +1,6 @@
 import { types } from "node:util";
 import type { PluginSubscriptionContract } from "@getpaseo/plugin";
-import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerPaseoApi, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/plugin";
 import type { PluginProcessMessage, PluginProcessRequest } from "./plugin-process-protocol.js";
 
@@ -50,7 +49,7 @@ export class PluginSubscriptionHandlers {
     return [...this.registered.keys()].sort();
   }
 
-  start(message: SubscribeRequest, paseo: PaseoApi): void {
+  start(message: SubscribeRequest, paseo: PluginServerPaseoApi): void {
     const { requestId, subscriptionId } = message;
     const registered = this.registered.get(message.method);
     if (!registered) {

@@ -1,3 +1,4 @@
+import { isPasteCard, type PasteCard } from "./smart-paste";
 import type { SelectedFile } from "@/attachments/selected-file";
 import { prepareImageAttachmentsForSend } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
@@ -17,7 +18,6 @@ import type { StagedProviderSwitch } from "@/composer/provider-switch";
 import type {
   AttachmentMetadata,
   ComposerAttachment,
-  InternalLinkComposerAttachment,
   UserComposerAttachment,
 } from "@/attachments/types";
 import { isWorkspaceAttachment } from "@/attachments/workspace-attachment-utils";
@@ -456,15 +456,7 @@ export interface OpenComposerAttachmentInput {
   setLightboxMetadata: (metadata: AttachmentMetadata) => void;
   openWorkspaceAttachment: (input: { attachment: ComposerAttachment }) => boolean;
   openExternalUrl: (url: string) => void;
-  openWeWorkAttachment?: (
-    attachment: Extract<ComposerAttachment, { kind: "wework_message" }>,
-  ) => void;
-  openInternalLinkAttachment?: (
-    attachment: Extract<ComposerAttachment, { kind: "internal_link" }>,
-  ) => void;
-  openSessionRefAttachment?: (
-    attachment: Extract<ComposerAttachment, { kind: "session_ref" }>,
-  ) => void;
+  openPasteCard?: (card: PasteCard) => void;
 }
 
 export function openComposerAttachment(input: OpenComposerAttachmentInput): void {
@@ -475,20 +467,9 @@ export function openComposerAttachment(input: OpenComposerAttachmentInput): void
   if (input.attachment.kind === "file" || input.attachment.kind === "workspace_file") {
     return;
   }
-  if (input.attachment.kind === "wework_message") {
-    input.openWeWorkAttachment?.(input.attachment);
-    return;
-  }
-  if (input.attachment.kind === "internal_link") {
-    if (input.openInternalLinkAttachment) {
-      input.openInternalLinkAttachment(input.attachment);
-    } else {
-      input.openExternalUrl(input.attachment.url);
-    }
-    return;
-  }
-  if (input.attachment.kind === "session_ref") {
-    input.openSessionRefAttachment?.(input.attachment);
+  if (isPasteCard(input.attachment)) {
+    if (input.openPasteCard) input.openPasteCard(input.attachment);
+    else if (input.attachment.kind === "internal_link") input.openExternalUrl(input.attachment.url);
     return;
   }
   if (input.attachment.kind === "agent_attachment") {
@@ -503,46 +484,6 @@ export function openComposerAttachment(input: OpenComposerAttachmentInput): void
     return;
   }
   input.openExternalUrl(input.attachment.item.url);
-}
-
-export function addSessionRefAttachment(
-  current: UserComposerAttachment[],
-  incoming: Extract<UserComposerAttachment, { kind: "session_ref" }>,
-): UserComposerAttachment[] {
-  const existingIdx = current.findIndex(
-    (attachment) => attachment.kind === "session_ref" && attachment.id === incoming.id,
-  );
-  if (existingIdx !== -1) {
-    const next = [...current];
-    next[existingIdx] = incoming;
-    return next;
-  }
-  return [...current, incoming];
-}
-
-export function addInternalLinkAttachments(
-  current: UserComposerAttachment[],
-  incoming: readonly InternalLinkComposerAttachment[],
-): UserComposerAttachment[] {
-  if (incoming.length === 0) return current;
-  const existingIds = new Set<string>();
-  const existingUrls = new Set<string>();
-  for (const attachment of current) {
-    if (attachment.kind === "internal_link") {
-      existingIds.add(attachment.id);
-      existingUrls.add(attachment.url);
-    }
-  }
-  const toAdd: InternalLinkComposerAttachment[] = [];
-  for (const attachment of incoming) {
-    if (existingIds.has(attachment.id) || existingUrls.has(attachment.url)) {
-      continue;
-    }
-    existingIds.add(attachment.id);
-    existingUrls.add(attachment.url);
-    toAdd.push(attachment);
-  }
-  return toAdd.length === 0 ? current : [...current, ...toAdd];
 }
 
 export function buildForgeAttachment(item: ForgeSearchItem): UserComposerAttachment {

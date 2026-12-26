@@ -1,3 +1,4 @@
+import { mergePasteCards } from "./smart-paste";
 import { describe, expect, it, vi } from "vitest";
 import type {
   AgentAttachment,
@@ -22,7 +23,6 @@ import {
   type MessageSubmissionRecord,
 } from "@/composer/submission/model";
 import {
-  addInternalLinkAttachments,
   uploadFileAttachments,
   cancelComposerAgent,
   dispatchComposerAgentMessage,
@@ -1371,13 +1371,13 @@ describe("internal link composer attachments", () => {
 
   it("appends unique internal links and deduplicates by id and url", () => {
     const initial: UserComposerAttachment[] = [];
-    const afterFirst = addInternalLinkAttachments(initial, [gongfengAttachment]);
+    const afterFirst = mergePasteCards(initial, [gongfengAttachment]);
     expect(afterFirst).toEqual([gongfengAttachment]);
 
-    const afterDuplicateId = addInternalLinkAttachments(afterFirst, [gongfengAttachment]);
+    const afterDuplicateId = mergePasteCards(afterFirst, [gongfengAttachment]);
     expect(afterDuplicateId).toBe(afterFirst);
 
-    const afterDuplicateUrl = addInternalLinkAttachments(afterFirst, [
+    const afterDuplicateUrl = mergePasteCards(afterFirst, [
       { ...gongfengAttachment, id: "different-id" },
       iwikiAttachment,
       iwikiAttachment,
@@ -1386,16 +1386,16 @@ describe("internal link composer attachments", () => {
   });
 
   it("opens internal link attachment preview when provided, otherwise falls back to external URL", () => {
-    const openInternalLinkAttachment = vi.fn();
+    const openPasteCard = vi.fn();
     const openExternalUrl = vi.fn();
     openComposerAttachment({
       attachment: gongfengAttachment,
       setLightboxMetadata: vi.fn(),
       openWorkspaceAttachment: vi.fn(() => false),
       openExternalUrl,
-      openInternalLinkAttachment,
+      openPasteCard,
     });
-    expect(openInternalLinkAttachment).toHaveBeenCalledWith(gongfengAttachment);
+    expect(openPasteCard).toHaveBeenCalledWith(gongfengAttachment);
     expect(openExternalUrl).not.toHaveBeenCalled();
 
     openComposerAttachment({

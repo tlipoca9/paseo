@@ -7,6 +7,9 @@ export type {
 } from "./usage.js";
 export type {
   PluginHandlerContext,
+  PluginServerPaseoApi,
+  PluginSessionSearchInput,
+  PluginSessionSearchHit,
   PluginServerContext,
   PluginServerContribution,
   PluginSettings,

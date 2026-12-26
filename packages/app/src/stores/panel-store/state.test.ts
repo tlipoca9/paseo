@@ -245,4 +245,23 @@ describe("panel-store wide navigation overlay", () => {
       expect(usePanelStore.getState().mobilePanel.revision).toBeGreaterThan(openedRevision);
     },
   );
+
+  it("routes wide layout open/close/select to the overlay drawer while desktop icon rail owns the left edge", () => {
+    const panels = usePanelStore.getState();
+    panels.applyPanelLayout({
+      isCompact: false,
+      leftSidebar: "overlay",
+      overlayLeftSidebar: true,
+    });
+    expect(selectIsAgentListOpen(usePanelStore.getState(), { isCompact: false })).toBe(false);
+
+    usePanelStore.getState().openAgentListForLayout({ isCompact: false });
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent-list");
+    expect(usePanelStore.getState().desktop.agentListOpen).toBe(false);
+    expect(selectIsAgentListOpen(usePanelStore.getState(), { isCompact: false })).toBe(true);
+
+    usePanelStore.getState().closeAgentListForLayout({ isCompact: false });
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent");
+    expect(selectIsAgentListOpen(usePanelStore.getState(), { isCompact: false })).toBe(false);
+  });
 });

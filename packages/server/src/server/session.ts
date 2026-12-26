@@ -8241,7 +8241,7 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "search_session_recall_request" }>,
   ): Promise<void> {
     try {
-      if (!this.sessionRecallIndex) {
+      if (!this.sessionRecallIndex || !request.query.trim()) {
         this.emit({
           type: "search_session_recall_response",
           payload: {
@@ -8281,6 +8281,8 @@ export class Session {
         return placement;
       };
 
+      // The wire protocol distinguishes message hits from session metadata only.
+      const wireSource = (source: string) => source === "timeline" ? "timeline" : "topic";
       const hits: import("@getpaseo/protocol/messages").SessionRecallHit[] = [];
       for (const match of rawMatches) {
         const live = this.agentManager.getAgent(match.agentId);
@@ -8291,7 +8293,7 @@ export class Session {
         if (live?.internal || stored?.internal) {
           continue;
         }
-        const workspaceId = live?.workspaceId ?? stored?.workspaceId ?? match.workspaceId ?? null;
+        const workspaceId = live?.workspaceId ?? stored?.workspaceId ?? match.workspaceId;
         if (request.workspaceId && workspaceId !== request.workspaceId) {
           continue;
         }
@@ -8314,7 +8316,7 @@ export class Session {
           title: stored?.title ?? null,
           workspaceName: placement?.workspaceName ?? null,
           projectName: placement?.projectName ?? null,
-          matchSource: match.matchSource,
+          matchSource: wireSource(match.matchSource),
           snippet: match.snippet,
           matchSeq: match.matchSeq,
           recap: match.recap,
