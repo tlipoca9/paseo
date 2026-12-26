@@ -487,8 +487,6 @@ export interface PaseoDaemon {
   stop(options?: { keepTerminals?: boolean }): Promise<void>;
   getListenTarget(): ListenTarget | null;
   getServerId(): string;
-  getPhysicalWebSocketCount(): number;
-  getActiveMuxConnectionCount(): number;
 }
 
 export interface PaseoDaemonDependencies {
@@ -664,7 +662,13 @@ export async function createPaseoDaemon(
     modules: [timelineSchema, agentMessageQueueSchema, sessionRecallSchema],
     logger: rootLogger.child({ module: "database" }),
   });
-  const timeline = createStoredAgentTimeline(database);
+  let timeline: AgentTimeline;
+  try {
+    timeline = createStoredAgentTimeline(database);
+  } catch (error) {
+    database.close();
+    throw error;
+  }
   const agentMessageQueueStore = createSqliteAgentMessageQueueStore(database);
   const sessionRecallIndex = new SessionRecallIndex({
     database,
@@ -2499,8 +2503,6 @@ async function assemblePaseoDaemon({
     stop,
     getListenTarget: () => boundListenTarget,
     getServerId: () => serverId,
-    getPhysicalWebSocketCount: () => wsServer?.getPhysicalSocketCount() ?? 0,
-    getActiveMuxConnectionCount: () => wsServer?.getActiveMuxConnectionCount() ?? 0,
   };
 }
 

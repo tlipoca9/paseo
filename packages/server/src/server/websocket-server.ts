@@ -20,19 +20,8 @@ import { runQueuedProviderSwitch } from "./agent/provider-switch-turn.js";
 import { loadAgentHistory } from "./agent/agent-loading.js";
 import { createToolHosts } from "./agent/host-operations/index.js";
 import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
-import {
-  BINARY_STREAM_ENCODING_V1,
-  negotiateServerMultiplex,
-  negotiateServerStreamEncoding,
-  type StreamDataEncoding,
-} from "@getpaseo/protocol/transport-negotiation";
-import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
-import { LocalMuxEndpoint, VirtualMuxSocket } from "./local-mux/endpoint.js";
-import {
-  isBinaryStreamEligibleMessage,
-  tryEncodeBinaryStreamSessionMessage,
-} from "./local-mux/stream-encoding.js";
+import { BINARY_STREAM_ENCODING_V1, PROTOCOL_BUILD_HASH, createBinaryStreamDispatcher } from "./binary-stream-encoding.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
 import {
   buildConnectedClientsSnapshot,
@@ -721,7 +710,6 @@ export class VoiceAssistantWebSocketServer {
   private readonly logger: pino.Logger;
   private readonly wss: WebSocketServer;
   private readonly hostLinks = new Map<WebSocketLike, DaemonLinkEndpoint>();
-  private readonly muxEndpoints = new Map<WebSocketLike, LocalMuxEndpoint>();
   private readonly networkTunnel = new NetworkTunnelService();
   private readonly handedOffTunnelSockets = new WeakSet<WebSocketLike>();
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
@@ -729,9 +717,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly socketLocalEndpoints = new WeakMap<object, string>();
   private readonly socketViaSessionIds = new WeakMap<WebSocketLike, string>();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
-  private readonly socketStreamEncoding = new WeakMap<WebSocketLike, StreamDataEncoding>();
-  private readonly socketOriginalRequests = new WeakMap<WebSocketLike, unknown>();
-  private readonly socketHeaderAdmissions = new WeakMap<WebSocketLike, SessionAdmission | null>();
+  private readonly binaryStream = createBinaryStreamDispatcher();
   private readonly externalSessionsByKey: Map<string, ReconnectableSessionConnection> = new Map();
   private readonly pluginSocketIds = new WeakMap<WebSocketLike, string>();
   private readonly pluginSocketCleanup = new WeakMap<WebSocketLike, () => void>();
@@ -1329,14 +1315,6 @@ export class VoiceAssistantWebSocketServer {
     );
   }
 
-  public getPhysicalSocketCount(): number {
-    return this.wss.clients.size;
-  }
-
-  public getActiveMuxConnectionCount(): number {
-    return this.muxEndpoints.size;
-  }
-
   public async publishWorkspaceUpdates(workspaceIds: Iterable<string>): Promise<void> {
     const ids = Array.from(workspaceIds);
     await Promise.all(
@@ -1513,24 +1491,6 @@ export class VoiceAssistantWebSocketServer {
       cleanupPromises.push(this.closeSocketForShutdown(ws));
     }
 
-    const muxPhysicalSockets = Array.from(this.muxEndpoints.keys());
-    for (const endpoint of this.muxEndpoints.values()) {
-      endpoint.close(WS_CLOSE_SERVER_SHUTDOWN, "Server shutting down");
-    }
-    this.muxEndpoints.clear();
-    for (const ws of muxPhysicalSockets) {
-      cleanupPromises.push(
-        new Promise<void>((resolve) => {
-          if (ws.readyState === 3) {
-            resolve();
-            return;
-          }
-          ws.once("close", () => resolve());
-          ws.close();
-        }),
-      );
-    }
-
     await Promise.all(cleanupPromises);
     this.providerSnapshotManager.destroy();
     await this.checkoutDiffManager.dispose();
@@ -1573,50 +1533,21 @@ export class VoiceAssistantWebSocketServer {
     message: WSOutboundMessage,
     reportRejection = false,
   ): void {
-    const writableSockets = this.filterAuthorizedSockets(sockets, message, reportRejection);
-    if (writableSockets.length === 0) return;
-
-    const jsonSockets: WebSocketLike[] = [];
-    const binarySockets: WebSocketLike[] = [];
-    const binaryEligible = isBinaryStreamEligibleMessage(message);
-
-    for (const ws of writableSockets) {
-      if (binaryEligible && this.socketStreamEncoding.get(ws) === BINARY_STREAM_ENCODING_V1) {
-        binarySockets.push(ws);
-      } else {
-        jsonSockets.push(ws);
-      }
-    }
-
-    if (binarySockets.length > 0) {
-      const binaryFrame = tryEncodeBinaryStreamSessionMessage(message);
-      if (binaryFrame !== null) {
-        for (const ws of binarySockets) {
-          this.sendFrameToClient(ws, binaryFrame, binaryFrame.byteLength, () => {
-            this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
-          });
-        }
-      } else {
-        jsonSockets.push(...binarySockets);
-      }
-    }
-
-    if (jsonSockets.length === 0) return;
-    const serialized = this.serializeJsonMessage(message);
-    if (!serialized) return;
-    for (const ws of jsonSockets) {
-      this.sendFrameToClient(ws, serialized.payload, serialized.bytes, () => {
+    const prepared = this.prepareJsonDelivery(sockets, message, reportRejection);
+    if (!prepared) return;
+    for (const { ws, payload, bytes } of prepared) {
+      this.sendFrameToClient(ws, payload, bytes, () => {
         this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
       });
     }
   }
 
-  private filterAuthorizedSockets(
+  private prepareJsonDelivery(
     sockets: Iterable<WebSocketLike>,
     message: WSOutboundMessage,
     reportRejection: boolean,
-  ): WebSocketLike[] {
-    return [...sockets].filter((ws) => {
+  ) {
+    const writableSockets = [...sockets].filter((ws) => {
       if (
         message.type === "session" &&
         this.sessions.get(ws)?.session.delivery.permits(ws, message.message) !== true
@@ -1636,22 +1567,11 @@ export class VoiceAssistantWebSocketServer {
       }
       return this.ensureOutboundCapacity(ws, 0);
     });
-  }
-
-  private serializeJsonMessage(
-    message: WSOutboundMessage,
-  ): { payload: string; bytes: number } | null {
-    try {
-      const payload = JSON.stringify(message);
-      return { payload, bytes: outboundFrameByteLength(payload) };
-    } catch (err) {
-      this.logger.warn({ err }, "ws_serialize_failed");
+    if (writableSockets.length === 0) {
       return null;
     }
-  }
 
-  private isLocalMuxSocket(ws: WebSocketLike): boolean {
-    return ws instanceof VirtualMuxSocket || this.socketIdentities.get(ws)?.peer === "local_ipc";
+    return this.binaryStream.prepareDeliveries(writableSockets, message, this.logger);
   }
 
   private sendHelloResponse(
@@ -1659,12 +1579,9 @@ export class VoiceAssistantWebSocketServer {
     connection: SessionConnection,
     hello: WSHelloMessage,
   ): void {
-    this.socketStreamEncoding.set(ws, negotiateServerStreamEncoding(hello.capabilities));
+    this.binaryStream.setSocketEncoding(ws, hello.capabilities);
     // The peer learns our support from this ordinary response before receiving chunks.
-    this.sendToClient(
-      ws,
-      this.createServerInfoMessage(connection, { multiplex: this.isLocalMuxSocket(ws) }),
-    );
+    this.sendToClient(ws, this.createServerInfoMessage(connection));
     this.chunkedSocket(ws).enabled = hello.capabilities?.[CLIENT_CAPS.binaryChunkingV1] === true;
   }
 
@@ -1683,9 +1600,6 @@ export class VoiceAssistantWebSocketServer {
             logFields: { err },
           }),
         send: (frame, waitForDrain) => {
-          if (ws instanceof VirtualMuxSocket) {
-            return ws.send(frame);
-          }
           const params = {
             socket: ws,
             frame,
@@ -1731,30 +1645,10 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     message: WSOutboundMessage,
   ): Promise<void> {
-    const writableSockets = this.filterAuthorizedSockets([ws], message, true);
-    if (writableSockets.length === 0) throw new Error("Source message delivery unavailable");
-
-    if (
-      isBinaryStreamEligibleMessage(message) &&
-      this.socketStreamEncoding.get(ws) === BINARY_STREAM_ENCODING_V1
-    ) {
-      const binaryFrame = tryEncodeBinaryStreamSessionMessage(message);
-      if (binaryFrame !== null) {
-        try {
-          await this.sendSocketFrame(ws, binaryFrame, binaryFrame.byteLength, true);
-          this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
-          return;
-        } catch (err) {
-          this.logger.warn({ err }, "ws_send_failed");
-          throw err;
-        }
-      }
-    }
-
-    const serialized = this.serializeJsonMessage(message);
-    if (!serialized) throw new Error("Source message delivery unavailable");
+    const prepared = this.prepareJsonDelivery([ws], message, true)?.[0];
+    if (!prepared) throw new Error("Source message delivery unavailable");
     try {
-      await this.sendSocketFrame(ws, serialized.payload, serialized.bytes, true);
+      await this.sendSocketFrame(ws, prepared.payload, prepared.bytes, true);
       this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");
@@ -1806,7 +1700,6 @@ export class VoiceAssistantWebSocketServer {
 
   private ensureOutboundCapacity(ws: WebSocketLike, frameBytes: number): boolean {
     if (ws.readyState !== 1) return false;
-    if (ws instanceof VirtualMuxSocket) return true;
     if (
       physicalSocketHasCapacity(
         { bufferedAmount: this.socketBufferedAmount(ws) ?? undefined },
@@ -1892,10 +1785,6 @@ export class VoiceAssistantWebSocketServer {
 
     const requestMetadata = extractSocketRequestMetadata(request);
     const identity = createWebSocketConnectionIdentity(requestMetadata, metadata);
-    if (request !== undefined) {
-      this.socketOriginalRequests.set(ws, request);
-    }
-    this.socketHeaderAdmissions.set(ws, admission);
     if (requestMetadata.localEndpoint)
       this.socketLocalEndpoints.set(ws, requestMetadata.localEndpoint);
     this.socketIdentities.set(ws, identity);
@@ -2095,16 +1984,7 @@ export class VoiceAssistantWebSocketServer {
       connectedHosts: this.connectedHosts,
       tunnelManager: this.tunnelManager ?? undefined,
       getSourceLocalEndpoint: (source) => this.socketLocalEndpoints.get(source),
-      getConnectedHostBufferedAmount: () => {
-        let total = 0;
-        for (const socket of this.sessions.keys()) {
-          if (socket instanceof VirtualHostSocket || socket instanceof VirtualMuxSocket) continue;
-          const buffered = this.socketBufferedAmount(socket);
-          if (buffered === null) return null;
-          total += buffered;
-        }
-        return total;
-      },
+      getConnectedHostBufferedAmount: (source) => source instanceof VirtualHostSocket ? 0 : (options.getTransportBufferedAmount?.(source) ?? null),
       sourceId: options.sourceId,
       browserToolsBroker: this.browserToolsBroker,
       clientId: options.clientId,
@@ -2341,10 +2221,8 @@ export class VoiceAssistantWebSocketServer {
     }
 
     this.clearPendingConnection(ws);
-    const admitted = this.finalizeHelloAdmission(pending, message);
-    if (await this.tryUpgradePhysicalSocketToLocalMux({ ws, message, pending, pluginId })) {
-      return;
-    }
+    const admitted = applySessionPermissionCeiling(pending.admission, message.sessionPermissions);
+    pending.admission = admitted;
     pending.identity.clientId = clientId;
     if (message.appVersion) {
       pending.identity.appVersion = message.appVersion;
@@ -2399,68 +2277,6 @@ export class VoiceAssistantWebSocketServer {
       },
       "Client connected via hello",
     );
-  }
-
-  private finalizeHelloAdmission(
-    pending: PendingConnection,
-    message: WSHelloMessage,
-  ): SessionAdmission {
-    if (!pending.admission) {
-      throw new Error("Admitted hello has no session admission");
-    }
-    const admitted = applySessionPermissionCeiling(pending.admission, message.sessionPermissions);
-    pending.admission = admitted;
-    return admitted;
-  }
-
-  private async tryUpgradePhysicalSocketToLocalMux(params: {
-    ws: WebSocketLike;
-    message: WSHelloMessage;
-    pending: PendingConnection;
-    pluginId: string | undefined;
-  }): Promise<boolean> {
-    const { ws, message, pending, pluginId } = params;
-    if (
-      ws instanceof VirtualMuxSocket ||
-      pluginId !== undefined ||
-      !negotiateServerMultiplex(message.capabilities, pending.identity.peer === "local_ipc")
-    ) {
-      return false;
-    }
-    const admitted = pending.admission;
-    if (!admitted) {
-      return false;
-    }
-    await this.upgradePhysicalSocketToLocalMux({ ws, message, admitted });
-    return true;
-  }
-
-  private async upgradePhysicalSocketToLocalMux(params: {
-    ws: WebSocketLike;
-    message: WSHelloMessage;
-    admitted: SessionAdmission;
-  }): Promise<void> {
-    const { ws, message, admitted } = params;
-    const originalRequest = this.socketOriginalRequests.get(ws);
-    const headerAdmission = this.socketHeaderAdmissions.get(ws) ?? null;
-
-    this.socketIdentities.delete(ws);
-    this.applicationSocketLease.release(ws);
-    this.chunkedSockets.delete(ws);
-
-    const muxEndpoint = new LocalMuxEndpoint({
-      physicalSocket: ws,
-      admitChannel: (channelSocket) => {
-        void this.attachSocket(channelSocket, originalRequest, undefined, false, headerAdmission);
-      },
-      onClose: () => {
-        this.muxEndpoints.delete(ws);
-      },
-    });
-    this.muxEndpoints.set(ws, muxEndpoint);
-
-    const bootstrapSocket = muxEndpoint.openBootstrapChannel();
-    await this.attachSocket(bootstrapSocket, originalRequest, undefined, false, admitted, message);
   }
 
   private handleHelloSafely(params: {
@@ -2659,10 +2475,7 @@ export class VoiceAssistantWebSocketServer {
     connection.session.setHostSource(sourceId);
   }
 
-  private buildServerInfoStatusPayload(
-    connection: SessionConnection,
-    options?: { multiplex?: boolean },
-  ): ServerInfoStatusPayload {
+  private buildServerInfoStatusPayload(connection: SessionConnection): ServerInfoStatusPayload {
     const machineKind = getCachedHostMachineKind();
     const session = connection.session;
     const passwordStatus = this.passwordStore.getStatus();
@@ -2937,9 +2750,6 @@ export class VoiceAssistantWebSocketServer {
         providerShownModels: true,
         // COMPAT(uploadedImageAttachments): added in v0.18.2, remove gate after 2027-06-01.
         uploadedImageAttachments: true,
-        // COMPAT(localTransportMultiplex): added in v0.18.2, remove fallback after 2027-06-01.
-        ...(options?.multiplex ? { multiplex: true } : {}),
-        // COMPAT(binaryStreamV1): added in v0.18.2, remove JSON fallback after 2027-06-01.
         encoding: BINARY_STREAM_ENCODING_V1,
         // COMPAT(daemonPasswordManagement): added in v0.19.x, remove gate after 2027-06-15.
         daemonPasswordManagement: true,
@@ -2947,15 +2757,12 @@ export class VoiceAssistantWebSocketServer {
     };
   }
 
-  private createServerInfoMessage(
-    connection: SessionConnection,
-    options?: { multiplex?: boolean },
-  ): WSOutboundMessage {
+  private createServerInfoMessage(connection: SessionConnection): WSOutboundMessage {
     return {
       type: "session",
       message: {
         type: "status",
-        payload: this.buildServerInfoStatusPayload(connection, options),
+        payload: this.buildServerInfoStatusPayload(connection),
       },
     };
   }
@@ -2978,10 +2785,9 @@ export class VoiceAssistantWebSocketServer {
         )
       )
         continue;
-      const multiplex = [...connection.sockets].some((socket) => this.isLocalMuxSocket(socket));
       connection.session.publish({
         type: "status",
-        payload: this.buildServerInfoStatusPayload(connection, { multiplex }),
+        payload: this.buildServerInfoStatusPayload(connection),
       });
     }
   }
@@ -3144,7 +2950,7 @@ export class VoiceAssistantWebSocketServer {
 
   private bindSocketHandlers(ws: WebSocketLike): void {
     ws.on("message", (...args: unknown[]) => {
-      if (this.handedOffTunnelSockets.has(ws) || this.muxEndpoints.has(ws)) return;
+      if (this.handedOffTunnelSockets.has(ws)) return;
       const data = args[0] as Buffer | ArrayBuffer | Buffer[] | string;
       try {
         this.chunkedSocket(ws).receive(typeof data === "string" ? data : bufferFromWsData(data));
@@ -3155,7 +2961,7 @@ export class VoiceAssistantWebSocketServer {
     });
 
     ws.on("close", async (...args: unknown[]) => {
-      if (this.handedOffTunnelSockets.has(ws) || this.muxEndpoints.has(ws)) return;
+      if (this.handedOffTunnelSockets.has(ws)) return;
       this.chunkedSockets.get(ws)?.close();
       const code = args[0];
       const reason = args[1];
@@ -3166,7 +2972,7 @@ export class VoiceAssistantWebSocketServer {
     });
 
     ws.on("error", async (...args: unknown[]) => {
-      if (this.handedOffTunnelSockets.has(ws) || this.muxEndpoints.has(ws)) return;
+      if (this.handedOffTunnelSockets.has(ws)) return;
       const error = args[0];
       const err = error instanceof Error ? error : new Error(String(error));
       const active = this.sessions.get(ws);

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BinaryStreamMuxOpcode } from "@getpaseo/protocol/binary-frames/stream-mux";
+import { BinaryStreamOpcode } from "@getpaseo/protocol/binary-frames/binary-stream";
 import { PluginFrameOpcode } from "@getpaseo/protocol/binary-frames/plugin";
 import {
   buildDesktopDaemonTransportUrl,
@@ -163,11 +163,11 @@ describe("desktop-daemon-transport", () => {
     expect(() => transportFactory!({ url })).toThrow("Invalid SSH transport target");
   });
 
-  it("transfers binary plugin (0x20-0x2f) and stream (0x38-0x39) ArrayBuffers over MessagePort with 0 base64 and sends credit acks", async () => {
+  it("transfers binary plugin (0x20-0x2f) and stream (0x38-0x39) ArrayBuffers over MessagePort with 0 base64 and sends acks", async () => {
     const port = new FakeMessagePort();
     const rpc = createMessagePortLocalTransportRpc({
       getPort: async () => port,
-      creditReplenishThresholdBytes: 16,
+      ackThresholdBytes: 16,
     });
     const transportFactory = createDesktopDaemonTransportFactory(rpc);
     const transport = transportFactory!({ url: LOCAL_URL });
@@ -205,7 +205,7 @@ describe("desktop-daemon-transport", () => {
 
     // Main delivers a 20-byte binary stream frame (0x38) -> delivered directly as Uint8Array + triggers credit ack.
     const streamPayload = new Uint8Array(20);
-    streamPayload[0] = BinaryStreamMuxOpcode.AgentStream;
+    streamPayload[0] = BinaryStreamOpcode.AgentStream;
     streamPayload[1] = 1;
     streamPayload[19] = 0x7f;
     port.deliverFromMain({
@@ -219,10 +219,10 @@ describe("desktop-daemon-transport", () => {
     expect(received[0]?.data).toBeInstanceOf(Uint8Array);
     expect(Array.from(received[0]!.data as Uint8Array)).toEqual(Array.from(streamPayload));
 
-    const creditPosts = port.posted
+    const ackPosts = port.posted
       .map((entry) => entry.message as LocalTransportPortClientMessage)
-      .filter((msg) => msg.kind === "credit");
-    expect(creditPosts).toEqual([{ kind: "credit", sessionId, bytes: 20 }]);
+      .filter((msg) => msg.kind === "ack");
+    expect(ackPosts).toEqual([{ kind: "ack", sessionId, bytes: 20 }]);
 
     transport.close();
     await Promise.resolve();
@@ -242,7 +242,7 @@ describe("desktop-daemon-transport", () => {
     });
     const unintercept = rpc.attachBinaryFrameConsumer!((sessionId, bytes) => {
       intercepted.push({ sessionId, opcode: bytes[0] ?? 0, length: bytes.byteLength });
-      return bytes[0] === BinaryStreamMuxOpcode.AgentStream;
+      return bytes[0] === BinaryStreamOpcode.AgentStream;
     });
 
     const factory = createDesktopDaemonTransportFactory(rpc);
@@ -258,7 +258,7 @@ describe("desktop-daemon-transport", () => {
     const sessionId = firstOpen!.sessionId;
     port.deliverFromMain({ kind: "open", sessionId });
 
-    const streamBytes = new Uint8Array([BinaryStreamMuxOpcode.AgentStream, 1, 0, 0]);
+    const streamBytes = new Uint8Array([BinaryStreamOpcode.AgentStream, 1, 0, 0]);
     port.deliverFromMain({ kind: "message", sessionId, binary: streamBytes.buffer.slice(0) });
 
     const pluginBytes = new Uint8Array([PluginFrameOpcode.Event, 1, 0x61]);
@@ -266,7 +266,7 @@ describe("desktop-daemon-transport", () => {
 
     // Stream frame was consumed by binary consumer; plugin frame continued to transport.onMessage.
     expect(intercepted).toEqual([
-      { sessionId, opcode: BinaryStreamMuxOpcode.AgentStream, length: 4 },
+      { sessionId, opcode: BinaryStreamOpcode.AgentStream, length: 4 },
       { sessionId, opcode: PluginFrameOpcode.Event, length: 3 },
     ]);
     expect(mainThreadReceived).toHaveLength(1);
@@ -286,5 +286,76 @@ describe("desktop-daemon-transport", () => {
       | undefined;
     expect(workerFirstPost?.kind).toBe("open");
     workerTransport.close();
+  });
+
+  it("never detaches caller Uint8Array or Node Buffer views when sending over a real Node MessageChannel", async () => {
+    const channel = new MessageChannel();
+    const receivedOnMain: LocalTransportPortClientMessage[] = [];
+    channel.port1.addEventListener("message", (event) => {
+      receivedOnMain.push(event.data as LocalTransportPortClientMessage);
+    });
+    channel.port1.start();
+
+    try {
+      const rpc = createMessagePortLocalTransportRpc({
+        getPort: async () => channel.port2 as unknown as MessagePortLike,
+      });
+
+      // 1. Tight Uint8Array (byteOffset === 0, byteLength === buffer.byteLength)
+      const tightUint8 = new Uint8Array([0x38, 0x01, 0x00, 0x02, 0xaa, 0xbb]);
+      // 2. Subarray view into a larger backing ArrayBuffer
+      const backing = new Uint8Array([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+      const subarrayUint8 = backing.subarray(1, 5);
+      // 3. Pooled Node Buffer (Buffer.from shares Node's 8 KiB pool)
+      const nodeBuffer = Buffer.from([0x22, 0x05, 0xde, 0xad, 0xbe, 0xef]);
+      // 4. Sliced Node Buffer (Buffer.prototype.slice shares underlying memory!)
+      const fullNodeBuffer = Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+      const slicedNodeBuffer = fullNodeBuffer.subarray(2, 5);
+
+      await rpc.sendMessage({ sessionId: "s-1", binary: tightUint8 });
+      await rpc.sendMessage({ sessionId: "s-1", binary: subarrayUint8 });
+      await rpc.sendMessage({ sessionId: "s-1", binary: nodeBuffer });
+      await rpc.sendMessage({ sessionId: "s-1", binary: slicedNodeBuffer });
+
+      // Wait for real MessageChannel delivery.
+      await expect.poll(() => receivedOnMain.length).toBe(4);
+
+      // Verify none of the caller views or backing buffers were detached or mutated.
+      expect(tightUint8.byteLength).toBe(6);
+      expect(tightUint8.buffer.byteLength).toBe(6);
+      expect(Array.from(tightUint8)).toEqual([0x38, 0x01, 0x00, 0x02, 0xaa, 0xbb]);
+
+      expect(subarrayUint8.byteLength).toBe(4);
+      expect(backing.buffer.byteLength).toBe(6);
+      expect(Array.from(subarrayUint8)).toEqual([0x11, 0x22, 0x33, 0x44]);
+
+      expect(nodeBuffer.byteLength).toBe(6);
+      expect(nodeBuffer.buffer.byteLength).toBeGreaterThanOrEqual(6);
+      expect(Array.from(nodeBuffer)).toEqual([0x22, 0x05, 0xde, 0xad, 0xbe, 0xef]);
+
+      expect(slicedNodeBuffer.byteLength).toBe(3);
+      expect(fullNodeBuffer.byteLength).toBe(6);
+      expect(Array.from(slicedNodeBuffer)).toEqual([0x03, 0x04, 0x05]);
+
+      // Verify exact bytes arrived at the main port in tight ArrayBuffers.
+      const expectedPayloads = [
+        [0x38, 0x01, 0x00, 0x02, 0xaa, 0xbb],
+        [0x11, 0x22, 0x33, 0x44],
+        [0x22, 0x05, 0xde, 0xad, 0xbe, 0xef],
+        [0x03, 0x04, 0x05],
+      ];
+      for (let i = 0; i < expectedPayloads.length; i += 1) {
+        const msg = receivedOnMain[i];
+        expect(msg?.kind).toBe("send");
+        if (!msg || msg.kind !== "send" || !("binary" in msg)) {
+          throw new Error(`Expected binary send message at index ${i}`);
+        }
+        expect(msg.binary).toBeInstanceOf(ArrayBuffer);
+        expect(Array.from(new Uint8Array(msg.binary))).toEqual(expectedPayloads[i]);
+      }
+    } finally {
+      channel.port1.close();
+      channel.port2.close();
+    }
   });
 });

@@ -1,53 +1,72 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
-import pLimit from "p-limit";
 import { z, ZodError } from "zod";
+import { writeFileAtomic } from "../atomic-file.js";
 import { PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "../private-files.js";
 import { CLIENT_HOST_MODULES, SERVER_HOST_MODULES } from "./compiler-esbuild.js";
 import { PluginManifestSchema, type PluginManifest } from "./manifest.js";
 import { PLUGIN_SDK_SPECIFIERS } from "./plugin-sdk-specifiers.js";
 
-export const COMPILE_CACHE_FORMAT_VERSION = 1;
+export const COMPILE_CACHE_SCHEMA_VERSION = 2;
 export const DEFAULT_COMPILE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
-const INDEX_FILENAME = "index.json";
 const ENTRIES_DIRNAME = "entries";
+const POINTERS_DIRNAME = "pointers";
 const META_FILENAME = "meta.json";
-const CLIENT_BUNDLE_FILENAME = "client.cjs";
-const SERVER_BUNDLE_FILENAME = "server.cjs";
-const SERVER_BYTECODE_FILENAME = "server.v8cache";
+const CLIENT_BUNDLE_FILENAME = "client.js";
+const SERVER_BUNDLE_FILENAME = "server.js";
+const SERVER_BYTECODE_FILENAME = "server.bytecode";
 
-const ROOT_PROBE_FILENAMES = [
+export const ROOT_PROBE_FILENAMES = [
   "index.client.ts",
   "index.client.tsx",
   "index.server.ts",
   "index.server.tsx",
   "package.json",
+  "paseo-plugin.json",
   "tsconfig.json",
 ] as const;
 
-const ROOT_CONFIG_FILENAMES = ["package.json", "tsconfig.json"] as const;
+export const ROOT_CONFIG_FILENAMES = [
+  "package.json",
+  "paseo-plugin.json",
+  "tsconfig.json",
+] as const;
 
-export interface CompileMerkleFileEntry {
-  path: string;
-  contentHash: string;
-}
-
-export interface CompileMerkleProbeEntry {
+export interface CompileCacheRootProbe {
   name: string;
   exists: boolean;
+  realpath: string | null;
 }
 
-export interface CompileMerkleInput {
+export interface CompileCacheDependencyEntry {
+  relPath: string;
+  realpath: string;
+  contentSha256: string;
+}
+
+export interface CompileCacheKeyInput {
   daemonVersion: string;
-  sdkBoundaryFingerprint: string;
-  runtimeAbiVersion: string;
+  compilerVersion: string;
   builtinId: string | null;
-  manifestHash: string;
-  rootProbes: readonly CompileMerkleProbeEntry[];
-  files: readonly CompileMerkleFileEntry[];
+  sdkBoundaryHash: string;
+  compileRuntimeAbiVersion: string;
+  manifest: unknown;
+  rootProbes: readonly CompileCacheRootProbe[];
+  dependencies: readonly CompileCacheDependencyEntry[];
 }
 
 export interface RuntimeAbiEnvironment {
@@ -57,26 +76,13 @@ export interface RuntimeAbiEnvironment {
   arch?: string;
 }
 
-export interface CompileCacheIndexEntry {
-  merkleHash: string;
-  sizeBytes: number;
-  createdAt: number;
-  lastAccessedAt: number;
-  accessSeq: number;
-}
-
-export interface SelectLruEvictionsInput {
-  entries: readonly CompileCacheIndexEntry[];
-  maxBytes: number;
-  pinnedHashes?: ReadonlySet<string>;
-}
-
 export interface ContentAddressedCompileCacheOptions {
   cacheDirectory: string;
   maxBytes?: number;
   clock?: () => number;
   runtimeAbiVersion?: string;
   sdkBoundaryFingerprint?: string;
+  compilerVersion?: string;
 }
 
 export interface CompileCacheLookupKey {
@@ -94,15 +100,27 @@ export interface CompileCacheArtifact {
   hasNativeAddon: boolean;
 }
 
+export interface CompileCacheVerifiedInputs {
+  rootProbes: readonly CompileCacheRootProbe[];
+  dependencies: readonly CompileCacheDependencyEntry[];
+}
+
 export interface CompileCacheStoreInput extends CompileCacheLookupKey {
   artifact: CompileCacheArtifact;
   dependencyFiles: readonly string[];
+  verifiedInputs?: CompileCacheVerifiedInputs;
 }
 
-export interface CompileCacheIndexSnapshot {
+export interface CompileCacheInspectionEntry {
+  cacheKey: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export interface CompileCacheInspectionSnapshot {
   entryCount: number;
   totalBytes: number;
-  entries: CompileCacheIndexEntry[];
+  entries: CompileCacheInspectionEntry[];
 }
 
 const ArtifactFileDescriptorSchema = z
@@ -115,8 +133,8 @@ const ArtifactFileDescriptorSchema = z
 
 const CachedEntryMetaSchema = z
   .object({
-    formatVersion: z.literal(COMPILE_CACHE_FORMAT_VERSION),
-    merkleHash: z.string().regex(HEX_SHA256),
+    schemaVersion: z.literal(COMPILE_CACHE_SCHEMA_VERSION),
+    cacheKey: z.string().regex(HEX_SHA256),
     manifest: PluginManifestSchema,
     clientBundleHash: z.string().regex(HEX_SHA256).nullable(),
     hasNativeAddon: z.boolean(),
@@ -132,44 +150,38 @@ const CachedEntryMetaSchema = z
 
 type CachedEntryMeta = z.infer<typeof CachedEntryMetaSchema>;
 
-const DirectoryDependencyPointerSchema = z
+const RootProbeSchema = z
   .object({
-    merkleHash: z.string().regex(HEX_SHA256),
+    name: z.string().min(1),
+    exists: z.boolean(),
+    realpath: z.string().nullable(),
+  })
+  .strict();
+
+const TargetPointerSchema = z
+  .object({
+    schemaVersion: z.literal(COMPILE_CACHE_SCHEMA_VERSION),
+    cacheKey: z.string().regex(HEX_SHA256),
     dependencyFiles: z.array(z.string()),
-    updatedAt: z.number().int().nonnegative(),
+    rootProbes: z.array(RootProbeSchema),
   })
   .strict();
 
-const CacheIndexEntrySchema = z
-  .object({
-    merkleHash: z.string().regex(HEX_SHA256),
-    sizeBytes: z.number().int().nonnegative(),
-    createdAt: z.number().int().nonnegative(),
-    lastAccessedAt: z.number().int().nonnegative(),
-    accessSeq: z.number().int().nonnegative(),
-  })
-  .strict();
-
-const CompileCacheIndexSchema = z
-  .object({
-    formatVersion: z.literal(COMPILE_CACHE_FORMAT_VERSION),
-    nextAccessSeq: z.number().int().nonnegative(),
-    entries: z.record(z.string(), CacheIndexEntrySchema),
-    directories: z.record(z.string(), DirectoryDependencyPointerSchema),
-  })
-  .strict();
-
-type CompileCacheIndex = z.infer<typeof CompileCacheIndexSchema>;
+type TargetPointer = z.infer<typeof TargetPointerSchema>;
 
 class CorruptCacheEntryError extends Error {
   constructor(
-    public readonly merkleHash: string,
+    public readonly cacheKey: string,
     message: string,
   ) {
     super(message);
     this.name = "CorruptCacheEntryError";
   }
 }
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedSdkBoundaryFingerprint: string | null = null;
+let cachedCompilerVersion: string | null = null;
 
 function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
@@ -186,42 +198,52 @@ function getErrnoCode(error: unknown): string | null {
   return typeof error.code === "string" ? error.code : null;
 }
 
-function isRecoverableCacheError(error: unknown): boolean {
-  if (
-    error instanceof CorruptCacheEntryError ||
-    error instanceof SyntaxError ||
-    error instanceof ZodError
-  ) {
-    return true;
-  }
+function isMissingFileError(error: unknown): boolean {
   const code = getErrnoCode(error);
   return code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR";
 }
 
-function isContainsPath(directory: string, candidate: string): boolean {
-  const relative = path.relative(directory, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+function isRecoverableCorruptError(error: unknown): boolean {
+  return (
+    error instanceof CorruptCacheEntryError ||
+    error instanceof SyntaxError ||
+    error instanceof ZodError
+  );
 }
 
-function toPosixRelative(directory: string, target: string): string {
-  return path.relative(directory, target).split(path.sep).join("/");
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([left], [right]) => compareLexical(left, right));
+  return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalJson(entryValue)}`).join(",")}}`;
 }
 
-function isNativeAddonFile(filePath: string): boolean {
-  return /\.node$/i.test(filePath);
-}
-
-function emptyIndex(): CompileCacheIndex {
-  return {
-    formatVersion: COMPILE_CACHE_FORMAT_VERSION,
-    nextAccessSeq: 0,
-    entries: {},
-    directories: {},
-  };
-}
-
-function directoryPointerKey(canonicalDirectory: string, builtinId: string | null): string {
+function targetPointerHash(canonicalDirectory: string, builtinId: string | null): string {
   return sha256Hex(`${canonicalDirectory}\0${builtinId ?? ""}`);
+}
+
+export function toDependencyRelPath(canonicalDirectory: string, filePath: string): string {
+  const relative = path.relative(canonicalDirectory, filePath);
+  return relative.split(path.sep).join("/");
+}
+
+function normalizeDependencyPath(
+  filePath: string,
+  originalDirectory: string,
+  canonicalDirectory: string,
+): string {
+  const resolved = path.resolve(filePath);
+  const relative = path.relative(originalDirectory, resolved);
+  if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+    return path.join(canonicalDirectory, relative);
+  }
+  return resolved;
 }
 
 export function getRuntimeAbiVersion(env: RuntimeAbiEnvironment = {}): string {
@@ -232,211 +254,157 @@ export function getRuntimeAbiVersion(env: RuntimeAbiEnvironment = {}): string {
   return `abi:modules=${modules}:v8=${v8}:electron=${electron}:arch=${arch}`;
 }
 
-let cachedSdkBoundaryFingerprint: string | null = null;
-
 export function getSdkBoundaryFingerprint(): string {
   if (cachedSdkBoundaryFingerprint !== null) return cachedSdkBoundaryFingerprint;
-  const payload = JSON.stringify({
-    formatVersion: COMPILE_CACHE_FORMAT_VERSION,
-    sdkSpecifiers: [...PLUGIN_SDK_SPECIFIERS],
-    serverHostModules: [...SERVER_HOST_MODULES],
-    clientHostModules: [...CLIENT_HOST_MODULES],
-  });
-  cachedSdkBoundaryFingerprint = sha256Hex(payload);
+  cachedSdkBoundaryFingerprint = sha256Hex(
+    canonicalJson({
+      schemaVersion: COMPILE_CACHE_SCHEMA_VERSION,
+      sdkSpecifiers: [...PLUGIN_SDK_SPECIFIERS],
+      serverHostModules: [...SERVER_HOST_MODULES],
+      clientHostModules: [...CLIENT_HOST_MODULES],
+    }),
+  );
   return cachedSdkBoundaryFingerprint;
 }
 
-function normalizeMerkleFiles(files: readonly CompileMerkleFileEntry[]): CompileMerkleFileEntry[] {
-  const byPath = new Map<string, string>();
-  for (const entry of files) {
-    const existing = byPath.get(entry.path);
-    if (existing !== undefined && existing !== entry.contentHash) {
-      throw new Error(`Conflicting content hashes for dependency path: ${entry.path}`);
-    }
-    byPath.set(entry.path, entry.contentHash);
+export function getCompilerVersion(): string {
+  if (cachedCompilerVersion !== null) return cachedCompilerVersion;
+  try {
+    const pkg = nodeRequire("esbuild/package.json") as { version?: unknown };
+    const version = typeof pkg.version === "string" && pkg.version.length > 0 ? pkg.version : "unknown";
+    cachedCompilerVersion = `esbuild:${version}`;
+  } catch {
+    cachedCompilerVersion = "esbuild:unknown";
   }
-  const paths = [...byPath.keys()].sort(compareLexical);
-  return paths.map((entryPath) => ({ path: entryPath, contentHash: byPath.get(entryPath)! }));
+  return cachedCompilerVersion;
 }
 
-function foldMerkleTree(leaves: readonly string[]): string {
-  let level = [...leaves];
-  while (level.length > 1) {
-    const nextLevel: string[] = [];
-    for (let index = 0; index < level.length; index += 2) {
-      const left = level[index]!;
-      const right = level[index + 1];
-      if (right !== undefined) {
-        nextLevel.push(sha256Hex(`node\0${left}\0${right}`));
-      } else {
-        nextLevel.push(sha256Hex(`node:odd\0${left}`));
+export async function probePluginRootFiles(
+  canonicalDirectory: string,
+): Promise<CompileCacheRootProbe[]> {
+  const probes = await Promise.all(
+    ROOT_PROBE_FILENAMES.map(async (name): Promise<CompileCacheRootProbe> => {
+      const targetPath = path.join(canonicalDirectory, name);
+      try {
+        const info = await stat(targetPath);
+        if (!info.isFile()) return { name, exists: false, realpath: null };
+        const resolved = await realpath(targetPath);
+        return { name, exists: true, realpath: resolved };
+      } catch (error) {
+        if (isMissingFileError(error)) return { name, exists: false, realpath: null };
+        throw error;
       }
-    }
-    level = nextLevel;
-  }
-  return level[0]!;
+    }),
+  );
+  return probes.sort((left, right) => compareLexical(left.name, right.name));
 }
 
-export function computeCompileMerkleHash(input: CompileMerkleInput): string {
+export function computeCompileCacheKey(input: CompileCacheKeyInput): string {
   const sortedProbes = [...input.rootProbes].sort((left, right) =>
     compareLexical(left.name, right.name),
   );
-  const sortedFiles = normalizeMerkleFiles(input.files);
+  const dedupedDeps = new Map<string, CompileCacheDependencyEntry>();
+  for (const dep of input.dependencies) {
+    const mapKey = `${dep.relPath}\0${dep.realpath}`;
+    const existing = dedupedDeps.get(mapKey);
+    if (existing !== undefined && existing.contentSha256 !== dep.contentSha256) {
+      throw new Error(`Conflicting content hashes for dependency: ${dep.relPath}`);
+    }
+    dedupedDeps.set(mapKey, dep);
+  }
+  const sortedDependencies = [...dedupedDeps.values()].sort((left, right) => {
+    const relOrder = compareLexical(left.relPath, right.relPath);
+    if (relOrder !== 0) return relOrder;
+    return compareLexical(left.realpath, right.realpath);
+  });
 
-  const metaLeaf = sha256Hex(
-    `leaf:meta\0${JSON.stringify({
-      formatVersion: COMPILE_CACHE_FORMAT_VERSION,
+  return sha256Hex(
+    canonicalJson({
+      schemaVersion: COMPILE_CACHE_SCHEMA_VERSION,
       daemonVersion: input.daemonVersion,
-      sdkBoundaryFingerprint: input.sdkBoundaryFingerprint,
-      runtimeAbiVersion: input.runtimeAbiVersion,
+      compilerVersion: input.compilerVersion,
       builtinId: input.builtinId,
-      manifestHash: input.manifestHash,
+      sdkBoundaryHash: input.sdkBoundaryHash,
+      compileRuntimeAbiVersion: input.compileRuntimeAbiVersion,
+      manifest: input.manifest,
       rootProbes: sortedProbes,
-    })}`,
+      dependencies: sortedDependencies,
+    }),
   );
-
-  const fileLeaves = sortedFiles.map((entry) =>
-    sha256Hex(`leaf:file\0${entry.path}\0${entry.contentHash}`),
-  );
-
-  return foldMerkleTree([metaLeaf, ...fileLeaves]);
-}
-
-export function selectLruEvictions(input: SelectLruEvictionsInput): string[] {
-  let totalBytes = 0;
-  for (const entry of input.entries) {
-    totalBytes += entry.sizeBytes;
-  }
-  if (totalBytes <= input.maxBytes) return [];
-
-  const pinned = input.pinnedHashes;
-  const candidates = input.entries
-    .filter((entry) => !pinned?.has(entry.merkleHash))
-    .sort((left, right) => {
-      if (left.lastAccessedAt !== right.lastAccessedAt) {
-        return left.lastAccessedAt - right.lastAccessedAt;
-      }
-      if (left.accessSeq !== right.accessSeq) {
-        return left.accessSeq - right.accessSeq;
-      }
-      return compareLexical(left.merkleHash, right.merkleHash);
-    });
-
-  const evicted: string[] = [];
-  for (const candidate of candidates) {
-    if (totalBytes <= input.maxBytes) break;
-    evicted.push(candidate.merkleHash);
-    totalBytes -= candidate.sizeBytes;
-  }
-  return evicted;
-}
-
-function normalizeDependencyPath(
-  filePath: string,
-  originalDirectory: string,
-  canonicalDirectory: string,
-): string {
-  const resolved = path.resolve(filePath);
-  if (isContainsPath(originalDirectory, resolved)) {
-    return path.join(canonicalDirectory, path.relative(originalDirectory, resolved));
-  }
-  return resolved;
-}
-
-function encodeTargetKey(canonicalPath: string, canonicalDirectory: string): string {
-  if (isNativeAddonFile(canonicalPath)) return `native:${canonicalPath}`;
-  if (isContainsPath(canonicalDirectory, canonicalPath)) {
-    return `rel:${toPosixRelative(canonicalDirectory, canonicalPath)}`;
-  }
-  return `ext:${canonicalPath}`;
-}
-
-function encodeDependencyLeafPath(
-  lexicalPath: string,
-  canonicalPath: string,
-  canonicalDirectory: string,
-): string {
-  const targetKey = encodeTargetKey(canonicalPath, canonicalDirectory);
-  if (lexicalPath !== canonicalPath && isContainsPath(canonicalDirectory, lexicalPath)) {
-    return `link:${toPosixRelative(canonicalDirectory, lexicalPath)}->${targetKey}`;
-  }
-  return targetKey;
-}
-
-async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    const info = await stat(filePath);
-    return info.isFile();
-  } catch (error) {
-    const code = getErrnoCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw error;
-  }
-}
-
-async function writeFileAtomic(filePath: string, data: string | Uint8Array): Promise<void> {
-  const temporaryPath = path.join(
-    path.dirname(filePath),
-    `.${path.basename(filePath)}.${process.pid}.${randomUUID()}`,
-  );
-  try {
-    await writeFile(temporaryPath, data, { mode: PRIVATE_FILE_MODE });
-    await rename(temporaryPath, filePath);
-  } catch (error) {
-    await rm(temporaryPath, { force: true });
-    throw error;
-  }
 }
 
 export class ContentAddressedCompileCache {
   readonly cacheDirectory: string;
   readonly maxBytes: number;
   private readonly entriesDirectory: string;
-  private readonly indexPath: string;
+  private readonly pointersDirectory: string;
   private readonly clock: () => number;
   private readonly runtimeAbiVersion: string;
   private readonly sdkBoundaryFingerprint: string;
-  private readonly indexLock = pLimit(1);
+  private readonly compilerVersion: string;
   private directoriesReady = false;
 
   constructor(options: ContentAddressedCompileCacheOptions) {
     this.cacheDirectory = path.resolve(options.cacheDirectory);
     this.entriesDirectory = path.join(this.cacheDirectory, ENTRIES_DIRNAME);
-    this.indexPath = path.join(this.cacheDirectory, INDEX_FILENAME);
+    this.pointersDirectory = path.join(this.cacheDirectory, POINTERS_DIRNAME);
     this.maxBytes = options.maxBytes ?? DEFAULT_COMPILE_CACHE_MAX_BYTES;
     this.clock = options.clock ?? Date.now;
     this.runtimeAbiVersion = options.runtimeAbiVersion ?? getRuntimeAbiVersion();
     this.sdkBoundaryFingerprint = options.sdkBoundaryFingerprint ?? getSdkBoundaryFingerprint();
+    this.compilerVersion = options.compilerVersion ?? getCompilerVersion();
   }
 
   async get(key: CompileCacheLookupKey): Promise<CompileCacheArtifact | null> {
     const canonicalDirectory = await this.resolveExistingDirectory(key.directory);
     if (canonicalDirectory === null) return null;
 
-    const index = await this.readIndexOrHeal();
-    const pointerKey = directoryPointerKey(canonicalDirectory, key.builtinId ?? null);
-    const pointer = index.directories[pointerKey];
+    const pointerPath = path.join(
+      this.pointersDirectory,
+      `${targetPointerHash(canonicalDirectory, key.builtinId ?? null)}.json`,
+    );
+    const pointer = await this.readPointer(pointerPath);
     if (!pointer) return null;
 
-    const merkleHash = await this.computeDirectoryMerkleHash({
+    const snapshot = await this.hashDirectoryInputs({
       originalDirectory: path.resolve(key.directory),
       canonicalDirectory,
-      daemonVersion: key.daemonVersion,
-      builtinId: key.builtinId ?? null,
       dependencyFiles: pointer.dependencyFiles,
     });
-    if (merkleHash === null) return null;
-    if (!Object.hasOwn(index.entries, merkleHash)) return null;
+    if (!snapshot) return null;
 
-    const entryDir = path.join(this.entriesDirectory, merkleHash);
+    const cacheKey = computeCompileCacheKey({
+      daemonVersion: key.daemonVersion,
+      compilerVersion: this.compilerVersion,
+      builtinId: key.builtinId ?? null,
+      sdkBoundaryHash: this.sdkBoundaryFingerprint,
+      compileRuntimeAbiVersion: this.runtimeAbiVersion,
+      manifest: snapshot.manifest,
+      rootProbes: snapshot.rootProbes,
+      dependencies: snapshot.dependencies,
+    });
+
+    const entryDir = path.join(this.entriesDirectory, cacheKey);
+    const metaPath = path.join(entryDir, META_FILENAME);
+    let rawMeta: string;
     try {
-      const artifact = await this.readVerifiedEntry(entryDir, merkleHash);
-      await this.touchEntry(merkleHash, pointerKey, pointer.dependencyFiles);
+      rawMeta = await readFile(metaPath, "utf8");
+    } catch (error) {
+      if (isMissingFileError(error)) return null;
+      throw error;
+    }
+
+    try {
+      const artifact = await this.readVerifiedEntry(entryDir, rawMeta, cacheKey);
+      const now = new Date(Math.max(0, Math.trunc(this.clock())));
+      await utimes(metaPath, now, now).catch(() => undefined);
       return artifact;
     } catch (error) {
-      if (!isRecoverableCacheError(error)) throw error;
-      await this.evictCorruptEntry(merkleHash);
-      return null;
+      if (isMissingFileError(error) || isRecoverableCorruptError(error)) {
+        await rm(entryDir, { recursive: true, force: true }).catch(() => undefined);
+        return null;
+      }
+      throw error;
     }
   }
 
@@ -444,79 +412,77 @@ export class ContentAddressedCompileCache {
     await this.ensureCacheDirectories();
     const originalDirectory = path.resolve(input.directory);
     const canonicalDirectory = await realpath(originalDirectory);
-    const normalizedDependencies = [
-      ...new Set(
-        input.dependencyFiles.map((filePath) =>
-          normalizeDependencyPath(filePath, originalDirectory, canonicalDirectory),
-        ),
-      ),
-    ].sort(compareLexical);
 
-    const merkleHash = await this.computeDirectoryMerkleHash({
-      originalDirectory,
-      canonicalDirectory,
-      daemonVersion: input.daemonVersion,
-      builtinId: input.builtinId ?? null,
-      dependencyFiles: normalizedDependencies,
-    });
-    if (merkleHash === null) {
-      throw new Error(`Cannot compute compile cache hash for directory: ${input.directory}`);
+    let rootProbes: readonly CompileCacheRootProbe[];
+    let dependencies: readonly CompileCacheDependencyEntry[];
+    let manifest: unknown;
+    let storedDependencyFiles: string[];
+
+    if (input.verifiedInputs) {
+      rootProbes = input.verifiedInputs.rootProbes;
+      dependencies = input.verifiedInputs.dependencies;
+      manifest = input.artifact.manifest;
+      storedDependencyFiles = [
+        ...new Set(
+          input.verifiedInputs.dependencies.map((dep) =>
+            path.resolve(canonicalDirectory, dep.relPath),
+          ),
+        ),
+      ].sort(compareLexical);
+    } else {
+      storedDependencyFiles = [
+        ...new Set(
+          input.dependencyFiles.map((filePath) =>
+            normalizeDependencyPath(filePath, originalDirectory, canonicalDirectory),
+          ),
+        ),
+      ].sort(compareLexical);
+      const hashed = await this.hashDirectoryInputs({
+        originalDirectory,
+        canonicalDirectory,
+        dependencyFiles: storedDependencyFiles,
+      });
+      if (!hashed) {
+        throw new Error(`Cannot compute compile cache key for directory: ${input.directory}`);
+      }
+      rootProbes = hashed.rootProbes;
+      dependencies = hashed.dependencies;
+      manifest = hashed.manifest;
     }
 
-    const sizeBytes = await this.writeEntryAtomically(merkleHash, input.artifact);
-    const pointerKey = directoryPointerKey(canonicalDirectory, input.builtinId ?? null);
-
-    await this.indexLock(async () => {
-      const index = await this.readIndexOrHeal();
-      const now = Math.max(0, Math.trunc(this.clock()));
-      index.nextAccessSeq += 1;
-      const existing = index.entries[merkleHash];
-      index.entries[merkleHash] = {
-        merkleHash,
-        sizeBytes,
-        createdAt: existing?.createdAt ?? now,
-        lastAccessedAt: now,
-        accessSeq: index.nextAccessSeq,
-      };
-      index.directories[pointerKey] = {
-        merkleHash,
-        dependencyFiles: normalizedDependencies,
-        updatedAt: now,
-      };
-      const evictedHashes = selectLruEvictions({
-        entries: Object.values(index.entries),
-        maxBytes: this.maxBytes,
-        pinnedHashes: new Set([merkleHash]),
-      });
-      if (evictedHashes.length > 0) {
-        const evictedSet = new Set(evictedHashes);
-        await Promise.all(
-          evictedHashes.map((hash) =>
-            rm(path.join(this.entriesDirectory, hash), { recursive: true, force: true }),
-          ),
-        );
-        for (const hash of evictedHashes) {
-          delete index.entries[hash];
-        }
-        for (const [dirKey, pointer] of Object.entries(index.directories)) {
-          if (evictedSet.has(pointer.merkleHash)) {
-            delete index.directories[dirKey];
-          }
-        }
-      }
-      await writeFileAtomic(this.indexPath, JSON.stringify(index));
+    const cacheKey = computeCompileCacheKey({
+      daemonVersion: input.daemonVersion,
+      compilerVersion: this.compilerVersion,
+      builtinId: input.builtinId ?? null,
+      sdkBoundaryHash: this.sdkBoundaryFingerprint,
+      compileRuntimeAbiVersion: this.runtimeAbiVersion,
+      manifest,
+      rootProbes,
+      dependencies,
     });
 
-    return merkleHash;
+    await this.writeEntryAtomically(cacheKey, input.artifact);
+
+    const pointer: TargetPointer = {
+      schemaVersion: COMPILE_CACHE_SCHEMA_VERSION,
+      cacheKey,
+      dependencyFiles: storedDependencyFiles,
+      rootProbes: [...rootProbes].sort((left, right) => compareLexical(left.name, right.name)),
+    };
+    const pointerPath = path.join(
+      this.pointersDirectory,
+      `${targetPointerHash(canonicalDirectory, input.builtinId ?? null)}.json`,
+    );
+    await writeFileAtomic(pointerPath, JSON.stringify(pointer));
+
+    await this.pruneToBudget(cacheKey);
+    return cacheKey;
   }
 
-  async inspectIndex(): Promise<CompileCacheIndexSnapshot> {
-    const index = await this.readIndexOrHeal();
-    const entries = Object.values(index.entries);
+  async inspectCache(): Promise<CompileCacheInspectionSnapshot> {
+    const entries = await this.scanEntries();
     let totalBytes = 0;
-    for (const entry of entries) {
-      totalBytes += entry.sizeBytes;
-    }
+    for (const entry of entries) totalBytes += entry.sizeBytes;
     return {
       entryCount: entries.length,
       totalBytes,
@@ -526,7 +492,10 @@ export class ContentAddressedCompileCache {
 
   private async ensureCacheDirectories(): Promise<void> {
     if (this.directoriesReady) return;
-    await mkdir(this.entriesDirectory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
+    await Promise.all([
+      mkdir(this.entriesDirectory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }),
+      mkdir(this.pointersDirectory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }),
+    ]);
     this.directoriesReady = true;
   }
 
@@ -534,37 +503,47 @@ export class ContentAddressedCompileCache {
     try {
       return await realpath(path.resolve(directory));
     } catch (error) {
-      const code = getErrnoCode(error);
-      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      if (isMissingFileError(error)) return null;
       throw error;
     }
   }
 
-  private async computeDirectoryMerkleHash(input: {
-    originalDirectory: string;
-    canonicalDirectory: string;
-    daemonVersion: string;
-    builtinId: string | null;
-    dependencyFiles: readonly string[];
-  }): Promise<string | null> {
-    const manifestPath = path.join(input.canonicalDirectory, "paseo-plugin.json");
-    let manifestBytes: Buffer;
+  private async readPointer(pointerPath: string): Promise<TargetPointer | null> {
     try {
-      manifestBytes = await readFile(manifestPath);
+      const raw = await readFile(pointerPath, "utf8");
+      return TargetPointerSchema.parse(JSON.parse(raw));
     } catch (error) {
-      const code = getErrnoCode(error);
-      if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return null;
+      if (isMissingFileError(error)) return null;
+      if (error instanceof SyntaxError || error instanceof ZodError) {
+        await rm(pointerPath, { force: true }).catch(() => undefined);
+        return null;
+      }
       throw error;
     }
-    const manifestHash = sha256Hex(manifestBytes);
+  }
 
-    const probeResults = await Promise.all(
-      ROOT_PROBE_FILENAMES.map(async (name) => ({
-        name,
-        exists: await fileExists(path.join(input.canonicalDirectory, name)),
-      })),
-    );
+  private async hashDirectoryInputs(input: {
+    originalDirectory: string;
+    canonicalDirectory: string;
+    dependencyFiles: readonly string[];
+  }): Promise<{
+    manifest: PluginManifest;
+    rootProbes: CompileCacheRootProbe[];
+    dependencies: CompileCacheDependencyEntry[];
+  } | null> {
+    const manifestPath = path.join(input.canonicalDirectory, "paseo-plugin.json");
+    let manifest: PluginManifest;
+    try {
+      const rawManifest = await readFile(manifestPath, "utf8");
+      manifest = PluginManifestSchema.parse(JSON.parse(rawManifest));
+    } catch (error) {
+      if (isMissingFileError(error) || error instanceof SyntaxError || error instanceof ZodError) {
+        return null;
+      }
+      throw error;
+    }
 
+    const rootProbes = await probePluginRootFiles(input.canonicalDirectory);
     const filePaths = new Set<string>(
       input.dependencyFiles.map((filePath) =>
         normalizeDependencyPath(filePath, input.originalDirectory, input.canonicalDirectory),
@@ -572,95 +551,75 @@ export class ContentAddressedCompileCache {
     );
     filePaths.add(manifestPath);
     for (const configName of ROOT_CONFIG_FILENAMES) {
-      const probe = probeResults.find((entry) => entry.name === configName);
+      const probe = rootProbes.find((entry) => entry.name === configName);
       if (probe?.exists) {
         filePaths.add(path.join(input.canonicalDirectory, configName));
       }
     }
 
-    const hashedEntries: CompileMerkleFileEntry[] = [];
-    const results = await Promise.all(
-      [...filePaths].map(async (lexicalPath) => {
+    const hashed = await Promise.all(
+      [...filePaths].map(async (lexicalPath): Promise<CompileCacheDependencyEntry | null> => {
         try {
-          const [canonicalPath, content] = await Promise.all([
+          const [resolvedPath, bytes] = await Promise.all([
             realpath(lexicalPath),
             readFile(lexicalPath),
           ]);
           return {
-            path: encodeDependencyLeafPath(lexicalPath, canonicalPath, input.canonicalDirectory),
-            contentHash: sha256Hex(content),
+            relPath: toDependencyRelPath(input.canonicalDirectory, lexicalPath),
+            realpath: resolvedPath,
+            contentSha256: sha256Hex(bytes),
           };
         } catch (error) {
-          const code = getErrnoCode(error);
-          if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return null;
+          if (isMissingFileError(error)) return null;
           throw error;
         }
       }),
     );
 
-    for (const entry of results) {
+    const dependencies: CompileCacheDependencyEntry[] = [];
+    for (const entry of hashed) {
       if (entry === null) return null;
-      hashedEntries.push(entry);
+      dependencies.push(entry);
     }
 
-    return computeCompileMerkleHash({
-      daemonVersion: input.daemonVersion,
-      sdkBoundaryFingerprint: this.sdkBoundaryFingerprint,
-      runtimeAbiVersion: this.runtimeAbiVersion,
-      builtinId: input.builtinId,
-      manifestHash,
-      rootProbes: probeResults,
-      files: hashedEntries,
-    });
-  }
-
-  private async readIndexOrHeal(): Promise<CompileCacheIndex> {
-    try {
-      const raw = await readFile(this.indexPath, "utf8");
-      return CompileCacheIndexSchema.parse(JSON.parse(raw));
-    } catch (error) {
-      const code = getErrnoCode(error);
-      if (code === "ENOENT") return emptyIndex();
-      if (error instanceof SyntaxError || error instanceof ZodError) {
-        await rm(this.indexPath, { force: true });
-        return emptyIndex();
-      }
-      throw error;
-    }
+    return { manifest, rootProbes, dependencies };
   }
 
   private async readVerifiedEntry(
     entryDir: string,
-    expectedHash: string,
+    rawMeta: string,
+    expectedKey: string,
   ): Promise<CompileCacheArtifact> {
-    const rawMeta = await readFile(path.join(entryDir, META_FILENAME), "utf8");
     const meta: CachedEntryMeta = CachedEntryMetaSchema.parse(JSON.parse(rawMeta));
-    if (meta.merkleHash !== expectedHash) {
-      throw new CorruptCacheEntryError(expectedHash, "Cache entry hash mismatch");
+    if (meta.cacheKey !== expectedKey) {
+      throw new CorruptCacheEntryError(expectedKey, "Cache entry key mismatch");
     }
     if ((meta.clientBundleHash === null) !== (meta.files.clientBundle === null)) {
-      throw new CorruptCacheEntryError(expectedHash, "Cache entry clientBundleHash mismatch");
+      throw new CorruptCacheEntryError(expectedKey, "Cache entry clientBundleHash mismatch");
     }
     if (
       meta.clientBundleHash !== null &&
       meta.files.clientBundle !== null &&
       meta.clientBundleHash !== meta.files.clientBundle.sha256
     ) {
-      throw new CorruptCacheEntryError(
-        expectedHash,
-        "Cache entry clientBundleHash digest mismatch",
-      );
+      throw new CorruptCacheEntryError(expectedKey, "Cache entry clientBundleHash digest mismatch");
     }
 
     const [clientBundle, serverBundle, serverBytecode] = await Promise.all([
       meta.files.clientBundle
-        ? this.readVerifiedUtf8File(entryDir, meta.files.clientBundle, expectedHash)
+        ? this.readVerifiedFile(entryDir, meta.files.clientBundle, expectedKey).then((b) =>
+            b.toString("utf8"),
+          )
         : Promise.resolve(null),
       meta.files.serverBundle
-        ? this.readVerifiedUtf8File(entryDir, meta.files.serverBundle, expectedHash)
+        ? this.readVerifiedFile(entryDir, meta.files.serverBundle, expectedKey).then((b) =>
+            b.toString("utf8"),
+          )
         : Promise.resolve(null),
       meta.files.serverBytecode
-        ? this.readVerifiedBinaryFile(entryDir, meta.files.serverBytecode, expectedHash)
+        ? this.readVerifiedFile(entryDir, meta.files.serverBytecode, expectedKey).then(
+            (b) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength),
+          )
         : Promise.resolve(null),
     ]);
 
@@ -674,38 +633,26 @@ export class ContentAddressedCompileCache {
     };
   }
 
-  private async readVerifiedUtf8File(
+  private async readVerifiedFile(
     entryDir: string,
     descriptor: { filename: string; sha256: string; bytes: number },
-    merkleHash: string,
-  ): Promise<string> {
+    cacheKey: string,
+  ): Promise<Buffer> {
     const bytes = await readFile(path.join(entryDir, descriptor.filename));
     if (bytes.byteLength !== descriptor.bytes || sha256Hex(bytes) !== descriptor.sha256) {
-      throw new CorruptCacheEntryError(merkleHash, `Corrupt cache artifact ${descriptor.filename}`);
+      throw new CorruptCacheEntryError(cacheKey, `Corrupt cache artifact ${descriptor.filename}`);
     }
-    return bytes.toString("utf8");
-  }
-
-  private async readVerifiedBinaryFile(
-    entryDir: string,
-    descriptor: { filename: string; sha256: string; bytes: number },
-    merkleHash: string,
-  ): Promise<Uint8Array> {
-    const bytes = await readFile(path.join(entryDir, descriptor.filename));
-    if (bytes.byteLength !== descriptor.bytes || sha256Hex(bytes) !== descriptor.sha256) {
-      throw new CorruptCacheEntryError(merkleHash, `Corrupt cache artifact ${descriptor.filename}`);
-    }
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return bytes;
   }
 
   private async writeEntryAtomically(
-    merkleHash: string,
+    cacheKey: string,
     artifact: CompileCacheArtifact,
-  ): Promise<number> {
-    const entryDir = path.join(this.entriesDirectory, merkleHash);
+  ): Promise<void> {
+    const entryDir = path.join(this.entriesDirectory, cacheKey);
     const stagingDir = path.join(
       this.entriesDirectory,
-      `.tmp-${merkleHash}-${process.pid}-${randomUUID()}`,
+      `.tmp-${cacheKey}-${process.pid}-${randomUUID()}`,
     );
     await mkdir(stagingDir, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
 
@@ -717,8 +664,8 @@ export class ContentAddressedCompileCache {
       const bytecodeBytes = artifact.serverBytecode;
 
       const meta: CachedEntryMeta = {
-        formatVersion: COMPILE_CACHE_FORMAT_VERSION,
-        merkleHash,
+        schemaVersion: COMPILE_CACHE_SCHEMA_VERSION,
+        cacheKey,
         manifest: artifact.manifest,
         clientBundleHash: artifact.clientBundleHash,
         hasNativeAddon: artifact.hasNativeAddon,
@@ -774,75 +721,99 @@ export class ContentAddressedCompileCache {
       }
       await Promise.all(writes);
 
-      await this.commitStagingDirectory(stagingDir, entryDir);
+      const now = new Date(Math.max(0, Math.trunc(this.clock())));
+      await utimes(path.join(stagingDir, META_FILENAME), now, now).catch(() => undefined);
 
-      return (
-        metaBytes.byteLength +
-        (clientBytes?.byteLength ?? 0) +
-        (serverBytes?.byteLength ?? 0) +
-        (bytecodeBytes?.byteLength ?? 0)
-      );
+      try {
+        await rename(stagingDir, entryDir);
+      } catch (error) {
+        const code = getErrnoCode(error);
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM") {
+          throw error;
+        }
+        // Concurrent identical-key put succeeded first: keep existing dir idempotently unless missing meta.json.
+        const existingMetaPath = path.join(entryDir, META_FILENAME);
+        const existingOk = await stat(existingMetaPath).then(
+          (info) => info.isFile(),
+          () => false,
+        );
+        if (existingOk) {
+          await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+          await utimes(existingMetaPath, now, now).catch(() => undefined);
+        } else {
+          await rm(entryDir, { recursive: true, force: true });
+          await rename(stagingDir, entryDir);
+        }
+      }
     } catch (error) {
-      await rm(stagingDir, { recursive: true, force: true });
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
       throw error;
     }
   }
 
-  private async commitStagingDirectory(stagingDir: string, entryDir: string): Promise<void> {
+  private async scanEntries(): Promise<CompileCacheInspectionEntry[]> {
+    let dirNames: string[];
     try {
-      await rename(stagingDir, entryDir);
+      dirNames = await readdir(this.entriesDirectory);
     } catch (error) {
-      const code = getErrnoCode(error);
-      if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM") {
-        throw error;
-      }
-      // Replace any stale or previously corrupted directory with the freshly verified staging tree.
-      await rm(entryDir, { recursive: true, force: true });
-      await rename(stagingDir, entryDir);
+      if (isMissingFileError(error)) return [];
+      throw error;
     }
-  }
 
-  private async touchEntry(
-    merkleHash: string,
-    pointerKey: string,
-    dependencyFiles: readonly string[],
-  ): Promise<void> {
-    await this.indexLock(async () => {
-      const index = await this.readIndexOrHeal();
-      const entry = index.entries[merkleHash];
-      if (!entry) return;
-      const now = Math.max(0, Math.trunc(this.clock()));
-      index.nextAccessSeq += 1;
-      entry.lastAccessedAt = now;
-      entry.accessSeq = index.nextAccessSeq;
-      index.directories[pointerKey] = {
-        merkleHash,
-        dependencyFiles: [...dependencyFiles],
-        updatedAt: now,
-      };
-      await writeFileAtomic(this.indexPath, JSON.stringify(index));
+    const entries: CompileCacheInspectionEntry[] = [];
+    await Promise.all(
+      dirNames
+        .filter((name) => !name.startsWith("."))
+        .map(async (cacheKey) => {
+          const entryDir = path.join(this.entriesDirectory, cacheKey);
+          const metaPath = path.join(entryDir, META_FILENAME);
+          try {
+            const [metaStat, rawMeta] = await Promise.all([
+              stat(metaPath),
+              readFile(metaPath, "utf8"),
+            ]);
+            const meta = CachedEntryMetaSchema.parse(JSON.parse(rawMeta));
+            const sizeBytes =
+              metaStat.size +
+              (meta.files.clientBundle?.bytes ?? 0) +
+              (meta.files.serverBundle?.bytes ?? 0) +
+              (meta.files.serverBytecode?.bytes ?? 0);
+            entries.push({ cacheKey, sizeBytes, mtimeMs: metaStat.mtimeMs });
+          } catch (error) {
+            if (isMissingFileError(error)) return;
+            if (isRecoverableCorruptError(error)) {
+              await rm(entryDir, { recursive: true, force: true }).catch(() => undefined);
+            }
+          }
+        }),
+    );
+
+    return entries.sort((left, right) => {
+      if (left.mtimeMs !== right.mtimeMs) return left.mtimeMs - right.mtimeMs;
+      return compareLexical(left.cacheKey, right.cacheKey);
     });
   }
 
-  private async evictCorruptEntry(merkleHash: string): Promise<void> {
-    await rm(path.join(this.entriesDirectory, merkleHash), { recursive: true, force: true });
-    await this.indexLock(async () => {
-      const index = await this.readIndexOrHeal();
-      let changed = false;
-      if (Object.hasOwn(index.entries, merkleHash)) {
-        delete index.entries[merkleHash];
-        changed = true;
-      }
-      for (const [dirKey, pointer] of Object.entries(index.directories)) {
-        if (pointer.merkleHash === merkleHash) {
-          delete index.directories[dirKey];
-          changed = true;
-        }
-      }
-      if (changed) {
-        await this.ensureCacheDirectories();
-        await writeFileAtomic(this.indexPath, JSON.stringify(index));
-      }
-    });
+  private async pruneToBudget(pinnedKey: string): Promise<void> {
+    const entries = await this.scanEntries();
+    let totalBytes = 0;
+    for (const entry of entries) totalBytes += entry.sizeBytes;
+    if (totalBytes <= this.maxBytes) return;
+
+    const toEvict: string[] = [];
+    for (const entry of entries) {
+      if (totalBytes <= this.maxBytes) break;
+      if (entry.cacheKey === pinnedKey) continue;
+      toEvict.push(entry.cacheKey);
+      totalBytes -= entry.sizeBytes;
+    }
+    if (toEvict.length === 0) return;
+    await Promise.all(
+      toEvict.map((cacheKey) =>
+        rm(path.join(this.entriesDirectory, cacheKey), { recursive: true, force: true }).catch(
+          () => undefined,
+        ),
+      ),
+    );
   }
 }

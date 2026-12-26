@@ -30,12 +30,31 @@ const FORBIDDEN_ENTRY_MARKERS = [
   },
 ];
 
+const ISOLATED_BINARY_FRAMING_MODULES = [
+  {
+    module: "binary-stream",
+    pathPattern: /(?:^|\/)binary-stream(?:-[^/]+)?\.[cm]?[jt]s$|binary-frames\/binary-stream\b/,
+    codePattern:
+      /\bBinaryStreamCodecError\b|Binary stream frame (?:requires|payload)|Unsupported binary frame version|Unknown binary stream opcode|\b(?:decodeBinaryStreamFrame|encodeBinaryStreamFrame|encodeBinaryStreamMessage)\b/,
+  },
+  {
+    module: "msgpack",
+    pathPattern: /(?:^|\/)msgpack(?:-[^/]+)?\.[cm]?[jt]s$|binary-frames\/msgpack\b/,
+    codePattern:
+      /\bMsgpackCodecError\b|Unexpected end of MessagePack buffer|MessagePack (?:payload|map keys|decode depth)|Unsupported MessagePack|\b(?:decodeMsgpack|encodeMsgpack)\b/,
+  },
+];
+
 const FORBIDDEN_WORKER_MARKERS = [
   {
     label: "DOM document access in Web Worker bundle",
     pattern: /\bdocument\.createElement\b/,
   },
 ];
+
+function normalizePosixPath(relPath) {
+  return relPath.split(path.sep).join("/").replace(/^\/+/, "");
+}
 
 function collectJsFiles(dir, rootDir, out) {
   if (!existsSync(dir)) {
@@ -46,7 +65,7 @@ function collectJsFiles(dir, rootDir, out) {
     if (entry.isDirectory()) {
       collectJsFiles(fullPath, rootDir, out);
     } else if (entry.isFile() && /\.(?:m?js)$/.test(entry.name)) {
-      out.push(path.relative(rootDir, fullPath).split(path.sep).join("/"));
+      out.push(normalizePosixPath(path.relative(rootDir, fullPath)));
     }
   }
 }
@@ -67,7 +86,7 @@ function extractEntryScriptPaths(indexHtml) {
     /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
   let match = moduleScriptPattern.exec(indexHtml);
   while (match !== null) {
-    scripts.push(match[1].replace(/^\/+/, ""));
+    scripts.push(normalizePosixPath(match[1]));
     match = moduleScriptPattern.exec(indexHtml);
   }
 
@@ -75,7 +94,7 @@ function extractEntryScriptPaths(indexHtml) {
     /<link\b[^>]*\brel=["']modulepreload["'][^>]*\bhref=["']([^"']+)["'][^>]*>/gi;
   let preloadMatch = preloadPattern.exec(indexHtml);
   while (preloadMatch !== null) {
-    const relPath = preloadMatch[1].replace(/^\/+/, "");
+    const relPath = normalizePosixPath(preloadMatch[1]);
     if (/\.(?:m?js)$/.test(relPath) && !scripts.includes(relPath)) {
       scripts.push(relPath);
     }
@@ -83,6 +102,157 @@ function extractEntryScriptPaths(indexHtml) {
   }
 
   return scripts;
+}
+
+/**
+ * Extracts static ESM import/re-export specifiers from a Rollup/Vite chunk,
+ * ignoring dynamic `import(...)` calls and Vite lazy preload maps.
+ */
+export function extractStaticModuleImports(source) {
+  const specifiers = new Set();
+  const patterns = [
+    /(?:^|[;\n])\s*import\s*["']([^"']+)["']/g,
+    /(?:^|[;\n])\s*import(?!\s*\()(?:\s+|\s*(?=[{*]))[^;'"]+?\bfrom\s*["']([^"']+)["']/g,
+    /(?:^|[;\n])\s*export\s*(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s*["']([^"']+)["']/g,
+  ];
+  for (const pattern of patterns) {
+    let match = pattern.exec(source);
+    while (match !== null) {
+      specifiers.add(match[1]);
+      match = pattern.exec(source);
+    }
+  }
+  return [...specifiers];
+}
+
+function resolveLocalChunkImport(importerRelPath, specifier) {
+  if (specifier.startsWith("/")) {
+    return normalizePosixPath(specifier);
+  }
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+    return null;
+  }
+  return normalizePosixPath(path.posix.join(path.posix.dirname(importerRelPath), specifier));
+}
+
+function readViteManifestMetadata(resolvedDistDir) {
+  const manifestPath = path.join(resolvedDistDir, ".vite", "manifest.json");
+  if (!existsSync(manifestPath)) {
+    return new Map();
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return new Map();
+    }
+    const byFile = new Map();
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (!entry || typeof entry !== "object" || typeof entry.file !== "string") {
+        continue;
+      }
+      const file = normalizePosixPath(entry.file);
+      const staticImportFiles = Array.isArray(entry.imports)
+        ? entry.imports
+            .map((importKey) => {
+              const target = parsed[importKey];
+              return target && typeof target.file === "string"
+                ? normalizePosixPath(target.file)
+                : null;
+            })
+            .filter((value) => value !== null)
+        : [];
+      byFile.set(file, {
+        key,
+        src: typeof entry.src === "string" ? entry.src : key,
+        staticImportFiles,
+      });
+    }
+    return byFile;
+  } catch {
+    return new Map();
+  }
+}
+
+function detectBinaryFramingModules(file, source, manifestEntry) {
+  const hits = [];
+  for (const check of ISOLATED_BINARY_FRAMING_MODULES) {
+    if (check.pathPattern.test(file)) {
+      hits.push({ file, module: check.module, reason: "chunk filename" });
+      continue;
+    }
+    if (manifestEntry && check.pathPattern.test(manifestEntry.src)) {
+      hits.push({ file, module: check.module, reason: `Vite manifest src (${manifestEntry.src})` });
+      continue;
+    }
+    if (check.codePattern.test(source)) {
+      hits.push({ file, module: check.module, reason: "emitted bundle module code" });
+    }
+  }
+  return hits;
+}
+
+function collectEagerEntryGraph(resolvedDistDir, directEntryFiles, allJsFileSet, manifestByFile) {
+  const eagerEntryFiles = [];
+  const eagerEntrySet = new Set();
+  const entryStaticImports = [];
+  const entryContents = [];
+  const entryChunkMetrics = [];
+  const binaryFramingLeaks = [];
+  let entryUncompressedBytes = 0;
+  let entryBrotliBytes = 0;
+
+  const enqueueIfLocal = (queue, candidate) => {
+    if (candidate && allJsFileSet.has(candidate) && !eagerEntrySet.has(candidate)) {
+      queue.push(candidate);
+    }
+  };
+
+  const queue = [...directEntryFiles];
+  while (queue.length > 0) {
+    const relFile = queue.shift();
+    if (!relFile || eagerEntrySet.has(relFile)) {
+      continue;
+    }
+    const absPath = path.join(resolvedDistDir, relFile);
+    if (!existsSync(absPath)) {
+      throw new Error(`Entry script referenced by index.html does not exist: ${relFile}`);
+    }
+
+    eagerEntrySet.add(relFile);
+    eagerEntryFiles.push(relFile);
+    if (!directEntryFiles.includes(relFile)) {
+      entryStaticImports.push(relFile);
+    }
+
+    const raw = readFileSync(absPath);
+    const source = raw.toString("utf8");
+    const brotliBytes = measureBrotliBytes(absPath, raw);
+    entryUncompressedBytes += raw.byteLength;
+    entryBrotliBytes += brotliBytes;
+    entryContents.push(source);
+    entryChunkMetrics.push({ file: relFile, uncompressedBytes: raw.byteLength, brotliBytes });
+
+    const manifestEntry = manifestByFile.get(relFile);
+    binaryFramingLeaks.push(...detectBinaryFramingModules(relFile, source, manifestEntry));
+
+    for (const specifier of extractStaticModuleImports(source)) {
+      enqueueIfLocal(queue, resolveLocalChunkImport(relFile, specifier));
+    }
+    for (const importedFile of manifestEntry?.staticImportFiles ?? []) {
+      enqueueIfLocal(queue, importedFile);
+    }
+  }
+
+  return {
+    eagerEntryFiles,
+    eagerEntrySet,
+    entryStaticImports,
+    entryContents,
+    entryChunkMetrics,
+    entryUncompressedBytes,
+    entryBrotliBytes,
+    binaryFramingLeaks,
+  };
 }
 
 export function analyzeDesktopBundle(distDir) {
@@ -93,41 +263,35 @@ export function analyzeDesktopBundle(distDir) {
   }
 
   const indexHtml = readFileSync(indexHtmlPath, "utf8");
-  const entryFiles = extractEntryScriptPaths(indexHtml);
-  if (entryFiles.length === 0) {
+  const directEntryFiles = extractEntryScriptPaths(indexHtml);
+  if (directEntryFiles.length === 0) {
     throw new Error(`No <script type="module"> entry found in ${indexHtmlPath}`);
-  }
-
-  let entryUncompressedBytes = 0;
-  let entryBrotliBytes = 0;
-  const entryContents = [];
-  const entryChunkMetrics = [];
-
-  for (const relFile of entryFiles) {
-    const absPath = path.join(resolvedDistDir, relFile);
-    if (!existsSync(absPath)) {
-      throw new Error(`Entry script referenced by index.html does not exist: ${relFile}`);
-    }
-    const raw = readFileSync(absPath);
-    const brotliBytes = measureBrotliBytes(absPath, raw);
-    entryUncompressedBytes += raw.byteLength;
-    entryBrotliBytes += brotliBytes;
-    entryContents.push(raw.toString("utf8"));
-    entryChunkMetrics.push({
-      file: relFile,
-      uncompressedBytes: raw.byteLength,
-      brotliBytes,
-    });
   }
 
   const allJsFiles = [];
   collectJsFiles(resolvedDistDir, resolvedDistDir, allJsFiles);
-  const entryFileSet = new Set(entryFiles);
+  const manifestByFile = readViteManifestMetadata(resolvedDistDir);
+  const eager = collectEagerEntryGraph(
+    resolvedDistDir,
+    directEntryFiles,
+    new Set(allJsFiles),
+    manifestByFile,
+  );
+
+  const isolatedBinaryFramingChunks = [];
   const lazyChunks = allJsFiles
-    .filter((file) => !entryFileSet.has(file))
+    .filter((file) => !eager.eagerEntrySet.has(file))
     .map((file) => {
       const absPath = path.join(resolvedDistDir, file);
       const raw = readFileSync(absPath);
+      const source = raw.toString("utf8");
+      const framingHits = detectBinaryFramingModules(file, source, manifestByFile.get(file));
+      if (framingHits.length > 0) {
+        isolatedBinaryFramingChunks.push({
+          file,
+          modules: framingHits.map((hit) => hit.module),
+        });
+      }
       return {
         file,
         uncompressedBytes: raw.byteLength,
@@ -136,7 +300,7 @@ export function analyzeDesktopBundle(distDir) {
     })
     .sort((a, b) => b.uncompressedBytes - a.uncompressedBytes);
 
-  const combinedEntrySource = entryContents.join("\n");
+  const combinedEntrySource = eager.entryContents.join("\n");
   const forbiddenMatches = FORBIDDEN_ENTRY_MARKERS.filter((marker) =>
     marker.pattern.test(combinedEntrySource),
   ).map((marker) => marker.label);
@@ -156,16 +320,21 @@ export function analyzeDesktopBundle(distDir) {
 
   return {
     distDir: resolvedDistDir,
-    entryFile: entryFiles[0],
-    entryFiles,
-    entryChunkMetrics,
-    entryUncompressedBytes,
-    entryBrotliBytes,
+    entryFile: eager.eagerEntryFiles[0],
+    entryFiles: eager.eagerEntryFiles,
+    entryStaticImports: eager.entryStaticImports,
+    entryChunkMetrics: eager.entryChunkMetrics,
+    entryUncompressedBytes: eager.entryUncompressedBytes,
+    entryBrotliBytes: eager.entryBrotliBytes,
     lazyChunkCount: lazyChunks.length,
     topLazyChunks: lazyChunks.slice(0, 15),
     hasMermaidSandboxHtml: existsSync(path.join(resolvedDistDir, "mermaid-sandbox.html")),
     forbiddenMatches,
     workerForbiddenMatches,
+    binaryFramingIsolation: {
+      leakedInEntry: eager.binaryFramingLeaks,
+      isolatedChunks: isolatedBinaryFramingChunks.sort((a, b) => a.file.localeCompare(b.file)),
+    },
   };
 }
 
@@ -187,6 +356,12 @@ export function verifyDesktopBundleBudget(distDir) {
 
   for (const label of report.forbiddenMatches) {
     violations.push(`Desktop ESM entry chunk leaked forbidden code: ${label}`);
+  }
+
+  for (const leak of report.binaryFramingIsolation.leakedInEntry) {
+    violations.push(
+      `Desktop eager entry chunk "${leak.file}" leaked isolated binary framing module "${leak.module}" via ${leak.reason}`,
+    );
   }
 
   for (const label of report.workerForbiddenMatches) {
@@ -230,6 +405,14 @@ if (isMainModule()) {
   );
   console.log(
     `Lazy chunks: ${report.lazyChunkCount}, standalone mermaid-sandbox.html: ${report.hasMermaidSandboxHtml ? "present" : "MISSING"}`,
+  );
+  const { leakedInEntry, isolatedChunks } = report.binaryFramingIsolation;
+  const isolatedSummary =
+    isolatedChunks.length > 0
+      ? isolatedChunks.map((chunk) => `${chunk.file} [${chunk.modules.join(", ")}]`).join(", ")
+      : "none";
+  console.log(
+    `Binary framing isolation (binary-stream, msgpack): ${leakedInEntry.length === 0 ? "PASS" : "FAIL"} (eager static imports: ${report.entryStaticImports.length}; isolated chunks: ${isolatedSummary})`,
   );
   if (report.topLazyChunks.length > 0) {
     console.log("Top lazy chunks:");

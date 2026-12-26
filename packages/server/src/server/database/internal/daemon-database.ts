@@ -36,6 +36,11 @@ export interface SchemaModule {
   name: string;
   /** Append-only. The module's version is the number of migrations applied. */
   migrations: readonly Migration[];
+  /**
+   * Optional read-only check invoked inside `migrate()`'s transaction after migrations run and
+   * before commit (even when no migrations were pending). Throwing rolls back every module.
+   */
+  validate?: (sql: ReadSql) => void;
 }
 
 /**
@@ -260,10 +265,18 @@ function migrate(input: {
         "module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL)",
     );
     const names = new Set<string>();
+    const readOnlySql: ReadSql = {
+      get: sql.get,
+      all: sql.all,
+      iterate: sql.iterate,
+    };
     for (const module of input.modules) {
       if (names.has(module.name)) throw new Error(`Schema module '${module.name}' is listed twice`);
       names.add(module.name);
       migrateModule({ sql, file: input.file, module });
+    }
+    for (const module of input.modules) {
+      module.validate?.(readOnlySql);
     }
   });
 }

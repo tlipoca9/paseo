@@ -25,6 +25,41 @@ export interface EncodedSharedHostFrame {
   binary: Uint8Array | null;
 }
 
+interface FieldDescriptor {
+  readonly scope: "root" | "payload";
+  readonly key: string;
+  readonly tag: BinaryFieldTag;
+  readonly preserveUndefined?: boolean;
+}
+
+const ROOT_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
+  "compartment.open": { scope: "root", key: "serverBytecode", tag: "serverBytecode" },
+  "compartment.log": { scope: "root", key: "chunk", tag: "chunk" },
+};
+
+const PAYLOAD_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
+  paseo_frame: { scope: "payload", key: "data", tag: "payload.data" },
+  invoke: { scope: "payload", key: "input", tag: "payload.input", preserveUndefined: true },
+  subscribe: { scope: "payload", key: "input", tag: "payload.input" },
+  result: { scope: "payload", key: "output", tag: "payload.output", preserveUndefined: true },
+  "subscription.event": {
+    scope: "payload",
+    key: "event",
+    tag: "payload.event",
+    preserveUndefined: true,
+  },
+};
+
+const FIELDS_BY_TAG = new Map<string, FieldDescriptor>(
+  [...Object.values(ROOT_FIELDS), ...Object.values(PAYLOAD_FIELDS)].map((d) => [d.tag, d]),
+);
+
+const UNDEFINED_FIELD_TAGS: ReadonlySet<string> = new Set<UndefinedFieldTag>([
+  "payload.output",
+  "payload.input",
+  "payload.event",
+]);
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -40,89 +75,36 @@ function copyRecordWithout(
   return copy;
 }
 
-interface ExtractedFrameParts {
+function extractBinaryAndUndefined(message: unknown): {
   envelope: EncodedEnvelope;
   binary: Uint8Array | null;
-}
-
-function extractTopLevelBinary(
-  message: Record<string, unknown>,
-  field: "serverBytecode" | "chunk",
-): ExtractedFrameParts | null {
-  const value = message[field];
-  if (!(value instanceof Uint8Array)) return null;
-  return {
-    envelope: {
-      m: copyRecordWithout(message, field),
-      b: field,
-    },
-    binary: value,
-  };
-}
-
-function extractPayloadField(
-  message: Record<string, unknown>,
-  payload: Record<string, unknown>,
-  field: "data" | "input" | "output" | "event",
-  preserveUndefined: boolean,
-): ExtractedFrameParts | null {
-  const value = payload[field];
-  if (value instanceof Uint8Array) {
-    return {
-      envelope: {
-        m: { ...message, payload: copyRecordWithout(payload, field) },
-        b: `payload.${field}`,
-      },
-      binary: value,
-    };
-  }
-  if (preserveUndefined && field !== "data" && field in payload && value === undefined) {
-    return {
-      envelope: {
-        m: { ...message, payload: copyRecordWithout(payload, field) },
-        u: `payload.${field}`,
-      },
-      binary: null,
-    };
-  }
-  return null;
-}
-
-function extractCompartmentPayload(
-  message: Record<string, unknown>,
-  payload: Record<string, unknown>,
-): ExtractedFrameParts | null {
-  switch (payload.type) {
-    case "paseo_frame":
-      return extractPayloadField(message, payload, "data", false);
-    case "invoke":
-      return extractPayloadField(message, payload, "input", true);
-    case "subscribe":
-      return extractPayloadField(message, payload, "input", false);
-    case "result":
-      return extractPayloadField(message, payload, "output", true);
-    case "subscription.event":
-      return extractPayloadField(message, payload, "event", true);
-    default:
-      return null;
-  }
-}
-
-function extractBinaryAndUndefined(message: unknown): ExtractedFrameParts {
-  if (!isPlainObject(message)) {
+} {
+  if (!isPlainObject(message) || typeof message.type !== "string") {
     return { envelope: { m: message }, binary: null };
   }
+  const payload =
+    message.type === "compartment.message" && isPlainObject(message.payload)
+      ? message.payload
+      : null;
+  const desc =
+    payload && typeof payload.type === "string"
+      ? PAYLOAD_FIELDS[payload.type]
+      : ROOT_FIELDS[message.type];
+  if (!desc) return { envelope: { m: message }, binary: null };
 
-  let extracted: ExtractedFrameParts | null = null;
-  if (message.type === "compartment.open") {
-    extracted = extractTopLevelBinary(message, "serverBytecode");
-  } else if (message.type === "compartment.log") {
-    extracted = extractTopLevelBinary(message, "chunk");
-  } else if (message.type === "compartment.message" && isPlainObject(message.payload)) {
-    extracted = extractCompartmentPayload(message, message.payload);
+  const container = desc.scope === "payload" ? payload! : message;
+  const value = container[desc.key];
+  const makeEnvelope = (extra: Partial<EncodedEnvelope>): EncodedEnvelope => {
+    const stripped = copyRecordWithout(container, desc.key);
+    return { m: desc.scope === "payload" ? { ...message, payload: stripped } : stripped, ...extra };
+  };
+  if (value instanceof Uint8Array) {
+    return { envelope: makeEnvelope({ b: desc.tag }), binary: value };
   }
-
-  return extracted ?? { envelope: { m: message }, binary: null };
+  if (desc.preserveUndefined && desc.key in container && value === undefined) {
+    return { envelope: makeEnvelope({ u: desc.tag as UndefinedFieldTag }), binary: null };
+  }
+  return { envelope: { m: message }, binary: null };
 }
 
 function attachBinaryAndUndefined(
@@ -130,41 +112,22 @@ function attachBinaryAndUndefined(
   binary: Uint8Array | null,
 ): unknown {
   const message = envelope.m;
-  const binaryTag = envelope.b;
-  const undefinedTag = envelope.u;
-
   if (!isPlainObject(message)) return message;
-
-  if (binaryTag === "serverBytecode") {
-    message.serverBytecode = binary ?? new Uint8Array(0);
-    return message;
-  }
-  if (binaryTag === "chunk") {
-    message.chunk = binary ?? new Uint8Array(0);
-    return message;
-  }
-
-  if (isPlainObject(message.payload)) {
-    const payload = message.payload;
-    if (binaryTag === "payload.data") {
-      payload.data = binary ?? new Uint8Array(0);
-    } else if (binaryTag === "payload.input") {
-      payload.input = binary ?? new Uint8Array(0);
-    } else if (binaryTag === "payload.output") {
-      payload.output = binary ?? new Uint8Array(0);
-    } else if (binaryTag === "payload.event") {
-      payload.event = binary ?? new Uint8Array(0);
-    }
-
-    if (undefinedTag === "payload.output") {
-      payload.output = undefined;
-    } else if (undefinedTag === "payload.input") {
-      payload.input = undefined;
-    } else if (undefinedTag === "payload.event") {
-      payload.event = undefined;
-    }
-  }
-
+  const assign = (tag: unknown, value: unknown, checkUndefined = false): void => {
+    if (typeof tag !== "string") return;
+    if (checkUndefined && !UNDEFINED_FIELD_TAGS.has(tag)) return;
+    const desc = FIELDS_BY_TAG.get(tag);
+    if (!desc) return;
+    const target =
+      desc.scope === "payload"
+        ? isPlainObject(message.payload)
+          ? message.payload
+          : null
+        : message;
+    if (target) target[desc.key] = value;
+  };
+  assign(envelope.b, binary ?? new Uint8Array(0));
+  assign(envelope.u, undefined, true);
   return message;
 }
 
@@ -198,6 +161,10 @@ export class SharedHostFrameDecoder {
 
   constructor(onMessage: (message: unknown) => void) {
     this.onMessage = onMessage;
+  }
+
+  hasPendingBytes(): boolean {
+    return this.bufferedBytes > 0 || this.headerLength >= 0 || this.pendingBinary !== null;
   }
 
   push(chunk: Buffer | Uint8Array): void {
@@ -367,6 +334,7 @@ export class SharedHostFrameChannel {
   private readonly onError?: (error: Error) => void;
   private readonly drainWaiters: Array<(error: Error | null) => void> = [];
   private closed = false;
+  private hadReadError = false;
 
   constructor(options: SharedHostFrameChannelOptions) {
     this.readable = options.readable;
@@ -376,18 +344,21 @@ export class SharedHostFrameChannel {
     this.decoder = new SharedHostFrameDecoder(options.onMessage);
 
     this.readable.on("data", (chunk: Buffer | string) => {
+      if (this.closed) return;
       try {
         const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
         this.decoder.push(buffer);
       } catch (error) {
+        this.hadReadError = true;
         const normalized = error instanceof Error ? error : new Error(String(error));
         this.onError?.(normalized);
       }
     });
-    this.readable.once("end", () => this.markClosed());
-    this.readable.once("close", () => this.markClosed());
+    this.readable.once("end", () => this.handleReadableEnd());
+    this.readable.once("close", () => this.handleReadableEnd());
     this.readable.on("error", (error) => {
-      this.onError?.(error);
+      this.hadReadError = true;
+      if (!this.closed) this.onError?.(error);
       this.markClosed();
     });
 
@@ -399,6 +370,7 @@ export class SharedHostFrameChannel {
     this.writable.on("error", (error) => {
       const waiters = this.drainWaiters.splice(0);
       for (const resolve of waiters) resolve(error);
+      if (!this.closed) this.onError?.(error);
       this.markClosed();
     });
   }
@@ -408,8 +380,17 @@ export class SharedHostFrameChannel {
   }
 
   send(message: unknown, callback?: (error: Error | null) => void): boolean {
+    let settled = false;
+    const settle = callback
+      ? (error: Error | null): void => {
+          if (settled) return;
+          settled = true;
+          callback(error);
+        }
+      : undefined;
+
     if (!this.isConnected()) {
-      callback?.(new Error("Shared plugin host channel is disconnected"));
+      settle?.(new Error("Shared plugin host channel is disconnected"));
       return false;
     }
 
@@ -418,7 +399,7 @@ export class SharedHostFrameChannel {
       encoded = encodeSharedHostFrame(message);
     } catch (error) {
       const normalized = error instanceof Error ? error : new Error(String(error));
-      callback?.(normalized);
+      settle?.(normalized);
       return false;
     }
 
@@ -426,12 +407,12 @@ export class SharedHostFrameChannel {
     let writeError: Error | null = null;
     let decided = false;
     let drained = true;
-    const onFinalWrite = callback
+    const onFinalWrite = settle
       ? (error?: Error | null): void => {
           writeFinished = true;
           writeError = error ?? null;
           if (decided && drained) {
-            callback(writeError);
+            settle(writeError);
           }
         }
       : undefined;
@@ -450,11 +431,11 @@ export class SharedHostFrameChannel {
     }
 
     decided = true;
-    if (callback) {
+    if (settle) {
       if (!drained) {
-        this.drainWaiters.push(callback);
+        this.drainWaiters.push(settle);
       } else if (writeFinished) {
-        callback(writeError);
+        settle(writeError);
       }
     }
     return drained;
@@ -470,6 +451,15 @@ export class SharedHostFrameChannel {
     if (!this.writable.destroyed && !this.writable.writableEnded) {
       this.writable.end();
     }
+  }
+
+  private handleReadableEnd(): void {
+    if (this.closed) return;
+    if (!this.hadReadError && this.decoder.hasPendingBytes()) {
+      this.hadReadError = true;
+      this.onError?.(new Error("Truncated shared host frame at EOF"));
+    }
+    this.markClosed();
   }
 
   private markClosed(): void {

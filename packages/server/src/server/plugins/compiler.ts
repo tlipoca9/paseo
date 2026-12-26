@@ -170,13 +170,14 @@ export class PluginCompiler {
         serverBytecode: compiled.serverBytecode,
         hasNativeAddon: compiled.hasNativeAddon,
       };
-      if (activeCache !== null) {
+      if (activeCache !== null && compiled.cacheable) {
         await activeCache.put({
           directory,
           daemonVersion: version,
           builtinId,
           artifact,
           dependencyFiles: compiled.dependencyFiles,
+          verifiedInputs: compiled.cacheInputs,
         });
       }
       return toDirectoryResult(artifact, false);

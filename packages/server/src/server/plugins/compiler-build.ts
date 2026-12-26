@@ -1,13 +1,21 @@
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
 import { assertPluginCompatibility } from "@getpaseo/protocol/plugin-requirements";
+import {
+  probePluginRootFiles,
+  ROOT_CONFIG_FILENAMES,
+  toDependencyRelPath,
+  type CompileCacheDependencyEntry,
+  type CompileCacheRootProbe,
+  type CompileCacheVerifiedInputs,
+} from "./compile-cache.js";
 import { createPluginImportReader, type PluginImportKind } from "./compiler-imports.js";
-import type { Metafile, OnResolveResult, Plugin } from "esbuild";
+import type { Loader, Metafile, OnResolveResult, Plugin } from "esbuild";
 import {
   isPluginClientOnlySdkSpecifier,
   isPluginServerOnlySdkSpecifier,
@@ -24,19 +32,34 @@ const NATIVE_ADDON_LOADER_PACKAGES: ReadonlySet<string> = new Set([
   "@mapbox/node-pre-gyp",
 ]);
 
+const ONLOAD_LOCAL_FILE_FILTER = /\.(?:[cm]?[jt]sx?|json|svg|css)$/i;
+
 type PluginBuildTarget = "client" | "server";
 
 type PluginModuleLocation = PluginBuildTarget | "shared" | "invalid";
 
+interface FileSnapshot {
+  lexicalPath: string;
+  realpath: string;
+  contentSha256: string;
+}
+
 interface TargetCompilationTracker {
   hasNativeAddon: boolean;
   dependencyFiles: Set<string>;
+  onLoadInputs: Map<string, FileSnapshot>;
+  onLoadCanonicalPaths: Set<string>;
+  nonOnLoadPreSnapshots: Map<string, FileSnapshot>;
+  cacheable: boolean;
 }
 
 interface CompiledTarget {
   code: string;
   hasNativeAddon: boolean;
   dependencyFiles: string[];
+  onLoadInputs: FileSnapshot[];
+  nonOnLoadPreSnapshots: FileSnapshot[];
+  cacheable: boolean;
 }
 
 export interface CompiledPluginEntries {
@@ -44,6 +67,9 @@ export interface CompiledPluginEntries {
   serverBundle: string | null;
   hasNativeAddon: boolean;
   dependencyFiles: string[];
+  onLoadInputs: FileSnapshot[];
+  nonOnLoadPreSnapshots: FileSnapshot[];
+  cacheable: boolean;
 }
 
 export interface CompiledDirectoryPluginBuild {
@@ -54,6 +80,101 @@ export interface CompiledDirectoryPluginBuild {
   serverBytecode: Uint8Array | null;
   hasNativeAddon: boolean;
   dependencyFiles: string[];
+  cacheable: boolean;
+  cacheInputs: CompileCacheVerifiedInputs;
+}
+
+export interface CompileDirectoryBuildOptions {
+  compileEntries?: (entryPaths: {
+    client: string | null;
+    server: string | null;
+  }) => Promise<CompiledPluginEntries>;
+}
+
+function sha256Hex(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function inferEsbuildLoader(filePath: string): Loader {
+  const ext = path.extname(filePath).toLowerCase();
+  switch (ext) {
+    case ".tsx":
+      return "tsx";
+    case ".ts":
+    case ".mts":
+    case ".cts":
+      return "ts";
+    case ".jsx":
+      return "jsx";
+    case ".js":
+    case ".mjs":
+    case ".cjs":
+      return "js";
+    case ".json":
+      return "json";
+    case ".svg":
+    case ".css":
+      return "text";
+    default:
+      return "js";
+  }
+}
+
+async function snapshotExistingFile(lexicalPath: string): Promise<FileSnapshot | null> {
+  try {
+    const [resolvedPath, bytes] = await Promise.all([realpath(lexicalPath), readFile(lexicalPath)]);
+    return {
+      lexicalPath,
+      realpath: resolvedPath,
+      contentSha256: sha256Hex(bytes),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function snapshotExistingFileSync(lexicalPath: string): FileSnapshot | null {
+  try {
+    const resolvedPath = realpathSync.native(lexicalPath);
+    const bytes = readFileSync(lexicalPath);
+    return {
+      lexicalPath,
+      realpath: resolvedPath,
+      contentSha256: sha256Hex(bytes),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function recordFileSnapshot(
+  map: Map<string, FileSnapshot>,
+  snapshot: FileSnapshot,
+): boolean {
+  const existing = map.get(snapshot.lexicalPath);
+  if (existing) {
+    return (
+      existing.realpath === snapshot.realpath &&
+      existing.contentSha256 === snapshot.contentSha256
+    );
+  }
+  map.set(snapshot.lexicalPath, snapshot);
+  return true;
+}
+
+function rootProbesEqual(
+  left: readonly CompileCacheRootProbe[],
+  right: readonly CompileCacheRootProbe[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (a.name !== b.name || a.exists !== b.exists || a.realpath !== b.realpath) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function hashClientBundle(clientBundle: string): string {
@@ -211,12 +332,25 @@ function createRuntimeBoundaryPlugin(
 ): Plugin {
   const boundaryResolution = {};
   const linkedDependencyRoots = new Set<string>();
+  const recordNonOnLoad = (filePath: string): void => {
+    const snap = snapshotExistingFileSync(filePath);
+    if (!snap) {
+      tracker.cacheable = false;
+      return;
+    }
+    if (!recordFileSnapshot(tracker.nonOnLoadPreSnapshots, snap)) {
+      tracker.cacheable = false;
+    }
+  };
   return {
     name: `paseo-plugin-${target}-runtime-boundary`,
     setup(buildContext) {
       const checked = new Set<string>();
       const imports = createPluginImportReader(pluginDirectory);
-      if (imports.configFile) tracker.dependencyFiles.add(imports.configFile);
+      if (imports.configFile) {
+        tracker.dependencyFiles.add(imports.configFile);
+        recordNonOnLoad(imports.configFile);
+      }
       function resolvedBoundaryError(
         resolvedFile: string,
         specifier: string,
@@ -250,8 +384,10 @@ function createRuntimeBoundaryPlugin(
       ): Promise<Set<string>> {
         const declaration = imports.resolve(specifier, file, kind);
         const dependencyFiles = new Set<string>();
-        if (declaration && (typeOnly || /\.d\.[cm]?ts$/.test(declaration)))
+        if (declaration && (typeOnly || /\.d\.[cm]?ts$/.test(declaration))) {
           dependencyFiles.add(declaration);
+          recordNonOnLoad(declaration);
+        }
         if (typeOnly && !declaration) {
           throw new Error(`Could not resolve type dependency "${specifier}" imported by ${file}`);
         }
@@ -315,9 +451,31 @@ function createRuntimeBoundaryPlugin(
         }
         return null;
       }
-      buildContext.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, (args) =>
-        checkSourceImports(args.path, target),
-      );
+      // Single-read onLoad hook guarantees esbuild compiles the exact bytes hashed for CompileCache.
+      buildContext.onLoad({ filter: ONLOAD_LOCAL_FILE_FILTER, namespace: "file" }, async (args) => {
+        if (/\.[cm]?[jt]sx?$/i.test(args.path)) {
+          const boundaryError = await checkSourceImports(args.path, target);
+          if (boundaryError) return boundaryError;
+        }
+        const contents = await readFile(args.path);
+        const canonicalPath = realpathSync.native(args.path);
+        const snapshot: FileSnapshot = {
+          lexicalPath: args.path,
+          realpath: canonicalPath,
+          contentSha256: sha256Hex(contents),
+        };
+        if (!recordFileSnapshot(tracker.onLoadInputs, snapshot)) {
+          tracker.cacheable = false;
+        }
+        tracker.onLoadCanonicalPaths.add(canonicalPath);
+        tracker.dependencyFiles.add(args.path);
+        tracker.dependencyFiles.add(canonicalPath);
+        return {
+          contents,
+          loader: inferEsbuildLoader(args.path),
+          resolveDir: path.dirname(args.path),
+        };
+      });
       buildContext.onResolve({ filter: /.*/ }, async (args) => {
         if (args.kind === "entry-point") return null;
         if (args.pluginData === boundaryResolution) return null;
@@ -361,7 +519,9 @@ function createRuntimeBoundaryPlugin(
             };
           }
           tracker.hasNativeAddon = true;
+          tracker.dependencyFiles.add(resolution.path);
           tracker.dependencyFiles.add(canonicalPath);
+          recordNonOnLoad(resolution.path);
           return { path: canonicalPath, external: true };
         }
         return null;
@@ -471,15 +631,26 @@ function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: st
 function collectMetafileDependencies(
   inputs: Metafile["inputs"],
   pluginDirectory: string,
-  dependencyFiles: Set<string>,
+  tracker: TargetCompilationTracker,
 ): void {
   for (const inputFile of Object.keys(inputs)) {
-    const absolutePath = path.resolve(inputFile);
+    const absolutePath = path.resolve(pluginDirectory, inputFile);
     if (!existsSync(absolutePath)) continue;
+    const canonicalPath = realpathSync.native(absolutePath);
     if (containsPath(pluginDirectory, absolutePath)) {
-      dependencyFiles.add(absolutePath);
+      tracker.dependencyFiles.add(absolutePath);
     }
-    dependencyFiles.add(realpathSync.native(absolutePath));
+    tracker.dependencyFiles.add(canonicalPath);
+    // If esbuild loaded a filesystem input outside our onLoad hook and without a pre-snapshot,
+    // fail closed by marking the compilation non-cacheable.
+    if (
+      !tracker.onLoadInputs.has(absolutePath) &&
+      !tracker.onLoadCanonicalPaths.has(canonicalPath) &&
+      !tracker.nonOnLoadPreSnapshots.has(absolutePath) &&
+      !tracker.nonOnLoadPreSnapshots.has(canonicalPath)
+    ) {
+      tracker.cacheable = false;
+    }
   }
 }
 
@@ -495,6 +666,10 @@ async function compileTarget(
   const tracker: TargetCompilationTracker = {
     hasNativeAddon: false,
     dependencyFiles: new Set([canonicalEntry]),
+    onLoadInputs: new Map(),
+    onLoadCanonicalPaths: new Set(),
+    nonOnLoadPreSnapshots: new Map(),
+    cacheable: true,
   };
   const result = await build({
     // Keep esbuild's resolver independent of the daemon's launch directory.
@@ -521,7 +696,7 @@ async function compileTarget(
     write: false,
   });
   checkSharedDependencies(result.metafile.inputs, pluginDirectory);
-  collectMetafileDependencies(result.metafile.inputs, pluginDirectory, tracker.dependencyFiles);
+  collectMetafileDependencies(result.metafile.inputs, pluginDirectory, tracker);
   const output = result.outputFiles[0]?.text;
   if (!output) throw new Error(`Plugin ${target} compilation produced no output`);
   const hermesSafe = fixHermesInteropLoopBinding(output);
@@ -531,6 +706,9 @@ async function compileTarget(
     code: wrapCommonJsBundle(prepared),
     hasNativeAddon: target === "server" && tracker.hasNativeAddon,
     dependencyFiles: [...tracker.dependencyFiles].sort(),
+    onLoadInputs: [...tracker.onLoadInputs.values()],
+    nonOnLoadPreSnapshots: [...tracker.nonOnLoadPreSnapshots.values()],
+    cacheable: tracker.cacheable,
   };
 }
 
@@ -547,13 +725,29 @@ export async function compilePlugin(entryPaths: {
   if (clientResult.status === "rejected") throw clientResult.reason;
   if (serverResult.status === "rejected") throw serverResult.reason;
   const dependencyFiles = new Set<string>();
-  for (const file of clientResult.value?.dependencyFiles ?? []) dependencyFiles.add(file);
-  for (const file of serverResult.value?.dependencyFiles ?? []) dependencyFiles.add(file);
+  const mergedOnLoad = new Map<string, FileSnapshot>();
+  const mergedNonOnLoad = new Map<string, FileSnapshot>();
+  let cacheable = true;
+
+  for (const compiled of [clientResult.value, serverResult.value]) {
+    if (!compiled) continue;
+    if (!compiled.cacheable) cacheable = false;
+    for (const file of compiled.dependencyFiles) dependencyFiles.add(file);
+    for (const snap of compiled.onLoadInputs) {
+      if (!recordFileSnapshot(mergedOnLoad, snap)) cacheable = false;
+    }
+    for (const snap of compiled.nonOnLoadPreSnapshots) {
+      if (!recordFileSnapshot(mergedNonOnLoad, snap)) cacheable = false;
+    }
+  }
   return {
     clientBundle: clientResult.value?.code ?? null,
     serverBundle: serverResult.value?.code ?? null,
     hasNativeAddon: serverResult.value?.hasNativeAddon ?? false,
     dependencyFiles: [...dependencyFiles].sort(),
+    onLoadInputs: [...mergedOnLoad.values()],
+    nonOnLoadPreSnapshots: [...mergedNonOnLoad.values()],
+    cacheable,
   };
 }
 
@@ -592,16 +786,95 @@ export async function compileDirectoryPlugin(
   directory: string,
   version: string,
   builtinId?: string,
+  options?: CompileDirectoryBuildOptions,
 ): Promise<CompiledDirectoryPluginBuild> {
+  const resolvedDir = path.resolve(directory);
+  const canonicalDirectory = await realpath(resolvedDir).catch(() => null);
+  const preRootProbes = canonicalDirectory ? await probePluginRootFiles(canonicalDirectory) : [];
+
+  // Pre-snapshot existing root config files before reading manifest / launching esbuild.
+  const preRootConfigs = new Map<string, FileSnapshot>();
+  if (canonicalDirectory) {
+    await Promise.all(
+      ROOT_CONFIG_FILENAMES.map(async (configName) => {
+        const probe = preRootProbes.find((entry) => entry.name === configName);
+        if (!probe?.exists) return;
+        const configPath = path.join(canonicalDirectory, configName);
+        const snap = await snapshotExistingFile(configPath);
+        if (snap) preRootConfigs.set(configPath, snap);
+      }),
+    );
+  }
+
   const manifest = await readPluginManifest(directory);
   if (builtinId !== undefined && manifest.id !== builtinId) {
     throw new Error(`Built-in plugin ${builtinId} has manifest ID ${manifest.id}`);
   }
   assertPluginCompatibility({ ...manifest, version, runtime: "daemon" });
-  const bundles = await compilePlugin(await resolveEntryPaths(directory));
-  const canonicalDirectory = realpathSync.native(directory);
-  const dependencyFiles = new Set(bundles.dependencyFiles);
-  dependencyFiles.add(path.join(canonicalDirectory, "paseo-plugin.json"));
+  if (canonicalDirectory === null) {
+    throw new Error(`Plugin directory is unavailable: ${resolvedDir}`);
+  }
+
+  const entryPaths = await resolveEntryPaths(canonicalDirectory);
+  const runCompile = options?.compileEntries ?? compilePlugin;
+  const bundles = await runCompile(entryPaths);
+
+  // Post-build verification: detect any mid-compile root probe or non-onLoad file mutation.
+  let cacheable = bundles.cacheable;
+  const postRootProbes = await probePluginRootFiles(canonicalDirectory);
+  if (!rootProbesEqual(preRootProbes, postRootProbes)) {
+    cacheable = false;
+  }
+
+  const verifyPostList = new Map<string, FileSnapshot>(preRootConfigs);
+  for (const snap of bundles.nonOnLoadPreSnapshots) {
+    if (!recordFileSnapshot(verifyPostList, snap)) {
+      cacheable = false;
+    }
+  }
+  const postChecks = await Promise.all(
+    [...verifyPostList.values()].map(async (pre) => {
+      const post = await snapshotExistingFile(pre.lexicalPath);
+      return (
+        post !== null &&
+        post.realpath === pre.realpath &&
+        post.contentSha256 === pre.contentSha256
+      );
+    }),
+  );
+  if (postChecks.some((matched) => !matched)) {
+    cacheable = false;
+  }
+
+  // Merge exact onLoad snapshots + verified root configs / non-onLoad snapshots.
+  const verifiedByKey = new Map<string, CompileCacheDependencyEntry>();
+  const dependencyFiles = new Set<string>(bundles.dependencyFiles);
+  const addVerified = (snap: FileSnapshot): void => {
+    const relPath = toDependencyRelPath(canonicalDirectory, snap.lexicalPath);
+    const mapKey = `${relPath}\0${snap.realpath}`;
+    const existing = verifiedByKey.get(mapKey);
+    if (existing && existing.contentSha256 !== snap.contentSha256) {
+      cacheable = false;
+      return;
+    }
+    verifiedByKey.set(mapKey, {
+      relPath,
+      realpath: snap.realpath,
+      contentSha256: snap.contentSha256,
+    });
+    dependencyFiles.add(snap.lexicalPath);
+  };
+
+  for (const snap of verifyPostList.values()) addVerified(snap);
+  for (const snap of bundles.onLoadInputs) addVerified(snap);
+
+  // Check if any symlink in dependencyFiles differs from canonical path (keep both verified).
+  const manifestPath = path.join(canonicalDirectory, "paseo-plugin.json");
+  dependencyFiles.add(manifestPath);
+  if (!preRootConfigs.has(manifestPath)) {
+    cacheable = false;
+  }
+
   const clientBundleHash =
     bundles.clientBundle !== null ? hashClientBundle(bundles.clientBundle) : null;
   const serverBytecode =
@@ -614,5 +887,10 @@ export async function compileDirectoryPlugin(
     serverBytecode,
     hasNativeAddon: bundles.hasNativeAddon,
     dependencyFiles: [...dependencyFiles].sort(),
+    cacheable,
+    cacheInputs: {
+      rootProbes: preRootProbes,
+      dependencies: [...verifiedByKey.values()],
+    },
   };
 }

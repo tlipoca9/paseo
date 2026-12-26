@@ -1012,3 +1012,66 @@ describe("a checkpointer that ends while the database cannot take the fallback",
     );
   });
 });
+
+describe("SchemaModule.validate pre-commit hook", () => {
+  it("runs after migrations and also when already up to date, rolling back all modules on throw", () => {
+    let calls = 0;
+    const validatedNotes: SchemaModule = {
+      ...notes,
+      validate: (sql) => {
+        calls += 1;
+        const row = sql.get<{ n: number }>("SELECT count(*) AS n FROM notes_items");
+        expect(row?.n).toBeGreaterThanOrEqual(0);
+      },
+    };
+    const db = open([validatedNotes]);
+    expect(calls).toBe(1);
+    db.write((sql) => insert(sql, "bad-row"));
+    db.close();
+    opened.length = 0;
+
+    // Reopen when notes is ALREADY at latest version (from >= known), alongside a NEW module with
+    // a pending migration. Throwing from validate() must roll back BOTH modules before commit.
+    class CustomValidationError extends Error {
+      constructor(message: string) {
+        super(message);
+        this.name = "CustomValidationError";
+      }
+    }
+    const failingNotes: SchemaModule = {
+      ...notes,
+      validate: (sql) => {
+        calls += 1;
+        if (sql.get("SELECT 1 FROM notes_items WHERE text = 'bad-row'")) {
+          throw new CustomValidationError("found invalid note row");
+        }
+      },
+    };
+    const sibling: SchemaModule = {
+      name: "sibling_store",
+      migrations: [
+        { up: (sql) => sql.exec("CREATE TABLE sibling_items (id INTEGER PRIMARY KEY)") },
+      ],
+    };
+
+    let thrown: unknown;
+    try {
+      openDaemonDatabase({
+        path: databasePath,
+        modules: [sibling, failingNotes],
+        logger: createTestLogger(),
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(calls).toBe(2);
+    expect(thrown).toBeInstanceOf(DatabaseOpenError);
+    expect((thrown as DatabaseOpenError).cause).toBeInstanceOf(CustomValidationError);
+
+    // Sibling module migration was completely rolled back.
+    const verified = open([notes]);
+    expect(tableNames(verified)).toEqual(["notes_items", "schema_versions"]);
+    expect(versions(verified)).toEqual([{ module: "notes", version: 1, min_reader_version: 1 }]);
+  });
+});

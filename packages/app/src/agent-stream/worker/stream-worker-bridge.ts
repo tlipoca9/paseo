@@ -5,20 +5,124 @@ import type {
   AgentStreamReducerEvent,
   AgentStreamReducerSnapshot,
 } from "@/timeline/session-stream-reducers-core";
-import type { NativeHighlightDecodeInput } from "./highlight-decoder";
-import {
-  createStreamFrameScheduler,
-  STREAM_HIDDEN_FALLBACK_FLUSH_MS,
-  type StreamFrameScheduler,
-} from "./stream-frame-scheduler";
 import type {
+  NativeHighlightDecodeInput,
   StreamMarkdownSplitSummary,
   StreamWorkerAgentPatch,
   StreamWorkerFrameBatch,
   StreamWorkerPipeline,
   StreamWorkerPipelineStats,
-} from "./stream-worker-core";
+} from "./stream-worker-pipeline";
 import type { StreamWorkerInboundMessage, StreamWorkerOutboundMessage } from "./stream.worker";
+
+// ---------------------------------------------------------------------------
+// rAF / 250ms hidden-page fallback frame scheduler
+// ---------------------------------------------------------------------------
+
+export const STREAM_HIDDEN_FALLBACK_FLUSH_MS = 250;
+
+export interface StreamFrameSchedulerPorts {
+  readonly isBackgrounded: () => boolean;
+  readonly requestAnimationFrame: ((callback: () => void) => number) | null;
+  readonly cancelAnimationFrame: ((id: number) => void) | null;
+  readonly setTimeout: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimeout: (id: ReturnType<typeof setTimeout>) => void;
+  readonly hiddenFallbackMs?: number;
+}
+
+export interface StreamFrameScheduler {
+  schedule(callback: () => void): number;
+  cancel(id: number): void;
+  cancelAll(): void;
+  getPendingCount(): number;
+}
+
+interface PendingScheduleHandle {
+  frameId: number | null;
+  timerId: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Coordinates stream frame commits on `requestAnimationFrame` when visible (adapting to
+ * 60Hz/120Hz displays) and falls back to a 250ms timer when hidden or dormant.
+ */
+export function createStreamFrameScheduler(ports: StreamFrameSchedulerPorts): StreamFrameScheduler {
+  const hiddenFallbackMs = ports.hiddenFallbackMs ?? STREAM_HIDDEN_FALLBACK_FLUSH_MS;
+  const pending = new Map<number, PendingScheduleHandle>();
+  let nextId = 1;
+
+  const clearHandle = (handle: PendingScheduleHandle) => {
+    if (handle.frameId !== null) ports.cancelAnimationFrame?.(handle.frameId);
+    ports.clearTimeout(handle.timerId);
+  };
+
+  return {
+    schedule(callback) {
+      const id = nextId;
+      nextId += 1;
+
+      const run = () => {
+        const handle = pending.get(id);
+        if (!handle) return;
+        pending.delete(id);
+        clearHandle(handle);
+        callback();
+      };
+
+      const timerId = ports.setTimeout(run, hiddenFallbackMs);
+      const frameId =
+        !ports.isBackgrounded() && ports.requestAnimationFrame
+          ? ports.requestAnimationFrame(run)
+          : null;
+      pending.set(id, { frameId, timerId });
+      return id;
+    },
+
+    cancel(id) {
+      const handle = pending.get(id);
+      if (!handle) return;
+      pending.delete(id);
+      clearHandle(handle);
+    },
+
+    cancelAll() {
+      for (const handle of pending.values()) clearHandle(handle);
+      pending.clear();
+    },
+
+    getPendingCount() {
+      return pending.size;
+    },
+  };
+}
+
+function isRendererHiddenOrDormant(): boolean {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return true;
+  }
+  try {
+    return getRenderBudgetCoordinator().getDecision().dormant;
+  } catch {
+    return false;
+  }
+}
+
+export function createDefaultStreamFrameScheduler(): StreamFrameScheduler {
+  return createStreamFrameScheduler({
+    isBackgrounded: isRendererHiddenOrDormant,
+    requestAnimationFrame:
+      typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : null,
+    cancelAnimationFrame:
+      typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : null,
+    setTimeout: (cb, delayMs) => setTimeout(cb, delayMs),
+    clearTimeout: (id) => clearTimeout(id),
+    hiddenFallbackMs: STREAM_HIDDEN_FALLBACK_FLUSH_MS,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Renderer bridge over Dedicated Web Worker (with synchronous fallback mode)
+// ---------------------------------------------------------------------------
 
 export interface StreamWorkerBridgeCallbacks {
   readonly onPatch?: (patch: StreamWorkerAgentPatch) => void;
@@ -27,7 +131,6 @@ export interface StreamWorkerBridgeCallbacks {
 
 export interface StreamWorkerBridge {
   readonly isDedicatedWorker: boolean;
-  attachTransportPort(port: MessagePort): void;
   syncAgentBaseline(agentId: string, snapshot: AgentStreamReducerSnapshot): void;
   ingestWireFrame(frame: Uint8Array | ArrayBuffer | string): void;
   enqueueEvent(agentId: string, event: AgentStreamReducerEvent): void;
@@ -62,34 +165,8 @@ const EMPTY_STATS: StreamWorkerPipelineStats = Object.freeze({
   pendingEventCount: 0,
 });
 
-function isRendererHiddenOrDormant(): boolean {
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-    return true;
-  }
-  try {
-    return getRenderBudgetCoordinator().getDecision().dormant;
-  } catch {
-    return false;
-  }
-}
-
-export function createDefaultStreamFrameScheduler(): StreamFrameScheduler {
-  return createStreamFrameScheduler({
-    isBackgrounded: isRendererHiddenOrDormant,
-    requestAnimationFrame:
-      typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : null,
-    cancelAnimationFrame:
-      typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : null,
-    setTimeout: (cb, delayMs) => setTimeout(cb, delayMs),
-    clearTimeout: (id) => clearTimeout(id),
-    hiddenFallbackMs: STREAM_HIDDEN_FALLBACK_FLUSH_MS,
-  });
-}
-
 function tryCreateDedicatedWorker(): Worker | null {
-  if (typeof Worker !== "function") {
-    return null;
-  }
+  if (typeof Worker !== "function") return null;
   try {
     return new Worker(new URL("./stream.worker.ts", import.meta.url), { type: "module" });
   } catch {
@@ -106,19 +183,23 @@ function recordMarkdownSplits(
       store.delete(itemId);
     } else if (store.size >= MAX_RETAINED_MARKDOWN_SPLITS) {
       const oldest = store.keys().next().value;
-      if (oldest !== undefined) {
-        store.delete(oldest);
-      }
+      if (oldest !== undefined) store.delete(oldest);
     }
     store.set(itemId, summary);
   }
 }
 
+function settlePending<T>(pending: Map<number, (value: T) => void>, requestId: number, value: T) {
+  const resolve = pending.get(requestId);
+  if (!resolve) return;
+  pending.delete(requestId);
+  resolve(value);
+}
+
 /**
  * Thin renderer shell over a single Dedicated Web Worker driven by one rAF / 250ms
- * hidden-tab fallback scheduler. Keeps heavy Markdown AST dependencies out of the main
- * entry bundle by only loading the worker module off-thread (or via an injected fallback
- * pipeline in tests).
+ * hidden-tab fallback scheduler. Keeps heavy Markdown AST and binary-framing dependencies
+ * strictly off the main entry bundle.
  */
 export function createStreamWorkerBridge(options?: {
   readonly workerFactory?: () => Worker | null;
@@ -126,9 +207,7 @@ export function createStreamWorkerBridge(options?: {
   readonly scheduler?: StreamFrameScheduler;
 }): StreamWorkerBridge {
   const worker = (options?.workerFactory ?? tryCreateDedicatedWorker)();
-  const fallbackPipeline: StreamWorkerPipeline | null = worker
-    ? null
-    : (options?.fallbackPipeline ?? null);
+  const fallbackPipeline = worker ? null : (options?.fallbackPipeline ?? null);
   const scheduler = options?.scheduler ?? createDefaultStreamFrameScheduler();
   const subscribers = new Set<StreamWorkerBridgeCallbacks>();
   const markdownSplitsByItemId = new Map<string, StreamMarkdownSplitSummary>();
@@ -144,21 +223,15 @@ export function createStreamWorkerBridge(options?: {
 
   const emitPatch = (patch: StreamWorkerAgentPatch) => {
     recordMarkdownSplits(markdownSplitsByItemId, patch.markdownSplits);
-    for (const subscriber of subscribers) {
-      subscriber.onPatch?.(patch);
-    }
+    for (const subscriber of subscribers) subscriber.onPatch?.(patch);
   };
 
   const emitBatch = (batch: StreamWorkerFrameBatch) => {
-    for (const patch of batch.patches) {
-      emitPatch(patch);
-    }
+    for (const patch of batch.patches) emitPatch(patch);
   };
 
   const emitTimelinePage = (message: FetchAgentTimelineResponseMessage) => {
-    for (const subscriber of subscribers) {
-      subscriber.onTimelinePage?.(message);
-    }
+    for (const subscriber of subscribers) subscriber.onTimelinePage?.(message);
   };
 
   const postToWorker = (message: StreamWorkerInboundMessage, transfer: Transferable[] = []) => {
@@ -167,14 +240,24 @@ export function createStreamWorkerBridge(options?: {
     worker.postMessage(message, transfer);
   };
 
+  const requestFromWorker = <T>(
+    pending: Map<number, (value: T) => void>,
+    buildMessage: (requestId: number) => StreamWorkerInboundMessage,
+  ): Promise<T> => {
+    const requestId = nextRequestId;
+    nextRequestId += 1;
+    return new Promise<T>((resolve) => {
+      pending.set(requestId, resolve);
+      postToWorker(buildMessage(requestId));
+    });
+  };
+
   const scheduleFramePull = () => {
     if (pullInFlight) {
       pullRequestedAgain = true;
       return;
     }
-    if (scheduledPullId !== null) {
-      return;
-    }
+    if (scheduledPullId !== null) return;
     scheduledPullId = scheduler.schedule(() => {
       scheduledPullId = null;
       if (worker) {
@@ -184,22 +267,18 @@ export function createStreamWorkerBridge(options?: {
         postToWorker({ type: "pull_frame", requestId });
         return;
       }
-      if (fallbackPipeline) {
-        emitBatch(fallbackPipeline.drainFrame());
-      }
+      if (fallbackPipeline) emitBatch(fallbackPipeline.drainFrame());
     });
   };
 
   const handleWorkerMessage = (event: MessageEvent<StreamWorkerOutboundMessage>) => {
     const message = event.data;
-    if (!message || typeof message !== "object") {
-      return;
-    }
+    if (!message || typeof message !== "object") return;
     switch (message.type) {
       case "work_available":
         scheduleFramePull();
         return;
-      case "frame_batch": {
+      case "frame_batch":
         pullInFlight = false;
         emitBatch(message.batch);
         if (pullRequestedAgain || message.batch.stats.pendingEventCount > 0) {
@@ -207,40 +286,22 @@ export function createStreamWorkerBridge(options?: {
           scheduleFramePull();
         }
         return;
-      }
       case "turn_boundary_patch":
         emitPatch(message.patch);
         return;
       case "timeline_page":
         emitTimelinePage(message.message);
         return;
-      case "agent_flush": {
-        if (message.patch) {
-          emitPatch(message.patch);
-        }
-        const resolve = pendingFlushes.get(message.requestId);
-        if (resolve) {
-          pendingFlushes.delete(message.requestId);
-          resolve(message.patch);
-        }
+      case "agent_flush":
+        if (message.patch) emitPatch(message.patch);
+        settlePending(pendingFlushes, message.requestId, message.patch);
         return;
-      }
-      case "highlight_decoded": {
-        const resolve = pendingHighlights.get(message.requestId);
-        if (resolve) {
-          pendingHighlights.delete(message.requestId);
-          resolve(message.lines);
-        }
+      case "highlight_decoded":
+        settlePending(pendingHighlights, message.requestId, message.lines);
         return;
-      }
-      case "stats": {
-        const resolve = pendingStats.get(message.requestId);
-        if (resolve) {
-          pendingStats.delete(message.requestId);
-          resolve(message.stats);
-        }
+      case "stats":
+        settlePending(pendingStats, message.requestId, message.stats);
         return;
-      }
     }
   };
 
@@ -249,26 +310,9 @@ export function createStreamWorkerBridge(options?: {
   return {
     isDedicatedWorker: worker !== null,
 
-    attachTransportPort(port) {
-      if (worker) {
-        postToWorker({ type: "attach_port" }, [port]);
-        return;
-      }
-      port.addEventListener("message", (event: MessageEvent<unknown>) => {
-        const data = event.data;
-        if (data instanceof Uint8Array || data instanceof ArrayBuffer || typeof data === "string") {
-          this.ingestWireFrame(data);
-        }
-      });
-      port.start();
-    },
-
     syncAgentBaseline(agentId, snapshot) {
-      if (worker) {
-        postToWorker({ type: "sync_baseline", agentId, snapshot });
-        return;
-      }
-      fallbackPipeline?.syncAgentBaseline(agentId, snapshot);
+      if (worker) postToWorker({ type: "sync_baseline", agentId, snapshot });
+      else fallbackPipeline?.syncAgentBaseline(agentId, snapshot);
     },
 
     ingestWireFrame(frame) {
@@ -277,8 +321,9 @@ export function createStreamWorkerBridge(options?: {
         return;
       }
       if (!fallbackPipeline) return;
-      const bytes = frame instanceof ArrayBuffer ? new Uint8Array(frame) : frame;
-      const unpacked = fallbackPipeline.ingestWireFrame(bytes);
+      const unpacked = fallbackPipeline.ingestWireFrame(
+        frame instanceof ArrayBuffer ? new Uint8Array(frame) : frame,
+      );
       if (unpacked.kind === "timeline_page") {
         emitTimelinePage(unpacked.message);
       } else if (unpacked.kind === "agent_stream") {
@@ -308,12 +353,11 @@ export function createStreamWorkerBridge(options?: {
 
     flushAgent(agentId) {
       if (worker) {
-        const requestId = nextRequestId;
-        nextRequestId += 1;
-        return new Promise<StreamWorkerAgentPatch | null>((resolve) => {
-          pendingFlushes.set(requestId, resolve);
-          postToWorker({ type: "flush_agent", requestId, agentId });
-        });
+        return requestFromWorker(pendingFlushes, (requestId) => ({
+          type: "flush_agent",
+          requestId,
+          agentId,
+        }));
       }
       const patch = fallbackPipeline?.flushAgent(agentId) ?? null;
       if (patch) emitPatch(patch);
@@ -322,16 +366,11 @@ export function createStreamWorkerBridge(options?: {
 
     decodeHighlight(input) {
       if (worker) {
-        const requestId = nextRequestId;
-        nextRequestId += 1;
-        return new Promise<HighlightToken[][]>((resolve) => {
-          pendingHighlights.set(requestId, resolve);
-          postToWorker({
-            type: "decode_highlight",
-            requestId,
-            input,
-          });
-        });
+        return requestFromWorker(pendingHighlights, (requestId) => ({
+          type: "decode_highlight",
+          requestId,
+          input,
+        }));
       }
       return Promise.resolve(fallbackPipeline?.decodeHighlight(input) ?? []);
     },
@@ -351,22 +390,14 @@ export function createStreamWorkerBridge(options?: {
 
     getStats() {
       if (worker) {
-        const requestId = nextRequestId;
-        nextRequestId += 1;
-        return new Promise<StreamWorkerPipelineStats>((resolve) => {
-          pendingStats.set(requestId, resolve);
-          postToWorker({ type: "get_stats", requestId });
-        });
+        return requestFromWorker(pendingStats, (requestId) => ({ type: "get_stats", requestId }));
       }
       return Promise.resolve(fallbackPipeline?.getStats() ?? EMPTY_STATS);
     },
 
     resetAgent(agentId) {
-      if (worker) {
-        postToWorker({ type: "reset_agent", agentId });
-        return;
-      }
-      fallbackPipeline?.resetAgent(agentId);
+      if (worker) postToWorker({ type: "reset_agent", agentId });
+      else fallbackPipeline?.resetAgent(agentId);
     },
 
     subscribe(callbacks) {
@@ -383,6 +414,12 @@ export function createStreamWorkerBridge(options?: {
       pullRequestedAgain = false;
       subscribers.clear();
       markdownSplitsByItemId.clear();
+      for (const resolve of pendingFlushes.values()) resolve(null);
+      pendingFlushes.clear();
+      for (const resolve of pendingHighlights.values()) resolve([]);
+      pendingHighlights.clear();
+      for (const resolve of pendingStats.values()) resolve(EMPTY_STATS);
+      pendingStats.clear();
       if (worker) {
         postToWorker({ type: "dispose" });
         worker.removeEventListener("message", handleWorkerMessage as EventListener);
@@ -397,12 +434,8 @@ let singletonBridge: StreamWorkerBridge | null = null;
 
 /** Lazily instantiates the single renderer Dedicated Web Worker bridge on first stream use. */
 export function getSharedStreamWorkerBridge(): StreamWorkerBridge | null {
-  if (typeof Worker !== "function") {
-    return null;
-  }
-  if (!singletonBridge) {
-    singletonBridge = createStreamWorkerBridge();
-  }
+  if (typeof Worker !== "function") return null;
+  if (!singletonBridge) singletonBridge = createStreamWorkerBridge();
   return singletonBridge;
 }
 

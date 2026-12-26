@@ -1,14 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BinaryStreamCodecError,
-  BinaryStreamMuxOpcode,
+  BinaryStreamOpcode,
   decodeBinaryStreamFrame,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
-import type { WSOutboundMessage } from "../messages.js";
+} from "@getpaseo/protocol/binary-frames/binary-stream";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { BINARY_STREAM_ENCODING_V1 } from "@getpaseo/protocol/transport-negotiation";
+import type { WSOutboundMessage } from "./messages.js";
 import {
+  createBinaryStreamDispatcher,
   isBinaryStreamEligibleMessage,
   tryEncodeBinaryStreamSessionMessage,
-} from "./stream-encoding.js";
+} from "./binary-stream-encoding.js";
 
 const SAMPLE_AGENT_STREAM: WSOutboundMessage = {
   type: "session",
@@ -64,14 +67,14 @@ describe("binary stream outbound encoding", () => {
     const streamBytes = tryEncodeBinaryStreamSessionMessage(SAMPLE_AGENT_STREAM);
     expect(streamBytes).toBeInstanceOf(Uint8Array);
     const decodedStream = decodeBinaryStreamFrame(streamBytes!);
-    expect(decodedStream.opcode).toBe(BinaryStreamMuxOpcode.AgentStream);
+    expect(decodedStream.opcode).toBe(BinaryStreamOpcode.AgentStream);
     expect(decodedStream.seq).toBe(7);
     expect(decodedStream.message).toEqual(SAMPLE_AGENT_STREAM.message);
 
     const timelineBytes = tryEncodeBinaryStreamSessionMessage(SAMPLE_TIMELINE_RESPONSE);
     expect(timelineBytes).toBeInstanceOf(Uint8Array);
     const decodedTimeline = decodeBinaryStreamFrame(timelineBytes!);
-    expect(decodedTimeline.opcode).toBe(BinaryStreamMuxOpcode.TimelinePage);
+    expect(decodedTimeline.opcode).toBe(BinaryStreamOpcode.TimelinePage);
     expect(decodedTimeline.message).toEqual(SAMPLE_TIMELINE_RESPONSE.message);
   });
 
@@ -89,5 +92,40 @@ describe("binary stream outbound encoding", () => {
     expect(() =>
       tryEncodeBinaryStreamSessionMessage(SAMPLE_AGENT_STREAM, throwInvalidPayload),
     ).toThrow("Unencodable value");
+  });
+
+  it("dispatches binary frames to binary-v1 sockets and JSON text to legacy sockets independently", () => {
+    const dispatcher = createBinaryStreamDispatcher();
+    const logger = { warn: vi.fn() };
+    const binarySocket = { id: "bin" };
+    const legacySocket = { id: "json" };
+
+    expect(
+      dispatcher.setSocketEncoding(binarySocket, {
+        [CLIENT_CAPS.encoding]: BINARY_STREAM_ENCODING_V1,
+      }),
+    ).toBe(BINARY_STREAM_ENCODING_V1);
+    expect(dispatcher.setSocketEncoding(legacySocket, {})).toBe("json");
+
+    const deliveries = dispatcher.prepareDeliveries(
+      [binarySocket, legacySocket],
+      SAMPLE_AGENT_STREAM,
+      logger,
+    );
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries?.[0]?.ws).toBe(binarySocket);
+    expect(deliveries?.[0]?.payload).toBeInstanceOf(Uint8Array);
+    expect(deliveries?.[1]?.ws).toBe(legacySocket);
+    expect(typeof deliveries?.[1]?.payload).toBe("string");
+
+    // Non-eligible control messages always serialize as JSON for all sockets.
+    const pongDeliveries = dispatcher.prepareDeliveries(
+      [binarySocket, legacySocket],
+      { type: "pong" },
+      logger,
+    );
+    expect(pongDeliveries).toHaveLength(2);
+    expect(pongDeliveries?.every((d) => typeof d.payload === "string")).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 });

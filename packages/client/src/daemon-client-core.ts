@@ -232,7 +232,7 @@ import {
   decodeBinaryStreamFrame,
   isBinaryStreamOpcode,
   type BinaryStreamFrame,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
+} from "@getpaseo/protocol/binary-frames/binary-stream";
 import {
   createRelayUpgradeTransportFactory,
   describeEndpointSecurityClose,

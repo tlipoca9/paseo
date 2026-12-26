@@ -4,7 +4,6 @@ import {
   BINARY_STREAM_ENCODING_V1,
   classifyConnectionTrust,
   JSON_STREAM_ENCODING,
-  negotiateServerMultiplex,
   negotiateServerStreamEncoding,
   negotiateTransportCapabilities,
 } from "./transport-negotiation.js";
@@ -71,7 +70,7 @@ describe("negotiateTransportCapabilities", () => {
 
   it.each([
     {
-      name: "local same-build with both multiplex and binary-v1",
+      name: "local same-build with binary-v1 always negotiates direct transport even if peer advertises multiplex",
       input: {
         trustKind: "local" as const,
         clientCapabilities: {
@@ -83,15 +82,15 @@ describe("negotiateTransportCapabilities", () => {
         serverProtocolHash: hashA,
       },
       expected: {
-        multiplex: true,
-        transportMode: "multiplex",
+        multiplex: false,
+        transportMode: "direct",
         encoding: BINARY_STREAM_ENCODING_V1,
         protocolHashMatched: true,
         codecMode: "lean",
       },
     },
     {
-      name: "multiplex enabled while encoding falls back to json (independent negotiation)",
+      name: "explicit json encoding falls back to json while keeping lean codec and direct transport",
       input: {
         trustKind: "local" as const,
         clientCapabilities: {
@@ -103,19 +102,19 @@ describe("negotiateTransportCapabilities", () => {
         serverProtocolHash: hashA,
       },
       expected: {
-        multiplex: true,
-        transportMode: "multiplex",
+        multiplex: false,
+        transportMode: "direct",
         encoding: JSON_STREAM_ENCODING,
         protocolHashMatched: true,
         codecMode: "lean",
       },
     },
     {
-      name: "binary-v1 enabled while multiplex stays direct (independent negotiation)",
+      name: "binary-v1 enabled on direct transport",
       input: {
         trustKind: "local" as const,
         clientCapabilities: { [CLIENT_CAPS.encoding]: BINARY_STREAM_ENCODING_V1 },
-        serverFeatures: { multiplex: true, encoding: BINARY_STREAM_ENCODING_V1 },
+        serverFeatures: { encoding: BINARY_STREAM_ENCODING_V1 },
         clientProtocolHash: hashA,
         serverProtocolHash: hashA,
       },
@@ -219,7 +218,7 @@ describe("negotiateTransportCapabilities", () => {
     expect(negotiateTransportCapabilities(input)).toEqual(expected);
   });
 
-  it("provides server-side independent encoding and multiplex helpers", () => {
+  it("provides server-side stream encoding negotiation helper", () => {
     expect(
       negotiateServerStreamEncoding({ [CLIENT_CAPS.encoding]: BINARY_STREAM_ENCODING_V1 }),
     ).toBe(BINARY_STREAM_ENCODING_V1);
@@ -227,9 +226,5 @@ describe("negotiateTransportCapabilities", () => {
       JSON_STREAM_ENCODING,
     );
     expect(negotiateServerStreamEncoding(undefined)).toBe(JSON_STREAM_ENCODING);
-
-    expect(negotiateServerMultiplex({ [CLIENT_CAPS.multiplex]: true }, true)).toBe(true);
-    expect(negotiateServerMultiplex({ [CLIENT_CAPS.multiplex]: true }, false)).toBe(false);
-    expect(negotiateServerMultiplex({}, true)).toBe(false);
   });
 });

@@ -3,32 +3,56 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-interface AtomicFileRuntime {
+export interface AtomicFileRuntime {
   platform: NodeJS.Platform;
   rename: (source: string, destination: string) => Promise<void>;
+  chmod?: (filePath: string, mode: number) => Promise<void>;
   now: () => number;
   sleep: (milliseconds: number) => Promise<void>;
 }
 
-const runtime: AtomicFileRuntime = {
+export interface WriteFileAtomicOptions extends Partial<AtomicFileRuntime> {
+  mode?: number;
+}
+
+const defaultRuntime: Required<AtomicFileRuntime> = {
   platform: process.platform,
   rename: fs.rename,
+  chmod: fs.chmod,
   now: () => performance.now(),
   sleep,
 };
 
+function resolveRuntime(options?: WriteFileAtomicOptions): Required<AtomicFileRuntime> {
+  if (!options) {
+    return defaultRuntime;
+  }
+  return {
+    platform: options.platform ?? defaultRuntime.platform,
+    rename: options.rename ?? defaultRuntime.rename,
+    chmod: options.chmod ?? defaultRuntime.chmod,
+    now: options.now ?? defaultRuntime.now,
+    sleep: options.sleep ?? defaultRuntime.sleep,
+  };
+}
+
 export async function writeFileAtomic(
   filePath: string,
   data: string | NodeJS.ArrayBufferView,
-  operations: AtomicFileRuntime = runtime,
+  options?: WriteFileAtomicOptions,
 ): Promise<void> {
+  const operations = resolveRuntime(options);
+  const mode = options?.mode;
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = path.join(
     path.dirname(filePath),
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`,
   );
   try {
-    await fs.writeFile(tempPath, data, "utf8");
+    await fs.writeFile(tempPath, data, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+    if (mode !== undefined && operations.platform !== "win32") {
+      await operations.chmod(tempPath, mode);
+    }
     await replaceFile(tempPath, filePath, operations);
   } catch (error) {
     await fs.rm(tempPath, { force: true });
@@ -70,7 +94,7 @@ async function replaceFile(
 export async function writeJsonFileAtomic(
   filePath: string,
   value: unknown,
-  operations: AtomicFileRuntime = runtime,
+  options?: WriteFileAtomicOptions,
 ): Promise<void> {
-  await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
+  await writeFileAtomic(filePath, JSON.stringify(value, null, 2), options);
 }

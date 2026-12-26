@@ -4,13 +4,15 @@ import type { ProjectedTimelineRow } from "../timeline-projection.js";
 import { projectionItemIdentity } from "../timeline-projection.js";
 import { TimelineBlobCorruptionError, hashBlobPayload } from "./internal/blob-store.js";
 import {
+  UnsupportedLegacyTimelineRowError,
   decodeStoredRow,
   encodeV3Row,
   extractRowSummary,
   isV3RowSkeletonJson,
+  projectRowToSkeleton,
   shouldHydrateStoredRow,
   type StoredRowRecord,
-} from "./internal/row-codec.js";
+} from "./internal/timeline-v3-codec.js";
 
 const TS = "2026-12-01T12:00:00.000Z";
 
@@ -58,7 +60,8 @@ function toStoredRecord(
     identity: projectionItemIdentity(row.item),
     turn_id: row.turnId ?? null,
     item_type: row.item.type,
-    client_message_id: row.item.type === "user_message" ? (row.item.clientMessageId ?? null) : null,
+    client_message_id:
+      row.item.type === "user_message" ? (row.item.clientMessageId ?? null) : null,
     row: encoded.skeletonJson,
     timestamp: encoded.timestamp,
     summary: encoded.summary,
@@ -184,7 +187,15 @@ describe("timeline v3 row codec", () => {
       }),
     },
     {
-      name: "error and notification rows",
+      name: "error row",
+      externalize: false,
+      row: makeProjectedRow({
+        type: "error",
+        message: "provider crashed",
+      }),
+    },
+    {
+      name: "notification row",
       externalize: false,
       row: makeProjectedRow({
         type: "notification",
@@ -227,6 +238,13 @@ describe("timeline v3 row codec", () => {
     const decoded = decodeStoredRow(record, { blobs, hydrate: true });
     expect(decoded.deferred).toBeUndefined();
     expect(decoded.row).toEqual(row);
+
+    // Skeleton projections work cleanly for both stored v3 and in-memory rows.
+    const v3Skeleton = decodeStoredRow(record, { hydrate: false });
+    expect(v3Skeleton.row.item.type).toBe(row.item.type);
+    const memSkeleton = projectRowToSkeleton(row);
+    expect(memSkeleton.row.item.type).toBe(row.item.type);
+    expect(memSkeleton.deferred?.seqStart).toBe(row.seqStart);
   });
 
   it("produces identical payload bytes for identical tool content across different callIds and seqs", () => {
@@ -341,34 +359,35 @@ describe("timeline v3 row codec", () => {
     );
   });
 
-  it("decodes legacy v1/v2 inline JSON rows in dual mode and combines text chunks", () => {
-    const legacyRow = makeProjectedRow(
-      { type: "assistant_message", text: "" },
-      { seqStart: 4, seqEnd: 6, provider: "claude" },
-    );
-    const legacyRecord: StoredRowRecord = {
+  it.each([
+    { label: "v2 numeric version", raw: '{"v":2}' },
+    { label: "string version '3'", raw: '{"v":"3"}' },
+    {
+      label: "legacy inline ProjectedTimelineRow JSON without v",
+      raw: JSON.stringify(makeProjectedRow({ type: "assistant_message", text: "legacy" })),
+    },
+    { label: "corrupt JSON", raw: "{not-json" },
+  ])("rejects $label with UnsupportedLegacyTimelineRowError", ({ raw }) => {
+    const record: StoredRowRecord = {
       seq_start: 4,
-      seq_end: 6,
+      seq_end: 4,
       identity: null,
       turn_id: null,
       item_type: "assistant_message",
       client_message_id: null,
-      row: JSON.stringify(legacyRow),
-      timestamp: null,
-      summary: null,
+      row: raw,
+      timestamp: TS,
+      summary: "",
       payload_raw_bytes: 0,
       payload_blob_hash: null,
       inline_payload: null,
     };
-    expect(isV3RowSkeletonJson(legacyRecord.row)).toBe(false);
-    const decoded = decodeStoredRow(legacyRecord, {
-      textChunks: ["before\0", "\ud83d", "\ude00"],
-      hydrate: true,
-    });
-    expect(decoded.row.item).toEqual({
-      type: "assistant_message",
-      text: "before\0\ud83d\ude00",
-    });
+    expect(() => decodeStoredRow(record, { hydrate: true })).toThrow(
+      UnsupportedLegacyTimelineRowError,
+    );
+    expect(() => decodeStoredRow(record, { hydrate: false })).toThrow(
+      UnsupportedLegacyTimelineRowError,
+    );
   });
 
   it("sanitizes NUL bytes and unpaired surrogates out of summaries", () => {

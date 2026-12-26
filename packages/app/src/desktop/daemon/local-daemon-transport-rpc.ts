@@ -1,12 +1,10 @@
 import {
-  MUX_CREDIT_REPLENISH_THRESHOLD_BYTES,
-  MuxCreditAccumulator,
-} from "@getpaseo/protocol/binary-frames/mux-flow-control";
-import {
   requestDesktopLocalTransportPort,
   type DesktopDaemonTransportTarget,
   type OpenLocalTransportSessionInput,
 } from "./desktop-daemon";
+
+export const LOCAL_TRANSPORT_ACK_THRESHOLD_BYTES = 512 * 1024;
 
 export type LocalTransportPortServerMessage =
   | { readonly kind: "open"; readonly sessionId: string }
@@ -18,8 +16,7 @@ export type LocalTransportPortServerMessage =
       readonly code: number;
       readonly reason: string;
     }
-  | { readonly kind: "error"; readonly sessionId: string; readonly error: string }
-  | { readonly kind: "credit"; readonly sessionId: string; readonly bytes: number };
+  | { readonly kind: "error"; readonly sessionId: string; readonly error: string };
 
 export type LocalTransportPortClientMessage =
   | {
@@ -30,7 +27,7 @@ export type LocalTransportPortClientMessage =
   | { readonly kind: "send"; readonly sessionId: string; readonly text: string }
   | { readonly kind: "send"; readonly sessionId: string; readonly binary: ArrayBuffer }
   | { readonly kind: "close"; readonly sessionId: string }
-  | { readonly kind: "credit"; readonly sessionId: string; readonly bytes: number };
+  | { readonly kind: "ack"; readonly sessionId: string; readonly bytes: number };
 
 export interface MessagePortLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -70,7 +67,7 @@ export interface LocalDaemonTransportRpc {
 
 export interface CreateMessagePortLocalTransportRpcOptions {
   readonly getPort: () => Promise<MessagePortLike>;
-  readonly creditReplenishThresholdBytes?: number;
+  readonly ackThresholdBytes?: number;
 }
 
 const utf8Encoder = new TextEncoder();
@@ -79,19 +76,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/**
+ * Always allocate a fresh, unaliased `ArrayBuffer` copy before passing it in
+ * `MessagePort.postMessage(..., [transfer])`. This prevents detaching caller
+ * `Uint8Array` views and avoids Node `Buffer.slice()` storage aliasing.
+ */
 function toTransferableArrayBuffer(data: Uint8Array | ArrayBuffer): ArrayBuffer {
-  if (data instanceof ArrayBuffer) {
-    return data;
-  }
-  if (
-    data.buffer instanceof ArrayBuffer &&
-    data.byteOffset === 0 &&
-    data.byteLength === data.buffer.byteLength
-  ) {
-    return data.buffer;
-  }
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
+  const source = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const copy = new Uint8Array(source.byteLength);
+  copy.set(source);
   return copy.buffer;
 }
 
@@ -141,7 +134,7 @@ function parseServerPortEvent(raw: unknown): LocalDaemonTransportEvent | null {
   }
 }
 
-function measureOutboundEventBytes(event: LocalDaemonTransportEvent): number {
+function measureInboundEventBytes(event: LocalDaemonTransportEvent): number {
   if (event.binary) {
     return event.binary.byteLength;
   }
@@ -154,27 +147,30 @@ function measureOutboundEventBytes(event: LocalDaemonTransportEvent): number {
 export function createMessagePortLocalTransportRpc(
   options: CreateMessagePortLocalTransportRpcOptions,
 ): LocalDaemonTransportRpc {
-  const creditThreshold =
-    options.creditReplenishThresholdBytes ?? MUX_CREDIT_REPLENISH_THRESHOLD_BYTES;
+  const ackThresholdBytes = options.ackThresholdBytes ?? LOCAL_TRANSPORT_ACK_THRESHOLD_BYTES;
 
   let activePort: MessagePortLike | null = null;
   let portPromise: Promise<MessagePortLike> | null = null;
   const listeners = new Set<(event: LocalDaemonTransportEvent) => void>();
   const binaryConsumers = new Set<LocalTransportBinaryFrameConsumer>();
-  const creditAccumulators = new Map<string, MuxCreditAccumulator>();
+  const pendingAckBytes = new Map<string, number>();
 
-  function getAccumulator(sessionId: string): MuxCreditAccumulator {
-    let accumulator = creditAccumulators.get(sessionId);
-    if (!accumulator) {
-      accumulator = new MuxCreditAccumulator({ replenishThresholdBytes: creditThreshold });
-      creditAccumulators.set(sessionId, accumulator);
-    }
-    return accumulator;
+  function postAck(port: MessagePortLike, sessionId: string, bytes: number): void {
+    const message: LocalTransportPortClientMessage = { kind: "ack", sessionId, bytes };
+    port.postMessage(message, []);
   }
 
-  function postCredit(port: MessagePortLike, sessionId: string, bytes: number): void {
-    const message: LocalTransportPortClientMessage = { kind: "credit", sessionId, bytes };
-    port.postMessage(message, []);
+  function recordDispatchedBytes(port: MessagePortLike, sessionId: string, bytes: number): void {
+    if (bytes <= 0) {
+      return;
+    }
+    const accumulated = (pendingAckBytes.get(sessionId) ?? 0) + bytes;
+    if (accumulated >= ackThresholdBytes) {
+      pendingAckBytes.delete(sessionId);
+      postAck(port, sessionId, accumulated);
+      return;
+    }
+    pendingAckBytes.set(sessionId, accumulated);
   }
 
   function handlePortMessage(event: MessageEvent<unknown>): void {
@@ -184,7 +180,7 @@ export function createMessagePortLocalTransportRpc(
     }
 
     if (parsed.kind === "close") {
-      creditAccumulators.delete(parsed.sessionId);
+      pendingAckBytes.delete(parsed.sessionId);
     }
 
     let consumedByBinaryTap = false;
@@ -203,11 +199,7 @@ export function createMessagePortLocalTransportRpc(
     }
 
     if (parsed.kind === "message" && activePort) {
-      const byteLength = measureOutboundEventBytes(parsed);
-      const creditToSend = getAccumulator(parsed.sessionId).recordConsumed(byteLength);
-      if (creditToSend !== null) {
-        postCredit(activePort, parsed.sessionId, creditToSend);
-      }
+      recordDispatchedBytes(activePort, parsed.sessionId, measureInboundEventBytes(parsed));
     }
   }
 
@@ -276,7 +268,7 @@ export function createMessagePortLocalTransportRpc(
     },
 
     async closeSession(sessionId) {
-      creditAccumulators.delete(sessionId);
+      pendingAckBytes.delete(sessionId);
       if (!activePort) {
         return;
       }
@@ -291,7 +283,7 @@ export function createMessagePortLocalTransportRpc(
       if (!activePort || !Number.isInteger(bytes) || bytes <= 0) {
         return;
       }
-      postCredit(activePort, sessionId, bytes);
+      postAck(activePort, sessionId, bytes);
     },
 
     attachBinaryFrameConsumer(consumer) {

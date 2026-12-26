@@ -4,4 +4,4 @@ export * from "./terminal.js";
 export * from "./host-route.js";
 export * from "./plugin.js";
 export * from "./diff.js";
-export * from "./stream-mux.js";
+export * from "./binary-stream.js";

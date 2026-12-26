@@ -1,18 +1,12 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import {
-  BinaryStreamMuxOpcode,
-  decodeMuxFrame,
-  decodeMuxTextPayload,
-  encodeMuxFrame,
-  MuxResetReason,
-  type MuxFrame,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
 import { PluginFrameOpcode } from "@getpaseo/protocol/binary-frames/plugin";
 import {
   buildSshArgs,
   buildSshSpawnEnv,
   createLocalTransportManager,
+  LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON,
+  LOCAL_TRANSPORT_OUTBOUND_BACKPRESSURE_REASON,
   LOCAL_TRANSPORT_SETUP_TIMEOUT_MS,
   parseTransportTarget,
   resolveSshFailureDetail,
@@ -53,7 +47,14 @@ function createConnectingSocket(): TransportWebSocket & {
 
 class FakeTransportWebSocket extends EventEmitter implements TransportWebSocket {
   readyState = 0;
+  bufferedAmount = 0;
   readonly sentFrames: Array<string | Uint8Array> = [];
+  readonly pendingSendCallbacks: Array<(error?: Error) => void> = [];
+  readonly closeCalls: Array<{ code?: number; reason?: string | Buffer }> = [];
+  holdSendCallbacks = false;
+  pauseCount = 0;
+  resumeCount = 0;
+  paused = false;
   closeCount = 0;
   terminateCount = 0;
 
@@ -62,19 +63,41 @@ class FakeTransportWebSocket extends EventEmitter implements TransportWebSocket 
     this.emit("open");
   }
 
+  pause(): void {
+    this.paused = true;
+    this.pauseCount += 1;
+  }
+
+  resume(): void {
+    this.paused = false;
+    this.resumeCount += 1;
+  }
+
   send(data: string | Buffer | Uint8Array, callback: (error?: Error) => void): void {
     const normalized = typeof data === "string" ? data : new Uint8Array(data);
     this.sentFrames.push(normalized);
+    if (this.holdSendCallbacks) {
+      this.pendingSendCallbacks.push(callback);
+      return;
+    }
     callback();
   }
 
-  close(): void {
+  flushSendCallbacks(error?: Error): void {
+    const callbacks = this.pendingSendCallbacks.splice(0);
+    for (const cb of callbacks) {
+      cb(error);
+    }
+  }
+
+  close(code?: number, reason?: string | Buffer): void {
     if (this.readyState === 3) {
       return;
     }
     this.closeCount += 1;
+    this.closeCalls.push({ code, reason });
     this.readyState = 3;
-    this.emit("close", 1000, "");
+    this.emit("close", code ?? 1000, reason ?? "");
   }
 
   terminate(): void {
@@ -100,17 +123,6 @@ class FakeTransportWebSocket extends EventEmitter implements TransportWebSocket 
     }
     this.readyState = 3;
     this.emit("close", code, Buffer.from(reason, "utf8"));
-  }
-
-  decodedMuxFrames(): MuxFrame[] {
-    const frames: MuxFrame[] = [];
-    for (const frame of this.sentFrames) {
-      if (typeof frame === "string") {
-        continue;
-      }
-      frames.push(decodeMuxFrame(frame));
-    }
-    return frames;
   }
 }
 
@@ -176,7 +188,7 @@ interface ScheduledTimeout {
 function createManagerHarness(
   resolveEndpoint: () => Promise<TransportEndpoint>,
   sockets: TransportWebSocket[],
-  options?: { softLimitBytes?: number; hardLimitBytes?: number },
+  options?: { softLimitBytes?: number; hardLimitBytes?: number; inboundStallTimeoutMs?: number },
 ) {
   const events: TransportEventPayload[] = [];
   const scheduledTimeouts: ScheduledTimeout[] = [];
@@ -200,35 +212,9 @@ function createManagerHarness(
     emitEvent: (event) => events.push(event),
     softLimitBytes: options?.softLimitBytes,
     hardLimitBytes: options?.hardLimitBytes,
+    inboundStallTimeoutMs: options?.inboundStallTimeoutMs,
   });
   return { createWebSocket, events, manager, scheduledTimeouts };
-}
-
-function makeServerInfoJson(multiplex: boolean): string {
-  return JSON.stringify({
-    type: "session",
-    message: {
-      type: "status",
-      payload: {
-        status: "server_info",
-        serverId: "srv_local",
-        features: {
-          ...(multiplex ? { multiplex: true } : {}),
-          encoding: "binary-v1",
-        },
-      },
-    },
-  });
-}
-
-function makeHelloJson(clientId: string): string {
-  return JSON.stringify({
-    type: "hello",
-    clientId,
-    clientType: "browser",
-    protocolVersion: 1,
-    capabilities: { encoding: "binary-v1" },
-  });
 }
 
 describe("Remote SSH desktop transport", () => {
@@ -386,375 +372,8 @@ describe("local transport session lifecycle", () => {
   });
 });
 
-describe("single-UDS multiplexer and MessagePort bridge", () => {
-  it("multiplexes 24 concurrent logical sessions across 2 windows over 1 physical UDS socket and closes it at refcount 0", async () => {
-    const physicalWs = new FakeTransportWebSocket();
-    const endpoint = createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws");
-    const { createWebSocket, manager } = createManagerHarness(async () => endpoint, [physicalWs]);
-
-    const win1Port = new FakeWindowPort();
-    const win2Port = new FakeWindowPort();
-    manager.attachWindowPort({ windowId: 1, port: win1Port });
-    manager.attachWindowPort({ windowId: 2, port: win2Port });
-
-    // Open 24 logical sessions concurrently across two windows (12 per window).
-    for (let index = 1; index <= 24; index += 1) {
-      const port = index <= 12 ? win1Port : win2Port;
-      port.sendFromRenderer({
-        kind: "open",
-        sessionId: `session-${index}`,
-        target: UDS_TARGET,
-      });
-    }
-
-    await Promise.resolve();
-    expect(createWebSocket).toHaveBeenCalledTimes(1);
-    expect(manager.getStats().physicalLocalConnections).toBe(1);
-
-    // Physical UDS opens -> bootstrap session-1 gets open first to negotiate hello/server_info.
-    physicalWs.open();
-    expect(win1Port.received).toEqual([{ kind: "open", sessionId: "session-1" }]);
-    expect(win2Port.received).toEqual([]);
-
-    // Bootstrap session sends hello -> manager injects capabilities.multiplex = true.
-    win1Port.sendFromRenderer({
-      kind: "send",
-      sessionId: "session-1",
-      text: makeHelloJson("client-1"),
-    });
-    await Promise.resolve();
-
-    expect(physicalWs.sentFrames).toHaveLength(1);
-    const parsedBootstrapHello = JSON.parse(String(physicalWs.sentFrames[0])) as {
-      capabilities: Record<string, unknown>;
-    };
-    expect(parsedBootstrapHello.capabilities.multiplex).toBe(true);
-
-    // Daemon replies plain server_info with features.multiplex: true -> activates sessions 2..24.
-    physicalWs.receiveText(makeServerInfoJson(true));
-
-    expect(createWebSocket).toHaveBeenCalledTimes(1);
-    const muxOpens = physicalWs
-      .decodedMuxFrames()
-      .filter((frame) => frame.opcode === BinaryStreamMuxOpcode.MuxOpen);
-    expect(muxOpens).toHaveLength(23);
-    expect(muxOpens.map((frame) => frame.channelId)).toEqual(
-      Array.from({ length: 23 }, (_v, idx) => idx + 2),
-    );
-
-    const win1Opened = win1Port.received
-      .filter((msg) => msg.kind === "open")
-      .map((msg) => msg.sessionId);
-    const win2Opened = win2Port.received
-      .filter((msg) => msg.kind === "open")
-      .map((msg) => msg.sessionId);
-    expect(win1Opened).toEqual(Array.from({ length: 12 }, (_v, idx) => `session-${idx + 1}`));
-    expect(win2Opened).toEqual(Array.from({ length: 12 }, (_v, idx) => `session-${idx + 13}`));
-
-    // Close first 23 sessions -> physical UDS stays open.
-    for (let index = 1; index <= 23; index += 1) {
-      const port = index <= 12 ? win1Port : win2Port;
-      port.sendFromRenderer({ kind: "close", sessionId: `session-${index}` });
-    }
-    expect(physicalWs.closeCount).toBe(0);
-    expect(manager.getStats().physicalLocalConnections).toBe(1);
-
-    // Close 24th session -> refcount hits 0 -> physical UDS closes immediately.
-    win2Port.sendFromRenderer({ kind: "close", sessionId: "session-24" });
-    expect(physicalWs.closeCount).toBe(1);
-    expect(endpoint.close).toHaveBeenCalledTimes(1);
-    expect(manager.getStats().physicalLocalConnections).toBe(0);
-  });
-
-  it("forwards plugin (0x20-0x2f) and stream (0x38-0x39) binary payloads as ArrayBuffer with 0 base64 and strict window isolation", async () => {
-    const physicalWs = new FakeTransportWebSocket();
-    const { manager } = createManagerHarness(
-      async () => createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws"),
-      [physicalWs],
-    );
-
-    const win1Port = new FakeWindowPort();
-    const win2Port = new FakeWindowPort();
-    manager.attachWindowPort({ windowId: 1, port: win1Port });
-    manager.attachWindowPort({ windowId: 2, port: win2Port });
-
-    win1Port.sendFromRenderer({ kind: "open", sessionId: "w1-s1", target: UDS_TARGET });
-    win2Port.sendFromRenderer({ kind: "open", sessionId: "w2-s2", target: UDS_TARGET });
-    await Promise.resolve();
-    physicalWs.open();
-
-    win1Port.sendFromRenderer({
-      kind: "send",
-      sessionId: "w1-s1",
-      text: makeHelloJson("c1"),
-    });
-    await Promise.resolve();
-    physicalWs.receiveText(makeServerInfoJson(true));
-
-    win1Port.received.length = 0;
-    win2Port.received.length = 0;
-
-    // Inbound plugin binary frame (0x21) for channel 2 (window 2).
-    const pluginFrame = new Uint8Array([PluginFrameOpcode.Output, 3, 0x61, 0x62, 0x63, 0x00, 0xff]);
-    physicalWs.receiveBinary(
-      encodeMuxFrame({
-        opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-        channelId: 2,
-        payloadKind: "binary",
-        payload: pluginFrame,
-      }),
-    );
-
-    // Inbound binary stream frame (0x38) for channel 1 (window 1).
-    const streamFrame = new Uint8Array([
-      BinaryStreamMuxOpcode.AgentStream,
-      1,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      1,
-      0,
-      0,
-      0,
-      2,
-      0x80,
-      0x01,
-    ]);
-    physicalWs.receiveBinary(
-      encodeMuxFrame({
-        opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-        channelId: 1,
-        payloadKind: "binary",
-        payload: streamFrame,
-      }),
-    );
-
-    // Window 1 receives ONLY channel 1's stream frame as raw ArrayBuffer (no base64).
-    expect(win1Port.received).toHaveLength(1);
-    const win1Msg = win1Port.received[0];
-    expect(win1Msg?.kind).toBe("message");
-    if (win1Msg?.kind === "message" && "binary" in win1Msg) {
-      expect(win1Msg.binary).toBeInstanceOf(ArrayBuffer);
-      expect(Array.from(new Uint8Array(win1Msg.binary))).toEqual(Array.from(streamFrame));
-      expect("binaryBase64" in win1Msg).toBe(false);
-    } else {
-      throw new Error("Expected binary message on window 1");
-    }
-
-    // Window 2 receives ONLY channel 2's plugin frame as raw ArrayBuffer (no base64).
-    expect(win2Port.received).toHaveLength(1);
-    const win2Msg = win2Port.received[0];
-    expect(win2Msg?.kind).toBe("message");
-    if (win2Msg?.kind === "message" && "binary" in win2Msg) {
-      expect(win2Msg.binary).toBeInstanceOf(ArrayBuffer);
-      expect(Array.from(new Uint8Array(win2Msg.binary))).toEqual(Array.from(pluginFrame));
-      expect("binaryBase64" in win2Msg).toBe(false);
-    } else {
-      throw new Error("Expected binary message on window 2");
-    }
-
-    // Outbound binary frame (0x22) from window 2 over MessagePort -> MuxEnvelope(channel 2) with 0 base64.
-    const outboundPlugin = new Uint8Array([PluginFrameOpcode.Input, 1, 0x78, 0xca, 0xfe]);
-    win2Port.sendFromRenderer({
-      kind: "send",
-      sessionId: "w2-s2",
-      binary: outboundPlugin.buffer.slice(0),
-    });
-    await Promise.resolve();
-
-    const lastSent = physicalWs.decodedMuxFrames().at(-1);
-    expect(lastSent).toMatchObject({
-      opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-      channelId: 2,
-      payloadKind: "binary",
-    });
-    if (lastSent?.opcode === BinaryStreamMuxOpcode.MuxEnvelope) {
-      expect(Array.from(lastSent.payload)).toEqual(Array.from(outboundPlugin));
-    }
-  });
-
-  it("cleans up window channels on page reload without affecting other windows, and broadcasts close to all channels on daemon restart", async () => {
-    const firstWs = new FakeTransportWebSocket();
-    const secondWs = new FakeTransportWebSocket();
-    const { createWebSocket, manager } = createManagerHarness(
-      async () => createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws"),
-      [firstWs, secondWs],
-    );
-
-    const win1Port = new FakeWindowPort();
-    const win2Port = new FakeWindowPort();
-    manager.attachWindowPort({ windowId: 1, port: win1Port });
-    manager.attachWindowPort({ windowId: 2, port: win2Port });
-
-    win1Port.sendFromRenderer({ kind: "open", sessionId: "w1-s1", target: UDS_TARGET });
-    win2Port.sendFromRenderer({ kind: "open", sessionId: "w2-s2", target: UDS_TARGET });
-    await Promise.resolve();
-    firstWs.open();
-    win1Port.sendFromRenderer({ kind: "send", sessionId: "w1-s1", text: makeHelloJson("c1") });
-    await Promise.resolve();
-    firstWs.receiveText(makeServerInfoJson(true));
-
-    // Page reload on window 1 detaches ONLY window 1's port and resets ONLY channel 1.
-    manager.detachWindow(1, "window_reloaded");
-    expect(win1Port.closed).toBe(true);
-    expect(win2Port.closed).toBe(false);
-    expect(firstWs.closeCount).toBe(0);
-    expect(firstWs.decodedMuxFrames().at(-1)).toMatchObject({
-      opcode: BinaryStreamMuxOpcode.MuxReset,
-      channelId: 1,
-      reasonCode: MuxResetReason.WindowReloaded,
-    });
-
-    // Window 1 attaches a fresh port after reload and joins the SAME physical UDS socket on channel 3.
-    const win1ReloadedPort = new FakeWindowPort();
-    manager.attachWindowPort({ windowId: 1, port: win1ReloadedPort });
-    win1ReloadedPort.sendFromRenderer({ kind: "open", sessionId: "w1-s3", target: UDS_TARGET });
-    await Promise.resolve();
-    expect(createWebSocket).toHaveBeenCalledTimes(1);
-    expect(win1ReloadedPort.received).toContainEqual({ kind: "open", sessionId: "w1-s3" });
-
-    // Daemon restart closes physical UDS -> both remaining channels receive close broadcast.
-    firstWs.disconnectFromDaemon(1001, "Daemon restarting");
-    expect(win2Port.received).toContainEqual({
-      kind: "close",
-      sessionId: "w2-s2",
-      code: 1001,
-      reason: "Daemon restarting",
-    });
-    expect(win1ReloadedPort.received).toContainEqual({
-      kind: "close",
-      sessionId: "w1-s3",
-      code: 1001,
-      reason: "Daemon restarting",
-    });
-    expect(manager.getStats().physicalLocalConnections).toBe(0);
-
-    // Reconnecting after restart opens a fresh physical UDS WebSocket.
-    win2Port.sendFromRenderer({ kind: "open", sessionId: "w2-reconnect", target: UDS_TARGET });
-    await Promise.resolve();
-    expect(createWebSocket).toHaveBeenCalledTimes(2);
-    secondWs.open();
-    expect(win2Port.received).toContainEqual({ kind: "open", sessionId: "w2-reconnect" });
-  });
-
-  it("enforces per-channel soft pause and hard reset without head-of-line blocking healthy channels", async () => {
-    const physicalWs = new FakeTransportWebSocket();
-    const { manager } = createManagerHarness(
-      async () => createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws"),
-      [physicalWs],
-      { softLimitBytes: 1024, hardLimitBytes: 4096 },
-    );
-
-    const win1Port = new FakeWindowPort();
-    const win2Port = new FakeWindowPort();
-    manager.attachWindowPort({ windowId: 1, port: win1Port });
-    manager.attachWindowPort({ windowId: 2, port: win2Port });
-
-    win1Port.sendFromRenderer({ kind: "open", sessionId: "slow-ch", target: UDS_TARGET });
-    win2Port.sendFromRenderer({ kind: "open", sessionId: "fast-ch", target: UDS_TARGET });
-    await Promise.resolve();
-    physicalWs.open();
-    win1Port.sendFromRenderer({ kind: "send", sessionId: "slow-ch", text: makeHelloJson("slow") });
-    await Promise.resolve();
-    physicalWs.receiveText(makeServerInfoJson(true));
-
-    win1Port.received.length = 0;
-    win2Port.received.length = 0;
-
-    // Daemon sends 1024 bytes low-priority (fills soft window) then another 1024 bytes (pauses).
-    physicalWs.receiveBinary(
-      encodeMuxFrame({
-        opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-        channelId: 1,
-        payloadKind: "binary",
-        lowPriority: true,
-        payload: new Uint8Array(1024).fill(1),
-      }),
-    );
-    physicalWs.receiveBinary(
-      encodeMuxFrame({
-        opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-        channelId: 1,
-        payloadKind: "binary",
-        lowPriority: true,
-        payload: new Uint8Array(1024).fill(2),
-      }),
-    );
-
-    // Only the first 1024-byte chunk reached window 1; the second is paused pending credit.
-    expect(win1Port.received).toHaveLength(1);
-
-    // Meanwhile healthy channel 2 receives frames immediately without blocking.
-    physicalWs.receiveBinary(
-      encodeMuxFrame({
-        opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-        channelId: 2,
-        payloadKind: "text",
-        payload: '{"ok":true}',
-      }),
-    );
-    expect(win2Port.received).toEqual([
-      { kind: "message", sessionId: "fast-ch", text: '{"ok":true}' },
-    ]);
-
-    // Window 1 acknowledges 1024 bytes -> flushes paused chunk AND sends MuxCredit(1, 1024) to daemon.
-    win1Port.sendFromRenderer({ kind: "credit", sessionId: "slow-ch", bytes: 1024 });
-    expect(win1Port.received).toHaveLength(2);
-    expect(physicalWs.decodedMuxFrames().at(-1)).toEqual({
-      opcode: BinaryStreamMuxOpcode.MuxCredit,
-      channelId: 1,
-      seq: 0,
-      creditBytes: 1024,
-    });
-
-    // Overflow slow channel past 4096-byte hard watermark without credit -> resets ONLY channel 1.
-    for (let index = 0; index < 4; index += 1) {
-      physicalWs.receiveBinary(
-        encodeMuxFrame({
-          opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-          channelId: 1,
-          payloadKind: "binary",
-          lowPriority: true,
-          payload: new Uint8Array(1024).fill(index + 3),
-        }),
-      );
-    }
-
-    expect(win1Port.received.at(-1)).toMatchObject({
-      kind: "close",
-      sessionId: "slow-ch",
-      code: 1009,
-    });
-    expect(physicalWs.decodedMuxFrames().at(-1)).toMatchObject({
-      opcode: BinaryStreamMuxOpcode.MuxReset,
-      channelId: 1,
-      reasonCode: MuxResetReason.BackpressureLimitExceeded,
-    });
-
-    // Healthy channel 2 still works on the same physical UDS socket.
-    physicalWs.receiveBinary(
-      encodeMuxFrame({
-        opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-        channelId: 2,
-        payloadKind: "text",
-        payload: '{"stillHealthy":true}',
-      }),
-    );
-    expect(win2Port.received.at(-1)).toEqual({
-      kind: "message",
-      sessionId: "fast-ch",
-      text: '{"stillHealthy":true}',
-    });
-    expect(physicalWs.closeCount).toBe(0);
-  });
-
-  it("falls back to direct per-session WebSockets when a legacy daemon omits features.multiplex", async () => {
+describe("Direct UDS MessagePort bridge and bidirectional backpressure", () => {
+  it("opens 1 dedicated UDS socket per session across windows, delivers binary without base64, and isolates window detach", async () => {
     const ws1 = new FakeTransportWebSocket();
     const ws2 = new FakeTransportWebSocket();
     const { createWebSocket, manager } = createManagerHarness(
@@ -762,39 +381,225 @@ describe("single-UDS multiplexer and MessagePort bridge", () => {
       [ws1, ws2],
     );
 
-    const winPort = new FakeWindowPort();
-    manager.attachWindowPort({ windowId: 1, port: winPort });
+    const win1 = new FakeWindowPort();
+    const win2 = new FakeWindowPort();
+    manager.attachWindowPort({ windowId: 1, port: win1 });
+    manager.attachWindowPort({ windowId: 2, port: win2 });
 
-    winPort.sendFromRenderer({ kind: "open", sessionId: "legacy-1", target: UDS_TARGET });
-    winPort.sendFromRenderer({ kind: "open", sessionId: "legacy-2", target: UDS_TARGET });
+    win1.sendFromRenderer({ kind: "open", sessionId: "s-win1", target: UDS_TARGET });
+    win2.sendFromRenderer({ kind: "open", sessionId: "s-win2", target: UDS_TARGET });
     await Promise.resolve();
 
-    ws1.open();
-    winPort.sendFromRenderer({
-      kind: "send",
-      sessionId: "legacy-1",
-      text: makeHelloJson("legacy-c1"),
-    });
-    await Promise.resolve();
-
-    // Legacy daemon replies server_info WITHOUT features.multiplex.
-    ws1.receiveText(makeServerInfoJson(false));
-    await Promise.resolve();
-
-    // Manager opens a dedicated direct WebSocket for session 2.
     expect(createWebSocket).toHaveBeenCalledTimes(2);
+    ws1.open();
     ws2.open();
-    expect(winPort.received).toContainEqual({ kind: "open", sessionId: "legacy-2" });
 
-    // Session 1 sends plain text directly (not MuxEnvelope).
-    winPort.sendFromRenderer({ kind: "send", sessionId: "legacy-1", text: '{"type":"ping"}' });
-    await Promise.resolve();
-    expect(ws1.sentFrames.at(-1)).toBe('{"type":"ping"}');
+    expect(manager.getStats()).toEqual({
+      physicalLocalConnections: 2,
+      activeSessions: 2,
+      attachedPorts: 2,
+    });
 
-    // Session 2 sends plain text directly on ws2.
-    winPort.sendFromRenderer({ kind: "send", sessionId: "legacy-2", text: '{"type":"ping"}' });
+    // Deliver binary plugin frame on session 2 -> tight ArrayBuffer arrives only on window 2.
+    const pluginBytes = new Uint8Array([PluginFrameOpcode.Event, 2, 0x70, 0x31, 0x00, 0xff]);
+    ws2.receiveBinary(pluginBytes);
+    const binEvent = win2.received.find((msg) => msg.kind === "message" && "binary" in msg);
+    expect(binEvent).toBeDefined();
+    if (!binEvent || binEvent.kind !== "message" || !("binary" in binEvent)) {
+      throw new Error("Expected binary message on win2");
+    }
+    expect(binEvent.binary).toBeInstanceOf(ArrayBuffer);
+    expect(binEvent.binary.byteLength).toBe(pluginBytes.byteLength);
+    expect(Array.from(new Uint8Array(binEvent.binary))).toEqual(Array.from(pluginBytes));
+    expect(win1.received.some((msg) => msg.sessionId === "s-win2")).toBe(false);
+
+    // Reloading window 1 closes ONLY window 1's UDS socket.
+    manager.detachWindow(1, "window_reloaded");
+    expect(ws1.closeCount).toBe(1);
+    expect(ws2.closeCount).toBe(0);
+    expect(manager.getStats()).toEqual({
+      physicalLocalConnections: 1,
+      activeSessions: 1,
+      attachedPorts: 1,
+    });
+
+    // Window 2 continues communicating cleanly.
+    ws2.receiveText("still-healthy");
+    expect(
+      win2.received.some(
+        (msg) => msg.kind === "message" && "text" in msg && msg.text === "still-healthy",
+      ),
+    ).toBe(true);
+
+    manager.closeAll();
+    expect(ws2.closeCount).toBe(1);
+    expect(manager.getStats()).toEqual({
+      physicalLocalConnections: 0,
+      activeSessions: 0,
+      attachedPorts: 0,
+    });
+  });
+
+  it("enforces inbound soft-limit ws.pause/resume on ack and isolates same-chunk hard-limit overrun to the slow session", async () => {
+    const slowWs = new FakeTransportWebSocket();
+    const healthyWs = new FakeTransportWebSocket();
+    const { manager, scheduledTimeouts } = createManagerHarness(
+      async () => createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws"),
+      [slowWs, healthyWs],
+      { softLimitBytes: 100, hardLimitBytes: 250, inboundStallTimeoutMs: 5_000 },
+    );
+
+    const win1 = new FakeWindowPort();
+    const win2 = new FakeWindowPort();
+    manager.attachWindowPort({ windowId: 1, port: win1 });
+    manager.attachWindowPort({ windowId: 2, port: win2 });
+
+    win1.sendFromRenderer({ kind: "open", sessionId: "slow", target: UDS_TARGET });
+    win2.sendFromRenderer({ kind: "open", sessionId: "healthy", target: UDS_TARGET });
     await Promise.resolve();
-    expect(ws2.sentFrames.at(-1)).toBe('{"type":"ping"}');
-    expect(decodeMuxTextPayload(new TextEncoder().encode("ok"))).toBe("ok");
+    slowWs.open();
+    healthyWs.open();
+
+    // Deliver 60 B (below soft limit 100) -> not paused.
+    slowWs.receiveBinary(new Uint8Array(60));
+    expect(slowWs.paused).toBe(false);
+
+    // Deliver another 50 B (total 110 >= 100 soft limit) -> ws.pause() called and stall timer armed.
+    slowWs.receiveBinary(new Uint8Array(50));
+    expect(slowWs.paused).toBe(true);
+    expect(slowWs.pauseCount).toBe(1);
+    const stallTimer = scheduledTimeouts.find((t) => t.delayMs === 5_000);
+    expect(stallTimer).toBeDefined();
+    expect(stallTimer!.cancelled).toBe(false);
+
+    // Renderer acks 60 B (unacked drops to 50 < 100) -> ws.resume() called and stall timer cancelled!
+    win1.sendFromRenderer({ kind: "ack", sessionId: "slow", bytes: 60 });
+    expect(slowWs.paused).toBe(false);
+    expect(slowWs.resumeCount).toBe(1);
+    expect(stallTimer!.cancelled).toBe(true);
+
+    // Now simulate a same-chunk burst after pause() that exceeds the 250 B hard limit BEFORE delivery:
+    // unacked is 50; +80 => 130 (delivered & paused), +80 => 210 (delivered), +80 => 290 > 250 (REJECTED before delivery!),
+    // +10 (trailing same-chunk message) => DROPPED!
+    const receivedBeforeBurst = win1.received.filter((m) => m.kind === "message").length;
+    slowWs.receiveBinary(new Uint8Array(80));
+    slowWs.receiveBinary(new Uint8Array(80));
+    slowWs.receiveBinary(new Uint8Array(80)); // trips hard limit BEFORE delivery
+    slowWs.receiveBinary(new Uint8Array(10)); // trailing same-chunk message dropped
+
+    const receivedAfterBurst = win1.received.filter((m) => m.kind === "message").length;
+    expect(receivedAfterBurst - receivedBeforeBurst).toBe(2);
+    expect(slowWs.closeCalls).toEqual([
+      { code: 1008, reason: LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON },
+    ]);
+    expect(win1.received.at(-1)).toEqual({
+      kind: "close",
+      sessionId: "slow",
+      code: 1008,
+      reason: LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON,
+    });
+
+    // Healthy window 2 session is completely unaffected.
+    expect(healthyWs.closeCount).toBe(0);
+    expect(healthyWs.paused).toBe(false);
+    healthyWs.receiveText("win2-ok");
+    expect(
+      win2.received.some((m) => m.kind === "message" && "text" in m && m.text === "win2-ok"),
+    ).toBe(true);
+  });
+
+  it("closes a stalled paused session when the inbound stall timeout expires without ack", async () => {
+    const slowWs = new FakeTransportWebSocket();
+    const { manager, scheduledTimeouts } = createManagerHarness(
+      async () => createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws"),
+      [slowWs],
+      { softLimitBytes: 100, hardLimitBytes: 1_000, inboundStallTimeoutMs: 2_500 },
+    );
+
+    const win1 = new FakeWindowPort();
+    manager.attachWindowPort({ windowId: 1, port: win1 });
+    win1.sendFromRenderer({ kind: "open", sessionId: "stalled", target: UDS_TARGET });
+    await Promise.resolve();
+    slowWs.open();
+
+    slowWs.receiveBinary(new Uint8Array(120));
+    expect(slowWs.paused).toBe(true);
+
+    const stallTimer = scheduledTimeouts.find((t) => t.delayMs === 2_500);
+    expect(stallTimer).toBeDefined();
+    stallTimer!.callback();
+
+    expect(slowWs.closeCalls).toEqual([
+      { code: 1008, reason: LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON },
+    ]);
+    expect(win1.received.at(-1)).toEqual({
+      kind: "close",
+      sessionId: "stalled",
+      code: 1008,
+      reason: LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON,
+    });
+  });
+
+  it("enforces outbound hard limit on blocked daemon, closes only that session, and settles pending callbacks once", async () => {
+    const blockedWs = new FakeTransportWebSocket();
+    blockedWs.holdSendCallbacks = true;
+    const healthyWs = new FakeTransportWebSocket();
+    const { manager } = createManagerHarness(
+      async () => createEndpoint("ws+unix:///tmp/paseo-test.sock:/ws"),
+      [blockedWs, healthyWs],
+      { softLimitBytes: 100, hardLimitBytes: 250 },
+    );
+
+    const win1 = new FakeWindowPort();
+    const win2 = new FakeWindowPort();
+    manager.attachWindowPort({ windowId: 1, port: win1 });
+    manager.attachWindowPort({ windowId: 2, port: win2 });
+
+    win1.sendFromRenderer({ kind: "open", sessionId: "blocked", target: UDS_TARGET });
+    win2.sendFromRenderer({ kind: "open", sessionId: "healthy", target: UDS_TARGET });
+    await Promise.resolve();
+    blockedWs.open();
+    healthyWs.open();
+
+    // Send 100 B (inFlight = 100) + simulate ws.bufferedAmount = 100 => outboundPendingBytes = 200.
+    let firstSettledCount = 0;
+    const firstSend = manager.send({ sessionId: "blocked", binary: new Uint8Array(100) }).then(
+      () => {
+        firstSettledCount += 1;
+      },
+      () => {
+        firstSettledCount += 1;
+      },
+    );
+    blockedWs.bufferedAmount = 100;
+
+    // Next 60 B write pushes outboundPendingBytes (200 + 60 = 260) over 250 hard limit!
+    await expect(
+      manager.send({ sessionId: "blocked", binary: new Uint8Array(60) }),
+    ).rejects.toThrow(LOCAL_TRANSPORT_OUTBOUND_BACKPRESSURE_REASON);
+
+    await firstSend;
+    // Even if ws invokes the original send callback AFTER close, it must not double-settle or throw.
+    blockedWs.flushSendCallbacks();
+    await Promise.resolve();
+    expect(firstSettledCount).toBe(1);
+
+    expect(blockedWs.closeCalls).toEqual([
+      { code: 1008, reason: LOCAL_TRANSPORT_OUTBOUND_BACKPRESSURE_REASON },
+    ]);
+    expect(win1.received.at(-1)).toEqual({
+      kind: "close",
+      sessionId: "blocked",
+      code: 1008,
+      reason: LOCAL_TRANSPORT_OUTBOUND_BACKPRESSURE_REASON,
+    });
+
+    // Subsequent sends on the closed session reject immediately.
+    await expect(manager.send({ sessionId: "blocked", text: "after-close" })).rejects.toThrow();
+
+    // Healthy sibling window stays open and can still send.
+    await expect(manager.send({ sessionId: "healthy", text: "still-open" })).resolves.toBeUndefined();
+    expect(healthyWs.closeCount).toBe(0);
+    expect(healthyWs.sentFrames).toEqual(["still-open"]);
   });
 });

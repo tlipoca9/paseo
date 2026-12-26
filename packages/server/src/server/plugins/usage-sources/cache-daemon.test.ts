@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -493,5 +493,64 @@ describe("UsageCacheDaemon persistent SWR cache and Check usage switch", () => {
     expect(fake.calls).toHaveLength(0);
 
     await daemon.close();
+  });
+
+  test("preserves early observed updates and untouched disk reports across cold-start hydration with 0o600 permissions", async () => {
+    const cachePath = await createTempUsageCachePath("paseo-usage-cold-interleave-");
+    const logger = createTestLogger();
+    const nowMs = 1_700_000_000_000;
+    const initial = [
+      makeReport("codex:work", 20, { fetchedAt: new Date(nowMs).toISOString() }),
+      makeReport("claude:team", 40, { fetchedAt: new Date(nowMs).toISOString() }),
+    ];
+
+    const fake1 = createFakeRegistry({
+      sourceIds: ["codex", "claude"],
+      listReports: async () => initial,
+    });
+    const daemon1 = new UsageCacheDaemon({
+      registry: fake1.registry,
+      store: createFileUsageCacheStore(cachePath, logger),
+      isEnabled: () => true,
+      now: () => nowMs,
+      schedule: createFakeScheduler().schedule,
+      logger,
+    });
+    daemon1.start();
+    await daemon1.listReports();
+    await daemon1.close();
+
+    // Restart cold and push an observed update for codex:work BEFORE disk hydration settles.
+    const fake2 = createFakeRegistry({
+      sourceIds: ["codex", "claude"],
+      listReports: async () => {
+        throw new Error("should serve hydrated snapshot without probing");
+      },
+    });
+    const daemon2 = new UsageCacheDaemon({
+      registry: fake2.registry,
+      store: createFileUsageCacheStore(cachePath, logger),
+      isEnabled: () => true,
+      now: () => nowMs + 10_000,
+      schedule: createFakeScheduler().schedule,
+      logger,
+    });
+    daemon2.start();
+    const updatedCodex = makeReport("codex:work", 88, {
+      fetchedAt: new Date(nowMs + 10_000).toISOString(),
+    });
+    fake2.emitObserved(updatedCodex);
+    await daemon2.flush();
+
+    const merged = await daemon2.listReports();
+    expect(merged).toEqual([updatedCodex, initial[1]]);
+    expect(fake2.calls).toHaveLength(0);
+
+    if (process.platform !== "win32") {
+      const info = await stat(cachePath);
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+
+    await daemon2.close();
   });
 });

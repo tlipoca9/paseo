@@ -4,6 +4,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   symlink,
   utimes,
   writeFile,
@@ -15,13 +16,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ContentAddressedCompileCache,
   DEFAULT_COMPILE_CACHE_MAX_BYTES,
-  computeCompileMerkleHash,
+  computeCompileCacheKey,
+  getCompilerVersion,
   getRuntimeAbiVersion,
   getSdkBoundaryFingerprint,
-  selectLruEvictions,
   type CompileCacheArtifact,
-  type CompileCacheIndexEntry,
-  type CompileMerkleInput,
+  type CompileCacheKeyInput,
 } from "./compile-cache.js";
 import { createServerBytecodeCache, hashClientBundle } from "./compiler-build.js";
 
@@ -73,53 +73,63 @@ function makeSampleArtifact(id: string, paddingBytes = 0): CompileCacheArtifact 
   };
 }
 
-function baseMerkleInput(): CompileMerkleInput {
+function baseCacheKeyInput(): CompileCacheKeyInput {
   return {
     daemonVersion: "0.18.2",
-    sdkBoundaryFingerprint: "sdk-fingerprint-v1",
-    runtimeAbiVersion: "abi:modules=147:v8=14.6:electron=:arch=arm64",
+    compilerVersion: "esbuild:0.25.0",
     builtinId: null,
-    manifestHash: "a".repeat(64),
+    sdkBoundaryHash: "sdk-fingerprint-v1",
+    compileRuntimeAbiVersion: "abi:modules=147:v8=14.6:electron=:arch=arm64",
+    manifest: { id: "demo" },
     rootProbes: [
-      { name: "index.client.tsx", exists: true },
-      { name: "index.server.ts", exists: true },
-      { name: "tsconfig.json", exists: false },
+      { name: "index.client.tsx", exists: true, realpath: "/p/index.client.tsx" },
+      { name: "index.server.ts", exists: true, realpath: "/p/index.server.ts" },
+      { name: "tsconfig.json", exists: false, realpath: null },
     ],
-    files: [
-      { path: "rel:index.server.ts", contentHash: "1".repeat(64) },
-      { path: "rel:server/handler.ts", contentHash: "2".repeat(64) },
-      { path: "rel:shared/labels.ts", contentHash: "3".repeat(64) },
+    dependencies: [
+      { relPath: "index.server.ts", realpath: "/p/index.server.ts", contentSha256: "1".repeat(64) },
+      { relPath: "server/handler.ts", realpath: "/p/server/handler.ts", contentSha256: "2".repeat(64) },
+      { relPath: "shared/labels.ts", realpath: "/p/shared/labels.ts", contentSha256: "3".repeat(64) },
     ],
   };
 }
 
-describe("compile-cache pure Merkle hash", () => {
+describe("compile-cache flat canonical key", () => {
   it("computes a deterministic 64-hex hash invariant to file and probe ordering", () => {
-    const input = baseMerkleInput();
-    const reversed: CompileMerkleInput = {
+    const input = baseCacheKeyInput();
+    const reversed: CompileCacheKeyInput = {
       ...input,
       rootProbes: input.rootProbes.toReversed(),
-      files: input.files.toReversed(),
+      dependencies: input.dependencies.toReversed(),
     };
-    const hashA = computeCompileMerkleHash(input);
-    const hashB = computeCompileMerkleHash(reversed);
+    const hashA = computeCompileCacheKey(input);
+    const hashB = computeCompileCacheKey(reversed);
     expect(hashA).toMatch(/^[0-9a-f]{64}$/);
     expect(hashB).toBe(hashA);
   });
 
   it("invalidates when any input dimension changes", () => {
-    const baseline = computeCompileMerkleHash(baseMerkleInput());
+    const baseline = computeCompileCacheKey(baseCacheKeyInput());
 
     const variants: Array<{
       label: string;
-      mutate: (input: CompileMerkleInput) => CompileMerkleInput;
+      mutate: (input: CompileCacheKeyInput) => CompileCacheKeyInput;
     }> = [
       {
         label: "dependency file content",
         mutate: (input) => ({
           ...input,
-          files: input.files.map((entry, idx) =>
-            idx === 1 ? { ...entry, contentHash: "f".repeat(64) } : entry,
+          dependencies: input.dependencies.map((entry, idx) =>
+            idx === 1 ? { ...entry, contentSha256: "f".repeat(64) } : entry,
+          ),
+        }),
+      },
+      {
+        label: "dependency realpath",
+        mutate: (input) => ({
+          ...input,
+          dependencies: input.dependencies.map((entry, idx) =>
+            idx === 1 ? { ...entry, realpath: "/other/handler.ts" } : entry,
           ),
         }),
       },
@@ -127,26 +137,33 @@ describe("compile-cache pure Merkle hash", () => {
         label: "added dependency file",
         mutate: (input) => ({
           ...input,
-          files: [...input.files, { path: "rel:server/extra.ts", contentHash: "4".repeat(64) }],
+          dependencies: [
+            ...input.dependencies,
+            { relPath: "server/extra.ts", realpath: "/p/server/extra.ts", contentSha256: "4".repeat(64) },
+          ],
         }),
       },
       {
-        label: "manifest hash",
-        mutate: (input) => ({ ...input, manifestHash: "b".repeat(64) }),
+        label: "manifest",
+        mutate: (input) => ({ ...input, manifest: { id: "demo", runtime: { isolation: "process" } } }),
       },
       {
         label: "daemon version",
         mutate: (input) => ({ ...input, daemonVersion: "0.19.0" }),
       },
       {
-        label: "SDK boundary fingerprint",
-        mutate: (input) => ({ ...input, sdkBoundaryFingerprint: "sdk-fingerprint-v2" }),
+        label: "compiler version",
+        mutate: (input) => ({ ...input, compilerVersion: "esbuild:0.26.0" }),
+      },
+      {
+        label: "SDK boundary hash",
+        mutate: (input) => ({ ...input, sdkBoundaryHash: "sdk-fingerprint-v2" }),
       },
       {
         label: "runtime ABI version",
         mutate: (input) => ({
           ...input,
-          runtimeAbiVersion: "abi:modules=148:v8=14.7:electron=:arch=arm64",
+          compileRuntimeAbiVersion: "abi:modules=148:v8=14.7:electron=:arch=arm64",
         }),
       },
       {
@@ -158,7 +175,9 @@ describe("compile-cache pure Merkle hash", () => {
         mutate: (input) => ({
           ...input,
           rootProbes: input.rootProbes.map((probe) =>
-            probe.name === "tsconfig.json" ? { ...probe, exists: true } : probe,
+            probe.name === "tsconfig.json"
+              ? { ...probe, exists: true, realpath: "/p/tsconfig.json" }
+              : probe,
           ),
         }),
       },
@@ -166,14 +185,14 @@ describe("compile-cache pure Merkle hash", () => {
 
     const seen = new Set<string>([baseline]);
     for (const variant of variants) {
-      const hash = computeCompileMerkleHash(variant.mutate(baseMerkleInput()));
+      const hash = computeCompileCacheKey(variant.mutate(baseCacheKeyInput()));
       expect(hash, `variant "${variant.label}" must differ from baseline`).not.toBe(baseline);
       seen.add(hash);
     }
     expect(seen.size).toBe(variants.length + 1);
   });
 
-  it("derives distinct runtime ABI strings for Node vs Electron and across ABI bumps", () => {
+  it("derives distinct runtime ABI strings and valid SDK/compiler versions", () => {
     const nodeAbi = getRuntimeAbiVersion({
       modules: "147",
       v8: "14.6.202.34-node.40",
@@ -187,33 +206,13 @@ describe("compile-cache pure Merkle hash", () => {
     });
     expect(nodeAbi).not.toBe(electronAbi);
     expect(getSdkBoundaryFingerprint()).toMatch(/^[0-9a-f]{64}$/);
-  });
-});
-
-describe("compile-cache pure metadata-indexed LRU eviction", () => {
-  it("defaults max cache size to 128 MiB", () => {
+    expect(getCompilerVersion()).toMatch(/^esbuild:/);
     expect(DEFAULT_COMPILE_CACHE_MAX_BYTES).toBe(128 * 1024 * 1024);
   });
-
-  it("evicts least recently accessed entries by metadata timestamp and accessSeq, respecting pins", () => {
-    const entries: CompileCacheIndexEntry[] = [
-      { merkleHash: "a", sizeBytes: 40, createdAt: 10, lastAccessedAt: 100, accessSeq: 1 },
-      { merkleHash: "b", sizeBytes: 40, createdAt: 20, lastAccessedAt: 100, accessSeq: 2 },
-      { merkleHash: "c", sizeBytes: 40, createdAt: 30, lastAccessedAt: 200, accessSeq: 3 },
-      { merkleHash: "d", sizeBytes: 40, createdAt: 40, lastAccessedAt: 50, accessSeq: 4 },
-    ];
-
-    expect(selectLruEvictions({ entries, maxBytes: 160 })).toEqual([]);
-    expect(selectLruEvictions({ entries, maxBytes: 100 })).toEqual(["d", "a"]);
-    expect(selectLruEvictions({ entries, maxBytes: 80, pinnedHashes: new Set(["d"]) })).toEqual([
-      "a",
-      "b",
-    ]);
-  });
 });
 
-describe("ContentAddressedCompileCache disk persistence", () => {
-  it("persists bundles, client SHA-256, native flag, and valid V8 bytecode atomically across restarts", async () => {
+describe("ContentAddressedCompileCache flat disk persistence", () => {
+  it("persists flat entry layout (meta.json, client.js, server.js, server.bytecode) and pointers atomically across restarts", async () => {
     const cacheDirectory = await makeTempDir("paseo-compile-cache-");
     const plugin = await createSamplePluginDir("sample-a");
     const artifact = makeSampleArtifact("sample-a");
@@ -229,11 +228,12 @@ describe("ContentAddressedCompileCache disk persistence", () => {
     });
     expect(hash).toMatch(/^[0-9a-f]{64}$/);
 
-    // Verify no leftover temp files exist in cache root or entries directory.
-    const rootEntries = await readdir(cacheDirectory);
-    expect(rootEntries.filter((name) => name.startsWith("."))).toEqual([]);
     const entryDirNames = await readdir(path.join(cacheDirectory, "entries"));
     expect(entryDirNames).toEqual([hash]);
+    const entryFiles = (await readdir(path.join(cacheDirectory, "entries", hash))).sort();
+    expect(entryFiles).toEqual(["client.js", "meta.json", "server.bytecode", "server.js"]);
+    const pointerFiles = await readdir(path.join(cacheDirectory, "pointers"));
+    expect(pointerFiles).toHaveLength(1);
 
     // Fresh instance simulates a daemon restart.
     const cache2 = new ContentAddressedCompileCache({ cacheDirectory });
@@ -260,11 +260,7 @@ describe("ContentAddressedCompileCache disk persistence", () => {
     await cache.put({
       directory: serverOnlyPlugin.directory,
       daemonVersion: "0.18.2",
-      artifact: {
-        ...serverArtifact,
-        clientBundle: null,
-        clientBundleHash: null,
-      },
+      artifact: { ...serverArtifact, clientBundle: null, clientBundleHash: null },
       dependencyFiles: [
         serverOnlyPlugin.manifestPath,
         serverOnlyPlugin.serverEntry,
@@ -289,11 +285,7 @@ describe("ContentAddressedCompileCache disk persistence", () => {
     await cache.put({
       directory: clientOnlyPlugin.directory,
       daemonVersion: "0.18.2",
-      artifact: {
-        ...clientArtifact,
-        serverBundle: null,
-        serverBytecode: null,
-      },
+      artifact: { ...clientArtifact, serverBundle: null, serverBytecode: null },
       dependencyFiles: [
         clientOnlyPlugin.manifestPath,
         clientOnlyPlugin.serverEntry,
@@ -314,12 +306,16 @@ describe("ContentAddressedCompileCache disk persistence", () => {
     });
   });
 
-  it("invalidates cache hits on source edit, symlink retarget, manifest edit, root probe addition, version, SDK, or ABI change", async () => {
+  it("invalidates on equal-length same-mtime edit (zero false hits), symlink retarget, root probe change, version/SDK/ABI bump, and hits again on content restore", async () => {
     const cacheDirectory = await makeTempDir("paseo-compile-cache-invalidation-");
     const plugin = await createSamplePluginDir("sample-inv");
     const targetA = path.join(plugin.directory, "server", "target-a.ts");
     const targetB = path.join(plugin.directory, "server", "target-b.ts");
     const linkPath = path.join(plugin.directory, "server", "linked.ts");
+    await writeFile(plugin.helperPath, 'export const value = "AAAA";');
+    const fixedTime = new Date(1_700_000_000_000);
+    await utimes(plugin.helperPath, fixedTime, fixedTime);
+    const originalStat = await stat(plugin.helperPath);
     await writeFile(targetA, 'export const v = "a";');
     await writeFile(targetB, 'export const v = "b";');
     await symlink(targetA, linkPath);
@@ -328,6 +324,7 @@ describe("ContentAddressedCompileCache disk persistence", () => {
       cacheDirectory,
       runtimeAbiVersion: "abi-v1",
       sdkBoundaryFingerprint: "sdk-v1",
+      compilerVersion: "esbuild:0.25.0",
     });
     const artifact = makeSampleArtifact("sample-inv");
     await cache.put({
@@ -336,70 +333,66 @@ describe("ContentAddressedCompileCache disk persistence", () => {
       artifact,
       dependencyFiles: [plugin.manifestPath, plugin.serverEntry, plugin.helperPath, linkPath],
     });
-    expect(
-      await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).not.toBeNull();
 
-    // Daemon version change -> miss
+    // Equal-length, identical mtime/atime edit MUST invalidate (never trusts mtime+size!)
+    await writeFile(plugin.helperPath, 'export const value = "BBBB";');
+    await utimes(plugin.helperPath, fixedTime, fixedTime);
+    const editedStat = await stat(plugin.helperPath);
+    expect(editedStat.size).toBe(originalStat.size);
+    expect(editedStat.mtimeMs).toBe(originalStat.mtimeMs);
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
+
+    // Restoring original content hits the existing content-addressed entry cleanly!
+    await writeFile(plugin.helperPath, 'export const value = "AAAA";');
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).not.toBeNull();
+
+    // Daemon version, builtinId, ABI, SDK, compiler version changes -> miss
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.3" })).toBeNull();
-
-    // Builtin ID change -> miss
     expect(
-      await cache.get({
-        directory: plugin.directory,
-        daemonVersion: "0.18.2",
-        builtinId: "sample-inv",
-      }),
+      await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2", builtinId: "sample-inv" }),
+    ).toBeNull();
+    expect(
+      await new ContentAddressedCompileCache({
+        cacheDirectory,
+        runtimeAbiVersion: "abi-v2",
+        sdkBoundaryFingerprint: "sdk-v1",
+        compilerVersion: "esbuild:0.25.0",
+      }).get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
+    ).toBeNull();
+    expect(
+      await new ContentAddressedCompileCache({
+        cacheDirectory,
+        runtimeAbiVersion: "abi-v1",
+        sdkBoundaryFingerprint: "sdk-v2",
+        compilerVersion: "esbuild:0.25.0",
+      }).get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
+    ).toBeNull();
+    expect(
+      await new ContentAddressedCompileCache({
+        cacheDirectory,
+        runtimeAbiVersion: "abi-v1",
+        sdkBoundaryFingerprint: "sdk-v1",
+        compilerVersion: "esbuild:0.26.0",
+      }).get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
     ).toBeNull();
 
-    // ABI change -> miss
-    const abiChangedCache = new ContentAddressedCompileCache({
-      cacheDirectory,
-      runtimeAbiVersion: "abi-v2",
-      sdkBoundaryFingerprint: "sdk-v1",
-    });
-    expect(
-      await abiChangedCache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).toBeNull();
-
-    // SDK boundary fingerprint change -> miss
-    const sdkChangedCache = new ContentAddressedCompileCache({
-      cacheDirectory,
-      runtimeAbiVersion: "abi-v1",
-      sdkBoundaryFingerprint: "sdk-v2",
-    });
-    expect(
-      await sdkChangedCache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).toBeNull();
-
-    // Adding a previously absent root probe file (tsconfig.json) -> miss
+    // Adding tsconfig.json root probe -> miss; removing -> hit again
     const tsconfigPath = path.join(plugin.directory, "tsconfig.json");
     await writeFile(tsconfigPath, "{}");
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     await rm(tsconfigPath);
-    expect(
-      await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).not.toBeNull();
 
-    // Retargeting a symlink dependency -> miss
+    // Retargeting symlink -> miss; restoring -> hit again
     await rm(linkPath);
     await symlink(targetB, linkPath);
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     await rm(linkPath);
     await symlink(targetA, linkPath);
-    expect(
-      await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).not.toBeNull();
 
-    // Editing a transitive source dependency -> miss
-    await writeFile(plugin.helperPath, 'export const value = "edited";');
-    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
-
-    // Reverting back to original bytes hits again cleanly; editing manifest invalidates
-    await writeFile(plugin.helperPath, 'export const value = "sample-inv";');
-    expect(
-      await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    // Editing manifest -> miss
     await writeFile(
       plugin.manifestPath,
       JSON.stringify({ id: "sample-inv", runtime: { isolation: "process" } }),
@@ -407,7 +400,27 @@ describe("ContentAddressedCompileCache disk persistence", () => {
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
   });
 
-  it("self-heals when index.json, meta.json, or artifact files are corrupted or missing", async () => {
+  it("handles concurrent same-key put() idempotently and tolerates concurrent eviction ENOENT as a clean miss", async () => {
+    const cacheDirectory = await makeTempDir("paseo-compile-cache-concurrent-");
+    const plugin = await createSamplePluginDir("sample-conc");
+    const artifact = makeSampleArtifact("sample-conc");
+    const deps = [plugin.manifestPath, plugin.serverEntry, plugin.helperPath];
+    const cache = new ContentAddressedCompileCache({ cacheDirectory });
+
+    const keys = await Promise.all([
+      cache.put({ directory: plugin.directory, daemonVersion: "0.18.2", artifact, dependencyFiles: deps }),
+      cache.put({ directory: plugin.directory, daemonVersion: "0.18.2", artifact, dependencyFiles: deps }),
+      cache.put({ directory: plugin.directory, daemonVersion: "0.18.2", artifact, dependencyFiles: deps }),
+    ]);
+    expect(new Set(keys).size).toBe(1);
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).not.toBeNull();
+
+    // Simulate concurrent eviction removing the entry dir while the pointer still exists -> clean miss (null)
+    await rm(path.join(cacheDirectory, "entries", keys[0]!), { recursive: true, force: true });
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
+  });
+
+  it("self-heals when pointer, meta.json, or artifact files are corrupted or missing", async () => {
     const cacheDirectory = await makeTempDir("paseo-compile-cache-corrupt-");
     const plugin = await createSamplePluginDir("sample-corrupt");
     const artifact = makeSampleArtifact("sample-corrupt");
@@ -422,50 +435,46 @@ describe("ContentAddressedCompileCache disk persistence", () => {
         dependencyFiles: deps,
       });
 
-    // 1. Corrupt index.json
+    // 1. Corrupt pointer file
     await populate();
-    await writeFile(path.join(cacheDirectory, "index.json"), "{not-valid-json");
+    const [pointerName] = await readdir(path.join(cacheDirectory, "pointers"));
+    await writeFile(path.join(cacheDirectory, "pointers", pointerName!), "{not-valid-json");
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     const hash = await populate();
-    expect(
-      await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).not.toBeNull();
 
     // 2. Corrupt meta.json
-    await writeFile(
-      path.join(cacheDirectory, "entries", hash, "meta.json"),
-      '{"formatVersion":99}',
-    );
+    await writeFile(path.join(cacheDirectory, "entries", hash, "meta.json"), '{"schemaVersion":99}');
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     expect(await readdir(path.join(cacheDirectory, "entries"))).toEqual([]);
 
-    // 3. Flip 1 byte in server.cjs
+    // 3. Flip 1 byte in server.js
     await populate();
-    const serverFile = path.join(cacheDirectory, "entries", hash, "server.cjs");
+    const serverFile = path.join(cacheDirectory, "entries", hash, "server.js");
     const serverContent = await readFile(serverFile, "utf8");
     await writeFile(serverFile, `${serverContent} `);
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     expect(await readdir(path.join(cacheDirectory, "entries"))).toEqual([]);
 
-    // 4. Flip 1 byte in server.v8cache
+    // 4. Flip 1 byte in server.bytecode
     await populate();
-    const bytecodeFile = path.join(cacheDirectory, "entries", hash, "server.v8cache");
+    const bytecodeFile = path.join(cacheDirectory, "entries", hash, "server.bytecode");
     const rawBytecode = await readFile(bytecodeFile);
     rawBytecode[0] = (rawBytecode[0]! + 1) & 0xff;
     await writeFile(bytecodeFile, rawBytecode);
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     expect(await readdir(path.join(cacheDirectory, "entries"))).toEqual([]);
 
-    // 5. Missing client.cjs
+    // 5. Missing client.js
     await populate();
-    await rm(path.join(cacheDirectory, "entries", hash, "client.cjs"));
+    await rm(path.join(cacheDirectory, "entries", hash, "client.js"));
     expect(await cache.get({ directory: plugin.directory, daemonVersion: "0.18.2" })).toBeNull();
     expect(await readdir(path.join(cacheDirectory, "entries"))).toEqual([]);
   });
 
-  it("evicts least recently accessed entries using index metadata without relying on filesystem atime", async () => {
+  it("evicts least recently accessed entries by access-order LRU (utimes on hit) under maxBytes budget", async () => {
     const cacheDirectory = await makeTempDir("paseo-compile-cache-lru-");
-    let now = 1_000;
+    let now = 1_000_000_000;
     const pluginA = await createSamplePluginDir("lru-a");
     const pluginB = await createSamplePluginDir("lru-b");
     const pluginC = await createSamplePluginDir("lru-c");
@@ -474,7 +483,6 @@ describe("ContentAddressedCompileCache disk persistence", () => {
     const artifactB = makeSampleArtifact("lru-b", 4_000);
     const artifactC = makeSampleArtifact("lru-c", 4_000);
 
-    // Measure single entry size to pick a deterministic 2-entry budget.
     const sizingCache = new ContentAddressedCompileCache({ cacheDirectory, clock: () => now });
     const hashA = await sizingCache.put({
       directory: pluginA.directory,
@@ -482,7 +490,7 @@ describe("ContentAddressedCompileCache disk persistence", () => {
       artifact: artifactA,
       dependencyFiles: [pluginA.manifestPath, pluginA.serverEntry, pluginA.helperPath],
     });
-    const singleEntrySize = (await sizingCache.inspectIndex()).totalBytes;
+    const singleEntrySize = (await sizingCache.inspectCache()).totalBytes;
     const twoEntryBudget = Math.floor(singleEntrySize * 2.4);
 
     const cache = new ContentAddressedCompileCache({
@@ -491,7 +499,7 @@ describe("ContentAddressedCompileCache disk persistence", () => {
       clock: () => now,
     });
 
-    now = 2_000;
+    now += 10_000;
     const hashB = await cache.put({
       directory: pluginB.directory,
       daemonVersion: "0.18.2",
@@ -499,21 +507,12 @@ describe("ContentAddressedCompileCache disk persistence", () => {
       dependencyFiles: [pluginB.manifestPath, pluginB.serverEntry, pluginB.helperPath],
     });
 
-    // Access A at t=3000 so B becomes the least recently used entry by metadata.
-    now = 3_000;
-    expect(
-      await cache.get({ directory: pluginA.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    // Access A after B so A's access timestamp is newer than B's -> B becomes LRU!
+    now += 10_000;
+    expect(await cache.get({ directory: pluginA.directory, daemonVersion: "0.18.2" })).not.toBeNull();
 
-    // Deliberately backdate A's filesystem atime/mtime to 1990 and advance B's to 2099
-    // to prove eviction ignores filesystem atime completely.
-    const oldTime = new Date("1990-01-01T00:00:00Z");
-    const futureTime = new Date("2099-01-01T00:00:00Z");
-    await utimes(path.join(cacheDirectory, "entries", hashA, "meta.json"), oldTime, oldTime);
-    await utimes(path.join(cacheDirectory, "entries", hashB, "meta.json"), futureTime, futureTime);
-
-    // Insert C at t=4000 -> exceeds twoEntryBudget -> must evict B (not A!).
-    now = 4_000;
+    // Insert C -> exceeds twoEntryBudget -> must evict B (not A!).
+    now += 10_000;
     const hashC = await cache.put({
       directory: pluginC.directory,
       daemonVersion: "0.18.2",
@@ -521,18 +520,14 @@ describe("ContentAddressedCompileCache disk persistence", () => {
       dependencyFiles: [pluginC.manifestPath, pluginC.serverEntry, pluginC.helperPath],
     });
 
-    const snapshot = await cache.inspectIndex();
+    const snapshot = await cache.inspectCache();
     expect(snapshot.totalBytes).toBeLessThanOrEqual(twoEntryBudget);
-    expect(snapshot.entries.map((entry) => entry.merkleHash).sort()).toEqual([hashA, hashC].sort());
+    expect(snapshot.entries.map((entry) => entry.cacheKey).sort()).toEqual([hashA, hashC].sort());
     expect((await readdir(path.join(cacheDirectory, "entries"))).sort()).toEqual(
       [hashA, hashC].sort(),
     );
     expect(await cache.get({ directory: pluginB.directory, daemonVersion: "0.18.2" })).toBeNull();
-    expect(
-      await cache.get({ directory: pluginA.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
-    expect(
-      await cache.get({ directory: pluginC.directory, daemonVersion: "0.18.2" }),
-    ).not.toBeNull();
+    expect(await cache.get({ directory: pluginA.directory, daemonVersion: "0.18.2" })).not.toBeNull();
+    expect(await cache.get({ directory: pluginC.directory, daemonVersion: "0.18.2" })).not.toBeNull();
   });
 });

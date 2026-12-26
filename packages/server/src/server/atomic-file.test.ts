@@ -145,3 +145,62 @@ it("creates parent directories and replaces binary and JSON files through the de
   expect(await fs.readFile(file, "utf8")).toBe('{\n  "state": "completed"\n}');
   expect(await fs.readdir(path.dirname(file))).toEqual(["file"]);
 });
+
+it.skipIf(process.platform === "win32")(
+  "enforces explicit POSIX file mode (0o600) on creation and overwrite",
+  async () => {
+    const file = path.join(directory, "secret.json");
+    await fs.writeFile(file, "public", { encoding: "utf8", mode: 0o644 });
+    await fs.chmod(file, 0o644);
+    expect((await fs.stat(file)).mode & 0o777).toBe(0o644);
+
+    await writeFileAtomic(file, "private-payload", { mode: 0o600 });
+    expect(await fs.readFile(file, "utf8")).toBe("private-payload");
+    expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+
+    const jsonFile = path.join(directory, "nested", "private.json");
+    await writeJsonFileAtomic(jsonFile, { secret: true }, { mode: 0o600 });
+    expect(JSON.parse(await fs.readFile(jsonFile, "utf8"))).toEqual({ secret: true });
+    expect((await fs.stat(jsonFile)).mode & 0o777).toBe(0o600);
+  },
+);
+
+it("invokes chmod on POSIX, skips chmod on win32, and cleans up temp file if chmod fails", async () => {
+  const posixFile = path.join(directory, "posix.txt");
+  const chmodCalls: Array<{ filePath: string; mode: number }> = [];
+  await writeFileAtomic(posixFile, "ok", {
+    platform: "darwin",
+    mode: 0o600,
+    chmod: async (target, mode) => {
+      chmodCalls.push({ filePath: target, mode });
+      await fs.chmod(target, mode);
+    },
+  });
+  expect(chmodCalls).toHaveLength(1);
+  expect(chmodCalls[0]?.mode).toBe(0o600);
+  expect(chmodCalls[0]?.filePath).not.toBe(posixFile);
+
+  const winFile = path.join(directory, "win.txt");
+  let winChmodCalled = false;
+  await writeFileAtomic(winFile, "ok", {
+    platform: "win32",
+    mode: 0o600,
+    chmod: async () => {
+      winChmodCalled = true;
+    },
+  });
+  expect(winChmodCalled).toBe(false);
+
+  const failingFile = path.join(directory, "chmod-fail.txt");
+  const chmodError = Object.assign(new Error("chmod denied"), { code: "EPERM" });
+  await expect(
+    writeFileAtomic(failingFile, "secret", {
+      platform: "linux",
+      mode: 0o600,
+      chmod: async () => {
+        throw chmodError;
+      },
+    }),
+  ).rejects.toBe(chmodError);
+  expect(await fs.readdir(directory)).toEqual(["posix.txt", "win.txt"]);
+});

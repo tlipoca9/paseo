@@ -3,9 +3,9 @@ import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import {
-  BinaryStreamMuxOpcode,
+  BinaryStreamOpcode,
   encodeBinaryStreamMessage,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
+} from "@getpaseo/protocol/binary-frames/binary-stream";
 import type {
   AgentStreamMessage,
   FetchAgentTimelineResponseMessage,
@@ -375,32 +375,29 @@ describe("DaemonClient codec trust routing and handshake capability negotiation"
 
   it.each([
     {
-      name: "desktop UDS with multiplex + binary-v1",
+      name: "desktop UDS with binary-v1 (direct transport even when legacy peer sets multiplex)",
       url: "paseo+desktop://socket?path=%2Ftmp%2Fpaseo.sock",
       clientCaps: { [CLIENT_CAPS.multiplex]: true },
       serverFeatures: { multiplex: true, encoding: BINARY_STREAM_ENCODING_V1 },
-      expectedMultiplex: true,
       expectedEncoding: BINARY_STREAM_ENCODING_V1,
     },
     {
-      name: "desktop pipe with binary-v1 only (multiplex not requested)",
+      name: "desktop pipe with binary-v1",
       url: "paseo+desktop://pipe?path=%5C%5C.%5Cpipe%5Cpaseo",
       clientCaps: {},
-      serverFeatures: { multiplex: true, encoding: BINARY_STREAM_ENCODING_V1 },
-      expectedMultiplex: false,
+      serverFeatures: { encoding: BINARY_STREAM_ENCODING_V1 },
       expectedEncoding: BINARY_STREAM_ENCODING_V1,
     },
     {
-      name: "loopback direct TCP with multiplex enabled and encoding forced to json",
+      name: "loopback direct TCP with encoding forced to json",
       url: "ws://127.0.0.1:6767/ws",
-      clientCaps: { [CLIENT_CAPS.multiplex]: true, [CLIENT_CAPS.encoding]: JSON_STREAM_ENCODING },
-      serverFeatures: { multiplex: true, encoding: BINARY_STREAM_ENCODING_V1 },
-      expectedMultiplex: true,
+      clientCaps: { [CLIENT_CAPS.encoding]: JSON_STREAM_ENCODING },
+      serverFeatures: { encoding: BINARY_STREAM_ENCODING_V1 },
       expectedEncoding: JSON_STREAM_ENCODING,
     },
   ])(
     "stays on leanProtocolCodec with zero strict loader calls for local same-build ($name)",
-    async ({ url, clientCaps, serverFeatures, expectedMultiplex, expectedEncoding }) => {
+    async ({ url, clientCaps, serverFeatures, expectedEncoding }) => {
       const fake = createInMemoryDaemonTransport();
       let strictLoads = 0;
       const client = new DaemonClient({
@@ -441,8 +438,8 @@ describe("DaemonClient codec trust routing and handshake capability negotiation"
 
       expect(strictLoads).toBe(0);
       expect(client.getNegotiatedCapabilities()).toEqual({
-        multiplex: expectedMultiplex,
-        transportMode: expectedMultiplex ? "multiplex" : "direct",
+        multiplex: false,
+        transportMode: "direct",
         encoding: expectedEncoding,
         protocolHashMatched: true,
         codecMode: "lean",
@@ -796,10 +793,10 @@ describe("DaemonClient codec trust routing and handshake capability negotiation"
     await connecting;
 
     // Truncated 0x38 frame and unknown-version 0x39 frame.
-    fake.deliver(new Uint8Array([BinaryStreamMuxOpcode.AgentStream, 1, 0, 0]));
+    fake.deliver(new Uint8Array([BinaryStreamOpcode.AgentStream, 1, 0, 0]));
     fake.deliver(
       new Uint8Array([
-        BinaryStreamMuxOpcode.TimelinePage,
+        BinaryStreamOpcode.TimelinePage,
         99,
         0,
         0,
@@ -820,12 +817,12 @@ describe("DaemonClient codec trust routing and handshake capability negotiation"
 
     expect(warnings).toHaveLength(2);
     expect(warnings[0]?.obj).toMatchObject({
-      opcode: BinaryStreamMuxOpcode.AgentStream,
+      opcode: BinaryStreamOpcode.AgentStream,
       bytes: 4,
       code: "truncated_header",
     });
     expect(warnings[1]?.obj).toMatchObject({
-      opcode: BinaryStreamMuxOpcode.TimelinePage,
+      opcode: BinaryStreamOpcode.TimelinePage,
       bytes: 16,
       code: "unsupported_version",
     });

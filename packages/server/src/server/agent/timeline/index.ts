@@ -66,16 +66,14 @@ export {
   type TimelineBlobStoreOptions,
 } from "./internal/blob-store.js";
 export {
+  UnsupportedLegacyTimelineSchemaError,
   timelineSchema,
-  type LegacyMigrationPhase,
-  type LegacyMigrationRunOptions,
-  type LegacyMigrationRunResult,
-  type LegacyMigrationStepOptions,
-  type LegacyMigrationStepResult,
   type SqliteTimelineBackendOptions,
+  type TimelineBlobGcCoordinatorOptions,
   type TimelineBlobGcRunOptions,
-  type TimelineMaintenanceOptions,
+  type UnsupportedLegacyTimelineSchemaReason,
 } from "./internal/sqlite-backend.js";
+export { UnsupportedLegacyTimelineRowError } from "./internal/timeline-v3-codec.js";
 
 /** The daemon's timeline, stored in the daemon database. Open the database with `timelineSchema`. */
 export function createStoredAgentTimeline(

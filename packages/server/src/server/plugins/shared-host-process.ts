@@ -91,7 +91,20 @@ export function startSharedPluginHostProcess(): void {
       if (!closedByShutdown) process.exit(0);
     },
     onError: (error) => {
+      if (closedByShutdown) return;
+      closedByShutdown = true;
       process.stderr.write(`Shared plugin host channel error: ${describeError(error)}\n`);
+      for (const slot of [...slots.values()]) {
+        slot.closed = true;
+        slots.delete(slot.slotId);
+        slot.handlers.clear();
+        slot.compartment.dispose();
+      }
+      hostChannel.close();
+      process.stdin.pause();
+      process.stdin.destroy();
+      frameOut.destroy();
+      process.exit(1);
     },
   });
 

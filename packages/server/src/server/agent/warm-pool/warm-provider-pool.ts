@@ -3,6 +3,8 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { Logger } from "pino";
 
+import { computeExponentialBackoffMs } from "../../cache/swr-cache.js";
+
 export const DEFAULT_WARM_POOL_PROVIDERS = ["cursor", "codex"] as const;
 export const DEFAULT_WARM_POOL_BASE_BACKOFF_MS = 2_000;
 export const DEFAULT_WARM_POOL_MAX_BACKOFF_MS = 300_000;
@@ -132,18 +134,15 @@ interface InternalSlot<TPayload> {
 }
 
 export function normalizeWarmPoolProviders(providers: readonly string[] | undefined): string[] {
-  if (providers === undefined) {
-    return [...DEFAULT_WARM_POOL_PROVIDERS];
-  }
+  if (providers === undefined) return [...DEFAULT_WARM_POOL_PROVIDERS];
   const seen = new Set<string>();
   const normalized: string[] = [];
   for (const raw of providers) {
     const trimmed = raw.trim();
-    if (trimmed.length === 0 || seen.has(trimmed)) {
-      continue;
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
     }
-    seen.add(trimmed);
-    normalized.push(trimmed);
   }
   return normalized;
 }
@@ -151,23 +150,16 @@ export function normalizeWarmPoolProviders(providers: readonly string[] | undefi
 export function hasCustomLaunchEnv(
   launchEnv: Readonly<Record<string, string | undefined>> | undefined,
 ): boolean {
-  if (!launchEnv) {
-    return false;
-  }
-  for (const [key, value] of Object.entries(launchEnv)) {
-    if (value !== undefined && !PASEO_SESSION_IDENTITY_ENV_KEYS.has(key)) {
-      return true;
-    }
-  }
-  return false;
+  if (!launchEnv) return false;
+  return Object.entries(launchEnv).some(
+    ([key, value]) => value !== undefined && !PASEO_SESSION_IDENTITY_ENV_KEYS.has(key),
+  );
 }
 
 export async function resolveBinaryFingerprint(
   resolvedPath: string | null | undefined,
 ): Promise<string | undefined> {
-  if (!resolvedPath) {
-    return undefined;
-  }
+  if (!resolvedPath) return undefined;
   try {
     const info = await stat(path.resolve(resolvedPath));
     return `${info.mtimeMs}:${info.size}`;
@@ -177,52 +169,44 @@ export async function resolveBinaryFingerprint(
 }
 
 function compareKeys(a: string, b: string): number {
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
-    return 1;
-  }
+  if (a < b) return -1;
+  if (a > b) return 1;
   return 0;
 }
 
 function canonicalizeValue(value: unknown): unknown {
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
-  }
-  const entries = Object.entries(value)
-    .filter(([, entryValue]) => entryValue !== undefined)
-    .sort(([a], [b]) => compareKeys(a, b));
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
   const sorted: Record<string, unknown> = {};
-  for (const [key, entryValue] of entries) {
+  for (const [key, entryValue] of Object.entries(value)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => compareKeys(a, b))) {
     sorted[key] = canonicalizeValue(entryValue);
   }
   return sorted;
 }
 
 export function computeWarmShellFingerprint(input: WarmShellFingerprintInput): string {
-  const sortedEnv: Array<[string, string]> = [];
-  for (const [key, value] of Object.entries(input.env)) {
-    if (value === undefined || PASEO_SESSION_IDENTITY_ENV_KEYS.has(key)) {
-      continue;
-    }
-    sortedEnv.push([key, value]);
-  }
-  sortedEnv.sort(([a], [b]) => compareKeys(a, b));
+  const sortedEnv = Object.entries(input.env)
+    .filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined && !PASEO_SESSION_IDENTITY_ENV_KEYS.has(entry[0]),
+    )
+    .sort(([a], [b]) => compareKeys(a, b));
 
-  const payload = {
-    provider: input.provider,
-    command: input.command,
-    args: [...input.args],
-    binaryFingerprint: input.binaryFingerprint ?? null,
-    providerVersion: input.providerVersion ?? null,
-    env: sortedEnv,
-    extra: input.extra ? canonicalizeValue(input.extra) : null,
-  };
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        provider: input.provider,
+        command: input.command,
+        args: [...input.args],
+        binaryFingerprint: input.binaryFingerprint ?? null,
+        providerVersion: input.providerVersion ?? null,
+        env: sortedEnv,
+        extra: input.extra ? canonicalizeValue(input.extra) : null,
+      }),
+    )
+    .digest("hex");
 }
 
 export function computeWarmPoolBackoffMs(
@@ -230,8 +214,11 @@ export function computeWarmPoolBackoffMs(
   baseBackoffMs = DEFAULT_WARM_POOL_BASE_BACKOFF_MS,
   maxBackoffMs = DEFAULT_WARM_POOL_MAX_BACKOFF_MS,
 ): number {
-  const exponent = Math.max(0, Math.min(consecutiveFailures - 1, 20));
-  return Math.min(maxBackoffMs, baseBackoffMs * 2 ** exponent);
+  return computeExponentialBackoffMs({
+    failures: Math.max(1, consecutiveFailures),
+    baseMs: baseBackoffMs,
+    maxMs: maxBackoffMs,
+  });
 }
 
 export function evaluateWarmClaimDecision(input: WarmClaimDecisionInput): WarmClaimDecision {
@@ -244,15 +231,11 @@ export function evaluateWarmClaimDecision(input: WarmClaimDecisionInput): WarmCl
   if (!input.enabled || !input.isConfigured) {
     return { action: "miss", reason: "provider_not_configured" };
   }
-  if (input.slotState === "warming") {
-    return { action: "miss", reason: "warming_in_progress" };
-  }
+  if (input.slotState === "warming") return { action: "miss", reason: "warming_in_progress" };
   if (input.slotState !== "ready" || input.slotFingerprint === null) {
     return { action: "miss", reason: "slot_empty" };
   }
-  if (!input.slotHealthy) {
-    return { action: "miss", reason: "unhealthy_shell" };
-  }
+  if (!input.slotHealthy) return { action: "miss", reason: "unhealthy_shell" };
   if (input.slotFingerprint !== input.request.fingerprint) {
     return { action: "miss", reason: "fingerprint_mismatch" };
   }
@@ -265,16 +248,19 @@ function defaultScheduleTimeout(callback: () => void, delayMs: number): () => vo
   return () => clearTimeout(timer);
 }
 
-function createEmptySlot<TPayload>(provider: string): InternalSlot<TPayload> {
+function createEmptySlot<TPayload>(
+  provider: string,
+  state: WarmSlotState = "idle",
+): InternalSlot<TPayload> {
   return {
     provider,
-    state: "idle",
+    state,
     generation: 0,
     handle: null,
     detachExitListener: null,
     abortController: null,
     inFlightWarmup: null,
-    pendingDisposals: new Set<Promise<void>>(),
+    pendingDisposals: new Set(),
     cancelRetryTimer: null,
     consecutiveFailures: 0,
     nextRetryAt: null,
@@ -293,7 +279,7 @@ export function createWarmProviderPool<TPayload = unknown>(
   const scheduleTimeout = options.scheduleTimeout ?? defaultScheduleTimeout;
   const baseBackoffMs = options.baseBackoffMs ?? DEFAULT_WARM_POOL_BASE_BACKOFF_MS;
   const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_WARM_POOL_MAX_BACKOFF_MS;
-  const logger = options.logger;
+  const { logger } = options;
 
   let enabled = options.enabled ?? true;
   let configuredProviders = new Set<string>(normalizeWarmPoolProviders(options.providers));
@@ -302,6 +288,8 @@ export function createWarmProviderPool<TPayload = unknown>(
 
   const adapters = new Map<string, WarmProviderAdapter<TPayload>>();
   const slots = new Map<string, InternalSlot<TPayload>>();
+
+  const inactiveState = (): "idle" | "disposed" => (shuttingDown ? "disposed" : "idle");
 
   function getOrCreateSlot(provider: string): InternalSlot<TPayload> {
     let slot = slots.get(provider);
@@ -317,18 +305,17 @@ export function createWarmProviderPool<TPayload = unknown>(
   }
 
   function clearRetryTimer(slot: InternalSlot<TPayload>): void {
-    if (slot.cancelRetryTimer) {
-      slot.cancelRetryTimer();
-      slot.cancelRetryTimer = null;
-    }
+    slot.cancelRetryTimer?.();
+    slot.cancelRetryTimer = null;
     slot.nextRetryAt = null;
   }
 
-  function detachHandleExit(slot: InternalSlot<TPayload>): void {
-    if (slot.detachExitListener) {
-      slot.detachExitListener();
-      slot.detachExitListener = null;
-    }
+  function releaseHandle(slot: InternalSlot<TPayload>): WarmShellHandle<TPayload> | null {
+    slot.detachExitListener?.();
+    slot.detachExitListener = null;
+    const handle = slot.handle;
+    slot.handle = null;
+    return handle;
   }
 
   function trackDisposal(
@@ -349,37 +336,43 @@ export function createWarmProviderPool<TPayload = unknown>(
 
   function scheduleRetry(slot: InternalSlot<TPayload>): void {
     clearRetryTimer(slot);
-    if (!isProviderActive(slot.provider)) {
-      return;
-    }
+    if (!isProviderActive(slot.provider)) return;
     const delayMs = computeWarmPoolBackoffMs(slot.consecutiveFailures, baseBackoffMs, maxBackoffMs);
     slot.nextRetryAt = now() + delayMs;
     const expectedGeneration = slot.generation;
     slot.cancelRetryTimer = scheduleTimeout(() => {
       slot.cancelRetryTimer = null;
       slot.nextRetryAt = null;
-      if (slot.generation !== expectedGeneration || !isProviderActive(slot.provider)) {
-        return;
+      if (slot.generation === expectedGeneration && isProviderActive(slot.provider)) {
+        startWarmup(slot.provider);
       }
-      startWarmup(slot.provider);
     }, delayMs);
   }
 
+  function recordCrash(
+    slot: InternalSlot<TPayload>,
+    logMessage?: string,
+    logFields?: Record<string, unknown>,
+  ): void {
+    slot.state = inactiveState();
+    slot.crashes += 1;
+    slot.consecutiveFailures += 1;
+    if (logMessage) {
+      logger.warn(
+        { provider: slot.provider, consecutiveFailures: slot.consecutiveFailures, ...logFields },
+        logMessage,
+      );
+    }
+    scheduleRetry(slot);
+  }
+
   function startWarmup(provider: string): void {
-    if (!isProviderActive(provider)) {
-      return;
-    }
+    if (!isProviderActive(provider)) return;
     const adapter = adapters.get(provider);
-    if (!adapter) {
-      return;
-    }
+    if (!adapter) return;
     const slot = getOrCreateSlot(provider);
-    if (slot.state === "warming" || slot.state === "ready") {
-      return;
-    }
-    if (slot.nextRetryAt !== null && now() < slot.nextRetryAt) {
-      return;
-    }
+    if (slot.state === "warming" || slot.state === "ready") return;
+    if (slot.nextRetryAt !== null && now() < slot.nextRetryAt) return;
 
     clearRetryTimer(slot);
     slot.generation += 1;
@@ -393,9 +386,7 @@ export function createWarmProviderPool<TPayload = unknown>(
       try {
         handle = await adapter.spawnWarmShell(abortController.signal);
       } catch (error) {
-        if (slot.abortController === abortController) {
-          slot.abortController = null;
-        }
+        if (slot.abortController === abortController) slot.abortController = null;
         if (
           shuttingDown ||
           slot.generation !== warmupGeneration ||
@@ -403,25 +394,13 @@ export function createWarmProviderPool<TPayload = unknown>(
         ) {
           return;
         }
-        slot.state = "idle";
-        slot.crashes += 1;
-        slot.consecutiveFailures += 1;
-        logger.warn(
-          { provider, err: error, consecutiveFailures: slot.consecutiveFailures },
-          "Warm provider shell startup failed",
-        );
-        scheduleRetry(slot);
+        recordCrash(slot, "Warm provider shell startup failed", { err: error });
         return;
       }
 
-      if (slot.abortController === abortController) {
-        slot.abortController = null;
-      }
-
+      if (slot.abortController === abortController) slot.abortController = null;
       if (!handle) {
-        if (slot.generation === warmupGeneration && !shuttingDown) {
-          slot.state = "idle";
-        }
+        if (slot.generation === warmupGeneration && !shuttingDown) slot.state = "idle";
         return;
       }
 
@@ -430,18 +409,17 @@ export function createWarmProviderPool<TPayload = unknown>(
         slot.generation !== warmupGeneration ||
         abortController.signal.aborted ||
         !isProviderActive(provider);
-
       if (staleWarmup) {
         await trackDisposal(slot, handle);
         return;
       }
 
       if (!handle.isHealthy()) {
-        slot.state = "idle";
+        slot.state = inactiveState();
         slot.crashes += 1;
         slot.consecutiveFailures += 1;
         await trackDisposal(slot, handle);
-        scheduleRetry(slot);
+        if (slot.generation === warmupGeneration) scheduleRetry(slot);
         return;
       }
 
@@ -450,25 +428,13 @@ export function createWarmProviderPool<TPayload = unknown>(
       slot.consecutiveFailures = 0;
       slot.nextRetryAt = null;
       slot.detachExitListener = handle.onUnexpectedExit((reason) => {
-        if (slot.handle !== handle || slot.generation !== warmupGeneration) {
-          return;
-        }
-        detachHandleExit(slot);
-        slot.handle = null;
-        slot.state = shuttingDown ? "disposed" : "idle";
-        slot.crashes += 1;
-        slot.consecutiveFailures += 1;
-        logger.warn(
-          { provider, reason, consecutiveFailures: slot.consecutiveFailures },
-          "Warm provider shell exited unexpectedly",
-        );
+        if (slot.handle !== handle || slot.generation !== warmupGeneration) return;
+        releaseHandle(slot);
         void trackDisposal(slot, handle);
-        scheduleRetry(slot);
+        recordCrash(slot, "Warm provider shell exited unexpectedly", { reason });
       });
     })().finally(() => {
-      if (slot.inFlightWarmup === warmupTask) {
-        slot.inFlightWarmup = null;
-      }
+      if (slot.inFlightWarmup === warmupTask) slot.inFlightWarmup = null;
     });
 
     slot.inFlightWarmup = warmupTask;
@@ -480,50 +446,29 @@ export function createWarmProviderPool<TPayload = unknown>(
   ): Promise<void> {
     slot.generation += 1;
     clearRetryTimer(slot);
-
-    const abortController = slot.abortController;
+    slot.abortController?.abort();
     slot.abortController = null;
-    if (abortController) {
-      abortController.abort();
-    }
-
-    const handle = slot.handle;
-    slot.handle = null;
-    detachHandleExit(slot);
+    const handle = releaseHandle(slot);
     slot.state = finalState;
 
     const waits: Array<Promise<void>> = [];
-    if (handle) {
-      waits.push(trackDisposal(slot, handle));
-    }
-    if (slot.inFlightWarmup) {
-      waits.push(slot.inFlightWarmup);
-    }
-    if (waits.length > 0) {
-      await Promise.allSettled(waits);
-    }
-    if (slot.pendingDisposals.size > 0) {
-      await Promise.allSettled(slot.pendingDisposals);
-    }
+    if (handle) waits.push(trackDisposal(slot, handle));
+    if (slot.inFlightWarmup) waits.push(slot.inFlightWarmup);
+    if (waits.length > 0) await Promise.allSettled(waits);
+    if (slot.pendingDisposals.size > 0) await Promise.allSettled(slot.pendingDisposals);
   }
 
   function registerProvider(adapter: WarmProviderAdapter<TPayload>): () => void {
-    const provider = adapter.provider;
+    const { provider } = adapter;
     const previous = adapters.get(provider);
     adapters.set(provider, adapter);
     const slot = getOrCreateSlot(provider);
-    if (previous && previous !== adapter) {
-      void clearSlot(slot, shuttingDown ? "disposed" : "idle");
-    }
+    if (previous && previous !== adapter) void clearSlot(slot, inactiveState());
     return () => {
-      if (adapters.get(provider) !== adapter) {
-        return;
-      }
+      if (adapters.get(provider) !== adapter) return;
       adapters.delete(provider);
       const currentSlot = slots.get(provider);
-      if (currentSlot) {
-        void clearSlot(currentSlot, shuttingDown ? "disposed" : "idle");
-      }
+      if (currentSlot) void clearSlot(currentSlot, inactiveState());
     };
   }
 
@@ -545,29 +490,23 @@ export function createWarmProviderPool<TPayload = unknown>(
     }
 
     if (decision.action === "hit" && handle) {
-      detachHandleExit(slot);
-      slot.handle = null;
-      slot.state = "handed_off";
+      releaseHandle(slot);
       slot.hits += 1;
       slot.consecutiveFailures = 0;
       clearRetryTimer(slot);
-
       // Replenish asynchronously without blocking handoff.
       slot.state = "idle";
       startWarmup(request.provider);
       return handle.payload;
     }
 
-    if (decision.action !== "miss") {
-      return null;
-    }
+    if (decision.action !== "miss") return null;
     slot.misses += 1;
     if (
       handle &&
       (decision.reason === "unhealthy_shell" || decision.reason === "fingerprint_mismatch")
     ) {
-      detachHandleExit(slot);
-      slot.handle = null;
+      releaseHandle(slot);
       slot.generation += 1;
       slot.state = "idle";
       slot.evictions += 1;
@@ -579,116 +518,62 @@ export function createWarmProviderPool<TPayload = unknown>(
     return null;
   }
 
-  function warmProvider(provider: string): void {
-    startWarmup(provider);
-  }
-
   function warmConfiguredProviders(): void {
-    if (!enabled || shuttingDown) {
-      return;
-    }
-    for (const provider of configuredProviders) {
-      startWarmup(provider);
-    }
+    if (!enabled || shuttingDown) return;
+    for (const provider of configuredProviders) startWarmup(provider);
   }
 
   async function invalidate(provider?: string): Promise<void> {
     if (provider !== undefined) {
       const slot = slots.get(provider);
-      if (!slot) {
-        return;
-      }
-      await clearSlot(slot, shuttingDown ? "disposed" : "idle");
+      if (slot) await clearSlot(slot, inactiveState());
       return;
     }
-    await Promise.all(
-      [...slots.values()].map((slot) => clearSlot(slot, shuttingDown ? "disposed" : "idle")),
-    );
+    await Promise.all([...slots.values()].map((slot) => clearSlot(slot, inactiveState())));
   }
 
   async function configure(config: Partial<WarmPoolConfig>): Promise<void> {
-    if (shuttingDown) {
-      return;
-    }
+    if (shuttingDown) return;
     const nextEnabled = config.enabled ?? enabled;
     const nextProviders =
       config.providers !== undefined
         ? new Set<string>(normalizeWarmPoolProviders(config.providers))
         : new Set<string>(configuredProviders);
 
-    const toClear: Array<InternalSlot<TPayload>> = [];
-    for (const slot of slots.values()) {
-      const shouldKeep = nextEnabled && nextProviders.has(slot.provider);
-      if (!shouldKeep) {
-        toClear.push(slot);
-      }
-    }
-
+    const toClear = [...slots.values()].filter(
+      (slot) => !(nextEnabled && nextProviders.has(slot.provider)),
+    );
     enabled = nextEnabled;
     configuredProviders = nextProviders;
 
-    if (toClear.length > 0) {
-      await Promise.all(toClear.map((slot) => clearSlot(slot, "idle")));
-    }
-
+    if (toClear.length > 0) await Promise.all(toClear.map((slot) => clearSlot(slot, "idle")));
     if (enabled) {
-      for (const provider of configuredProviders) {
-        startWarmup(provider);
-      }
+      for (const provider of configuredProviders) startWarmup(provider);
     }
-  }
-
-  function snapshotSlotStats(provider: string): WarmProviderSlotStats {
-    const slot = slots.get(provider);
-    if (!slot) {
-      return {
-        provider,
-        state: shuttingDown ? "disposed" : "idle",
-        fingerprint: null,
-        consecutiveFailures: 0,
-        nextRetryAt: null,
-        hits: 0,
-        misses: 0,
-        bypasses: 0,
-        crashes: 0,
-        evictions: 0,
-      };
-    }
-    return {
-      provider,
-      state: slot.state,
-      fingerprint: slot.handle?.fingerprint ?? null,
-      consecutiveFailures: slot.consecutiveFailures,
-      nextRetryAt: slot.nextRetryAt,
-      hits: slot.hits,
-      misses: slot.misses,
-      bypasses: slot.bypasses,
-      crashes: slot.crashes,
-      evictions: slot.evictions,
-    };
   }
 
   function getStats(): WarmPoolStats {
     const slotSnapshot: Record<string, WarmProviderSlotStats> = {};
-    const providerNames = new Set<string>([
-      ...configuredProviders,
-      ...adapters.keys(),
-      ...slots.keys(),
-    ]);
-    for (const provider of providerNames) {
-      slotSnapshot[provider] = snapshotSlotStats(provider);
+    for (const provider of new Set([...configuredProviders, ...adapters.keys(), ...slots.keys()])) {
+      const slot = slots.get(provider) ?? createEmptySlot<TPayload>(provider, inactiveState());
+      slotSnapshot[provider] = {
+        provider,
+        state: slot.state,
+        fingerprint: slot.handle?.fingerprint ?? null,
+        consecutiveFailures: slot.consecutiveFailures,
+        nextRetryAt: slot.nextRetryAt,
+        hits: slot.hits,
+        misses: slot.misses,
+        bypasses: slot.bypasses,
+        crashes: slot.crashes,
+        evictions: slot.evictions,
+      };
     }
-    return {
-      enabled,
-      configuredProviders: [...configuredProviders],
-      slots: slotSnapshot,
-    };
+    return { enabled, configuredProviders: [...configuredProviders], slots: slotSnapshot };
   }
 
   function shutdown(): Promise<void> {
-    if (shutdownPromise) {
-      return shutdownPromise;
-    }
+    if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     shutdownPromise = Promise.all(
       [...slots.values()].map((slot) => clearSlot(slot, "disposed")),
@@ -699,7 +584,7 @@ export function createWarmProviderPool<TPayload = unknown>(
   return {
     registerProvider,
     claim,
-    warmProvider,
+    warmProvider: startWarmup,
     warmConfiguredProviders,
     invalidate,
     configure,

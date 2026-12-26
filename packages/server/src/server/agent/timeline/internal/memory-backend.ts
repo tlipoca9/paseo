@@ -26,7 +26,7 @@ import type {
 import { UnknownTimelineError } from "./backend.js";
 import { TIMELINE_BLOB_INLINE_THRESHOLD_BYTES } from "./blob-store.js";
 import { fetchTimelinePage } from "./fetch-page.js";
-import { projectRowToSkeleton, shouldHydrateStoredRow } from "./row-codec.js";
+import { projectRowToSkeleton, shouldHydrateStoredRow } from "./timeline-v3-codec.js";
 import { buildSourceRow } from "./source-row.js";
 
 interface MemoryTimelineState {

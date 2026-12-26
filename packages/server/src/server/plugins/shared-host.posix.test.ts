@@ -1,13 +1,20 @@
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_BUILD_HASH } from "@getpaseo/protocol/validation/message-defaults";
-import { createDefaultSharedHostRuntimePort } from "./node-runtime.js";
+import {
+  buildSharedHostEnv,
+  createDefaultSharedHostRuntimePort,
+  resolveSharedHostLaunchSpec,
+} from "./node-runtime.js";
+import { SharedHostFrameDecoder } from "./shared-host-channel.js";
 import { SharedPluginHost, type SharedHostCrashEvent } from "./shared-host.js";
 import type { PluginChild } from "./runtime.js";
 
@@ -329,5 +336,202 @@ describe("SharedPluginHost (real OS host process)", () => {
     const response = await invokeSlotRpc(slot.child, "ping", { value: "unpacked-ok" });
     expect(response).toEqual({ echoed: "unpacked-ok" });
     await shutdownSlot(slot.child);
+  });
+
+  it("exits shared-host-process fail-closed on truncated stdin frame at EOF", async () => {
+    const port = createDefaultSharedHostRuntimePort();
+    const spec = await resolveSharedHostLaunchSpec(port);
+    const child = spawn(spec.execPath, [...spec.execArgv, spec.entryPath], {
+      env: buildSharedHostEnv(port.env, spec.kind),
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+    });
+    const stderrChunks: string[] = [];
+    child.stderr?.on("data", (chunk: Buffer | string) => stderrChunks.push(chunk.toString()));
+
+    const ready = new Promise<void>((resolve, reject) => {
+      const readable = child.stdio[3] as Readable;
+      const decoder = new SharedHostFrameDecoder((raw) => {
+        if ((raw as { type?: string }).type === "host.ready") {
+          readable.removeAllListeners("data");
+          resolve();
+        }
+      });
+      readable.on("data", (chunk: Buffer) => {
+        try {
+          decoder.push(chunk);
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    await ready;
+
+    const exited = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+    // Write a truncated 3-byte header and close stdin -> host process must fail-closed with exit code 1.
+    child.stdin!.write(Buffer.from([0x00, 0x00, 0x01]));
+    child.stdin!.end();
+
+    const [code] = await exited;
+    expect(code).toBe(1);
+    expect(stderrChunks.join("")).toContain("Truncated shared host frame at EOF");
+  });
+
+  it("fails closed on pre-ready and post-ready truncated EOF from host process, and isolates dying host teardown from replacement host slots", async () => {
+    const scriptDir = await mkdtemp(path.join(tmpdir(), "paseo-fake-shared-host-"));
+    tempDirs.push(scriptDir);
+
+    // 1. Pre-ready truncated EOF rejects openSlot immediately (no 10s ready hang)
+    const { mkdir } = await import("node:fs/promises");
+    const preReadyScript = path.join(scriptDir, "pre-ready-truncated.mjs");
+    await writeFile(
+      preReadyScript,
+      `
+        import net from "node:net";
+        const out = new net.Socket({ fd: 3, readable: false, writable: true });
+        out.end(Buffer.from([0x00, 0x00, 0x02]));
+        setInterval(() => {}, 1000);
+      `,
+    );
+    const defaultPort = createDefaultSharedHostRuntimePort();
+    const activeBundleDir = path.join(scriptDir, "plugin-shared-host");
+    const activeBundlePath = path.join(activeBundleDir, "shared-plugin-host.mjs");
+    await mkdir(activeBundleDir, { recursive: true });
+    await cp(preReadyScript, activeBundlePath, { force: true });
+    const fakeModuleDir = path.join(scriptDir, "a", "b");
+    const preReadyHost = new SharedPluginHost({
+      logger: pino({ level: "silent" }),
+      runtimePort: {
+        ...defaultPort,
+        isElectron: false,
+        modulePath: path.join(fakeModuleDir, "shared-host.js"),
+        fileExists: async (p) => p === activeBundlePath,
+      },
+    });
+    activeHosts.push(preReadyHost);
+    await expect(preReadyHost.openSlot({ pluginId: "p-pre", slotId: "s-pre" })).rejects.toThrow(
+      /Truncated shared host frame at EOF|closed before ready/i,
+    );
+
+    // 2. Post-ready truncated EOF + delayed old-host exit must NOT clear a newer replacement host's slots!
+    const oldExitMarker = path.join(scriptDir, "old-exited.txt");
+    const postReadyScript = path.join(scriptDir, "post-ready-truncated.mjs");
+    await writeFile(
+      postReadyScript,
+      `
+        import { writeFileSync } from "node:fs";
+        import net from "node:net";
+        const out = new net.Socket({ fd: 3, readable: false, writable: true });
+        const readyJson = Buffer.from(JSON.stringify({
+          m: { type: "host.ready", pid: process.pid, runtimeKind: "node", nodeVersion: process.versions.node, runtimeAbiVersion: "abi:test" }
+        }), "utf8");
+        const prefix = Buffer.alloc(8 + readyJson.length);
+        prefix.writeUInt32BE(readyJson.length, 0);
+        prefix.writeUInt32BE(0, 4);
+        readyJson.copy(prefix, 8);
+        out.write(prefix);
+        process.stdin.once("data", () => {
+          // Send 3 truncated bytes on fd 3 and close fd 3 while keeping process alive briefly.
+          out.end(Buffer.from([0x00, 0x00, 0x03]));
+          setTimeout(() => {
+            writeFileSync(${JSON.stringify(oldExitMarker)}, "done");
+            process.exit(0);
+          }, 150);
+        });
+      `,
+    );
+    const replacementScript = path.join(scriptDir, "replacement-host.mjs");
+    await writeFile(
+      replacementScript,
+      `
+        import net from "node:net";
+        const out = new net.Socket({ fd: 3, readable: false, writable: true });
+        function sendFrame(msg) {
+          const json = Buffer.from(JSON.stringify({ m: msg }), "utf8");
+          const buf = Buffer.alloc(8 + json.length);
+          buf.writeUInt32BE(json.length, 0);
+          buf.writeUInt32BE(0, 4);
+          json.copy(buf, 8);
+          out.write(buf);
+        }
+        sendFrame({ type: "host.ready", pid: process.pid, runtimeKind: "node", nodeVersion: process.versions.node, runtimeAbiVersion: "abi:test" });
+        let acc = Buffer.alloc(0);
+        process.stdin.on("data", (chunk) => {
+          acc = Buffer.concat([acc, chunk]);
+          while (acc.length >= 8) {
+            const hLen = acc.readUInt32BE(0);
+            const bLen = acc.readUInt32BE(4);
+            if (acc.length < 8 + hLen + bLen) return;
+            const env = JSON.parse(acc.subarray(8, 8 + hLen).toString("utf8"));
+            acc = acc.subarray(8 + hLen + bLen);
+            const req = env.m;
+            if (req.type === "compartment.open") {
+              sendFrame({ type: "compartment.message", slotId: req.slotId, payload: { type: "ready", methods: ["ping"] } });
+            } else if (req.type === "compartment.message" && req.payload?.type === "invoke") {
+              sendFrame({ type: "compartment.message", slotId: req.slotId, payload: { type: "result", requestId: req.payload.requestId, output: "pong-from-new-host" } });
+            } else if (req.type === "host.shutdown") {
+              process.exit(0);
+            }
+          }
+        });
+      `,
+    );
+    await cp(postReadyScript, activeBundlePath, { force: true });
+
+    const crashEvents: SharedHostCrashEvent[] = [];
+    const scopedHost = new SharedPluginHost({
+      logger: pino({ level: "silent" }),
+      runtimePort: {
+        ...defaultPort,
+        isElectron: false,
+        modulePath: path.join(fakeModuleDir, "shared-host.js"),
+        fileExists: async (p) => p === activeBundlePath,
+      },
+      onHostCrash: (event) => crashEvents.push(event),
+    });
+    activeHosts.push(scopedHost);
+
+    const oldSlot = await scopedHost.openSlot({ pluginId: "old-plugin", slotId: "slot-old" });
+    const oldPid = scopedHost.getHostInfo()!.pid;
+    const oldClosed = once(oldSlot as unknown as NodeJS.EventEmitter, "close");
+
+    // Swap bundle on disk to the healthy replacement BEFORE triggering old host truncation,
+    // so immediately opening a replacement slot starts a brand-new host process while old host exits.
+    await cp(replacementScript, activeBundlePath, { force: true });
+    oldSlot.send({
+      type: "initialize",
+      pluginId: "old-plugin",
+      pluginDirectory: process.cwd(),
+      appVersion: "0.18.2",
+      bundle: "",
+    });
+    await oldClosed;
+    expect(crashEvents).toHaveLength(1);
+    expect(crashEvents[0]!.affectedPluginIds).toEqual(["old-plugin"]);
+
+    // Immediately open a slot on the NEW replacement host!
+    const newSlot = await scopedHost.openSlot({ pluginId: "new-plugin", slotId: "slot-new" });
+    const newPid = scopedHost.getHostInfo()!.pid;
+    expect(newPid).not.toBe(oldPid);
+
+    const newReady = new Promise<void>((resolve) => {
+      newSlot.on("message", (m) => {
+        if ((m as { type?: string }).type === "ready") resolve();
+      });
+    });
+    newSlot.send({
+      type: "initialize",
+      pluginId: "new-plugin",
+      pluginDirectory: process.cwd(),
+      appVersion: "0.18.2",
+      bundle: "",
+    });
+    await newReady;
+
+    // Wait briefly for any old-host close event to settle; new slot must remain 100% alive!
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(scopedHost.activeSlotCount()).toBe(1);
+    expect(newSlot.connected).toBe(true);
+    const reply = await invokeSlotRpc(newSlot, "ping", {});
+    expect(reply).toBe("pong-from-new-host");
   });
 });

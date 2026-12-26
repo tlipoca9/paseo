@@ -242,4 +242,123 @@ describe("shared-host binary frame codec", () => {
     parentChannel.close();
     childChannel.close();
   });
+
+  it("enforces separate 16 MiB header and 128 MiB binary frame limits", () => {
+    const decoder = new SharedHostFrameDecoder(() => undefined);
+
+    const oversizeHeader = Buffer.alloc(8);
+    oversizeHeader.writeUInt32BE(16 * 1024 * 1024 + 1, 0);
+    oversizeHeader.writeUInt32BE(0, 4);
+    expect(() => decoder.push(oversizeHeader)).toThrow(RangeError);
+
+    const decoder2 = new SharedHostFrameDecoder(() => undefined);
+    const oversizeBinary = Buffer.alloc(8);
+    oversizeBinary.writeUInt32BE(2, 0);
+    oversizeBinary.writeUInt32BE(128 * 1024 * 1024 + 1, 4);
+    expect(() => decoder2.push(oversizeBinary)).toThrow(RangeError);
+  });
+
+  it("settles blocked-writer send callbacks exactly once on drain and does not double-settle on close", async () => {
+    const readable = new PassThrough();
+    const writable = new PassThrough({ highWaterMark: 1024 });
+    // Pause writable's readable side so writes exceed highWaterMark and return false.
+    writable.pause();
+
+    const channel = new SharedHostFrameChannel({
+      readable,
+      writable,
+      onMessage: () => undefined,
+    });
+
+    let callbackCount = 0;
+    let callbackError: Error | null = null;
+    const drained = channel.send(
+      {
+        type: "compartment.message",
+        slotId: "s1",
+        payload: {
+          type: "subscription.event",
+          subscriptionId: "sub",
+          event: new Uint8Array(4 * 1024).fill(7),
+        },
+      } satisfies SharedHostMessage,
+      (error) => {
+        callbackCount += 1;
+        callbackError = error;
+      },
+    );
+    expect(drained).toBe(false);
+    expect(callbackCount).toBe(0);
+
+    // Drain the stream so writable emits "drain".
+    writable.resume();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(callbackCount).toBe(1);
+    expect(callbackError).toBeNull();
+
+    // Closing afterward must not invoke the settled callback a second time.
+    channel.close();
+    expect(callbackCount).toBe(1);
+  });
+
+  it("emits Truncated shared host frame at EOF error BEFORE close on partial 3B header or partial body, and stays silent on clean EOF", async () => {
+    // 1. Partial 3-byte header at EOF
+    const headerEvents: string[] = [];
+    const headerIn = new PassThrough();
+    const headerOut = new PassThrough();
+    const headerChannel = new SharedHostFrameChannel({
+      readable: headerIn,
+      writable: headerOut,
+      onMessage: () => undefined,
+      onError: (err) => headerEvents.push(`error:${err.message}`),
+      onClose: () => headerEvents.push("close"),
+    });
+    headerIn.write(Buffer.from([0x00, 0x00, 0x01]));
+    headerIn.end();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(headerEvents).toEqual(["error:Truncated shared host frame at EOF", "close"]);
+    headerChannel.close();
+
+    // 2. Partial binary body at EOF
+    const bodyEvents: string[] = [];
+    const bodyIn = new PassThrough();
+    const bodyOut = new PassThrough();
+    const bodyChannel = new SharedHostFrameChannel({
+      readable: bodyIn,
+      writable: bodyOut,
+      onMessage: () => undefined,
+      onError: (err) => bodyEvents.push(`error:${err.message}`),
+      onClose: () => bodyEvents.push("close"),
+    });
+    const encoded = encodeSharedHostFrame({
+      type: "compartment.log",
+      slotId: "s1",
+      stream: "stdout",
+      chunk: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+    } satisfies SharedHostMessage);
+    bodyIn.write(encoded.prefix);
+    bodyIn.write(encoded.binary!.subarray(0, 3));
+    bodyIn.end();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(bodyEvents).toEqual(["error:Truncated shared host frame at EOF", "close"]);
+    bodyChannel.close();
+
+    // 3. Clean EOF at exact frame boundary emits ONLY close (no error)
+    const cleanEvents: string[] = [];
+    const cleanIn = new PassThrough();
+    const cleanOut = new PassThrough();
+    const cleanChannel = new SharedHostFrameChannel({
+      readable: cleanIn,
+      writable: cleanOut,
+      onMessage: () => cleanEvents.push("message"),
+      onError: (err) => cleanEvents.push(`error:${err.message}`),
+      onClose: () => cleanEvents.push("close"),
+    });
+    const full = encodeSharedHostFrame({ type: "host.shutdown" } satisfies SharedHostRequest);
+    cleanIn.write(full.prefix);
+    cleanIn.end();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(cleanEvents).toEqual(["message", "close"]);
+    cleanChannel.close();
+  });
 });

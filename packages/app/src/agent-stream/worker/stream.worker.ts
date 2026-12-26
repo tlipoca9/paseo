@@ -4,25 +4,22 @@ import type {
   AgentStreamReducerEvent,
   AgentStreamReducerSnapshot,
 } from "@/timeline/session-stream-reducers-core";
-import type { NativeHighlightDecodeInput } from "./highlight-decoder";
 import {
   createStreamWorkerPipeline,
+  type NativeHighlightDecodeInput,
   type StreamWorkerAgentPatch,
   type StreamWorkerFrameBatch,
+  type StreamWorkerPipeline,
   type StreamWorkerPipelineStats,
-} from "./stream-worker-core";
+} from "./stream-worker-pipeline";
 
 export type StreamWorkerInboundMessage =
-  | { readonly type: "attach_port" }
   | {
       readonly type: "sync_baseline";
       readonly agentId: string;
       readonly snapshot: AgentStreamReducerSnapshot;
     }
-  | {
-      readonly type: "ingest_frame";
-      readonly frame: Uint8Array | ArrayBuffer | string;
-    }
+  | { readonly type: "ingest_frame"; readonly frame: Uint8Array | ArrayBuffer | string }
   | {
       readonly type: "enqueue_event";
       readonly agentId: string;
@@ -56,10 +53,7 @@ export type StreamWorkerOutboundMessage =
       readonly patch: StreamWorkerAgentPatch;
       readonly stats: StreamWorkerPipelineStats;
     }
-  | {
-      readonly type: "timeline_page";
-      readonly message: FetchAgentTimelineResponseMessage;
-    }
+  | { readonly type: "timeline_page"; readonly message: FetchAgentTimelineResponseMessage }
   | {
       readonly type: "highlight_decoded";
       readonly requestId: number;
@@ -70,162 +64,117 @@ export type StreamWorkerOutboundMessage =
       readonly requestId: number;
       readonly stats: StreamWorkerPipelineStats;
     }
-  | {
-      readonly type: "work_available";
-    };
+  | { readonly type: "work_available" };
 
-interface WorkerGlobalScopeLike {
+export interface StreamWorkerScopeLike {
   postMessage(message: StreamWorkerOutboundMessage, transfer?: Transferable[]): void;
   addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
+  removeEventListener?(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
 }
 
-const workerScope = globalThis as unknown as WorkerGlobalScopeLike;
-const pipeline = createStreamWorkerPipeline();
-let attachedPort: MessagePort | null = null;
-let notifiedWorkAvailable = false;
+export function attachStreamWorkerScope(
+  scope: StreamWorkerScopeLike,
+  pipeline: StreamWorkerPipeline = createStreamWorkerPipeline(),
+): () => void {
+  let notifiedWorkAvailable = false;
 
-function postOutbound(message: StreamWorkerOutboundMessage): void {
-  // oxlint-disable-next-line unicorn/require-post-message-target-origin -- DedicatedWorkerGlobalScope.postMessage takes (message, transfer), not targetOrigin.
-  workerScope.postMessage(message, []);
-}
+  const postOutbound = (message: StreamWorkerOutboundMessage) => {
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- DedicatedWorkerGlobalScope.postMessage takes (message, transfer), not targetOrigin.
+    scope.postMessage(message, []);
+  };
 
-function notifyWorkAvailable(): void {
-  if (notifiedWorkAvailable || !pipeline.hasPendingWork()) {
-    return;
-  }
-  notifiedWorkAvailable = true;
-  postOutbound({ type: "work_available" });
-}
+  const notifyWorkAvailable = () => {
+    if (notifiedWorkAvailable || !pipeline.hasPendingWork()) return;
+    notifiedWorkAvailable = true;
+    postOutbound({ type: "work_available" });
+  };
 
-function emitTurnBoundaryIfNeeded(agentId: string): void {
-  const patch = pipeline.flushAgent(agentId);
-  if (patch) {
-    postOutbound({
-      type: "turn_boundary_patch",
-      patch,
-      stats: pipeline.getStats(),
-    });
-  }
-  if (!pipeline.hasPendingWork()) {
-    notifiedWorkAvailable = false;
-  }
-}
-
-function handleRawWireFrame(raw: Uint8Array | ArrayBuffer | string): void {
-  const frame = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw;
-  const unpacked = pipeline.ingestWireFrame(frame);
-  if (unpacked.kind === "timeline_page") {
-    postOutbound({ type: "timeline_page", message: unpacked.message });
-    return;
-  }
-  if (unpacked.kind === "agent_stream") {
-    if (unpacked.flushImmediately) {
-      emitTurnBoundaryIfNeeded(unpacked.agentId);
-      return;
+  const emitTurnBoundary = (agentId: string) => {
+    const patch = pipeline.flushAgent(agentId);
+    if (patch) {
+      postOutbound({ type: "turn_boundary_patch", patch, stats: pipeline.getStats() });
     }
-    notifyWorkAvailable();
-  }
-}
+    if (!pipeline.hasPendingWork()) notifiedWorkAvailable = false;
+  };
 
-function handleTransportPortMessage(event: MessageEvent<unknown>): void {
-  const data = event.data;
-  if (data instanceof Uint8Array || data instanceof ArrayBuffer || typeof data === "string") {
-    handleRawWireFrame(data);
-    return;
-  }
-  if (typeof data === "object" && data !== null) {
-    const record = data as Record<string, unknown>;
-    if (record.kind === "message") {
-      if (record.binary instanceof ArrayBuffer || record.binary instanceof Uint8Array) {
-        handleRawWireFrame(record.binary);
-      } else if (typeof record.text === "string") {
-        handleRawWireFrame(record.text);
+  const handleInboundMessage = (event: MessageEvent<unknown>) => {
+    const msg = event.data as StreamWorkerInboundMessage | null | undefined;
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+
+    switch (msg.type) {
+      case "sync_baseline":
+        pipeline.syncAgentBaseline(msg.agentId, msg.snapshot);
+        return;
+      case "ingest_frame": {
+        const frame = msg.frame instanceof ArrayBuffer ? new Uint8Array(msg.frame) : msg.frame;
+        const unpacked = pipeline.ingestWireFrame(frame);
+        if (unpacked.kind === "timeline_page") {
+          postOutbound({ type: "timeline_page", message: unpacked.message });
+        } else if (unpacked.kind === "agent_stream") {
+          if (unpacked.flushImmediately) emitTurnBoundary(unpacked.agentId);
+          else notifyWorkAvailable();
+        }
+        return;
       }
-    }
-  }
-}
-
-function attachTransportPort(port: MessagePort | undefined): void {
-  if (!port) return;
-  if (attachedPort) {
-    attachedPort.removeEventListener("message", handleTransportPortMessage);
-    attachedPort.close();
-  }
-  attachedPort = port;
-  port.addEventListener("message", handleTransportPortMessage);
-  port.start();
-}
-
-function disposeWorkerState(): void {
-  if (attachedPort) {
-    attachedPort.removeEventListener("message", handleTransportPortMessage);
-    attachedPort.close();
-    attachedPort = null;
-  }
-  notifiedWorkAvailable = false;
-  pipeline.dispose();
-}
-
-function handleInboundMessage(event: MessageEvent<unknown>): void {
-  const msg = event.data as StreamWorkerInboundMessage | null | undefined;
-  if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
-    return;
-  }
-
-  switch (msg.type) {
-    case "attach_port":
-      attachTransportPort(event.ports?.[0]);
-      return;
-    case "sync_baseline":
-      pipeline.syncAgentBaseline(msg.agentId, msg.snapshot);
-      return;
-    case "ingest_frame":
-      handleRawWireFrame(msg.frame);
-      return;
-    case "enqueue_event": {
-      const result = pipeline.enqueueEvent(msg.agentId, msg.event);
-      if (result.flushImmediately) {
-        emitTurnBoundaryIfNeeded(msg.agentId);
-      } else {
-        notifyWorkAvailable();
+      case "enqueue_event": {
+        const result = pipeline.enqueueEvent(msg.agentId, msg.event);
+        if (result.flushImmediately) emitTurnBoundary(msg.agentId);
+        else notifyWorkAvailable();
+        return;
       }
-      return;
-    }
-    case "pull_frame": {
-      notifiedWorkAvailable = false;
-      postOutbound({ type: "frame_batch", requestId: msg.requestId, batch: pipeline.drainFrame() });
-      return;
-    }
-    case "flush_agent": {
-      const patch = pipeline.flushAgent(msg.agentId);
-      if (!pipeline.hasPendingWork()) {
+      case "pull_frame":
         notifiedWorkAvailable = false;
+        postOutbound({
+          type: "frame_batch",
+          requestId: msg.requestId,
+          batch: pipeline.drainFrame(),
+        });
+        return;
+      case "flush_agent": {
+        const patch = pipeline.flushAgent(msg.agentId);
+        if (!pipeline.hasPendingWork()) notifiedWorkAvailable = false;
+        postOutbound({
+          type: "agent_flush",
+          requestId: msg.requestId,
+          patch,
+          stats: pipeline.getStats(),
+        });
+        return;
       }
-      postOutbound({
-        type: "agent_flush",
-        requestId: msg.requestId,
-        patch,
-        stats: pipeline.getStats(),
-      });
-      return;
+      case "decode_highlight":
+        postOutbound({
+          type: "highlight_decoded",
+          requestId: msg.requestId,
+          lines: pipeline.decodeHighlight(msg.input),
+        });
+        return;
+      case "reset_agent":
+        pipeline.resetAgent(msg.agentId);
+        if (!pipeline.hasPendingWork()) notifiedWorkAvailable = false;
+        return;
+      case "get_stats":
+        postOutbound({ type: "stats", requestId: msg.requestId, stats: pipeline.getStats() });
+        return;
+      case "dispose":
+        notifiedWorkAvailable = false;
+        pipeline.dispose();
+        return;
     }
-    case "decode_highlight":
-      postOutbound({
-        type: "highlight_decoded",
-        requestId: msg.requestId,
-        lines: pipeline.decodeHighlight(msg.input),
-      });
-      return;
-    case "reset_agent":
-      pipeline.resetAgent(msg.agentId);
-      return;
-    case "get_stats":
-      postOutbound({ type: "stats", requestId: msg.requestId, stats: pipeline.getStats() });
-      return;
-    case "dispose":
-      disposeWorkerState();
-      return;
-  }
+  };
+
+  scope.addEventListener("message", handleInboundMessage);
+  return () => {
+    scope.removeEventListener?.("message", handleInboundMessage);
+    notifiedWorkAvailable = false;
+    pipeline.dispose();
+  };
 }
 
-workerScope.addEventListener("message", handleInboundMessage);
+const workerScope = globalThis as unknown as Partial<StreamWorkerScopeLike> & { window?: unknown };
+if (
+  typeof workerScope.window === "undefined" &&
+  typeof workerScope.addEventListener === "function" &&
+  typeof workerScope.postMessage === "function"
+) {
+  attachStreamWorkerScope(workerScope as StreamWorkerScopeLike);
+}

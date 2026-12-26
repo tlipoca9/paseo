@@ -1,22 +1,22 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
-  BinaryStreamMuxOpcode,
+  BinaryStreamOpcode,
   encodeBinaryStreamFrame,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
+} from "@getpaseo/protocol/binary-frames/binary-stream";
 import { splitStreamingMarkdown } from "@/components/markdown/streaming";
-import { decodeNativeHighlightSpans } from "./highlight-decoder";
-import {
-  ClosedMarkdownBlockAstCache,
-  createIncrementalMarkdownParser,
-  DEFAULT_MARKDOWN_AST_LRU_MAX_BLOCKS,
-  DEFAULT_MARKDOWN_AST_LRU_MAX_BYTES,
-} from "./markdown-block-cache";
 import {
   createStreamFrameScheduler,
   STREAM_HIDDEN_FALLBACK_FLUSH_MS,
-} from "./stream-frame-scheduler";
-import { createStreamWorkerPipeline } from "./stream-worker-core";
+} from "./stream-worker-bridge";
+import {
+  ClosedMarkdownBlockAstCache,
+  createIncrementalMarkdownParser,
+  createStreamWorkerPipeline,
+  decodeNativeHighlightSpans,
+  DEFAULT_MARKDOWN_AST_LRU_MAX_BLOCKS,
+  DEFAULT_MARKDOWN_AST_LRU_MAX_BYTES,
+} from "./stream-worker-pipeline";
 
 describe("ClosedMarkdownBlockAstCache", () => {
   it("uses 2,000 blocks and 16 MiB as default bounds", () => {
@@ -35,11 +35,9 @@ describe("ClosedMarkdownBlockAstCache", () => {
     expect(s1.closedBlocks).toHaveLength(3);
     expect(cache.getStats().blockCount).toBe(3);
 
-    // Promote "Block one.\n\n" to most-recently-used.
     const reused = cache.get("Block one.\n\n");
     expect(reused).toBe(s1.closedBlocks[0]);
 
-    // Adding a 4th distinct closed block must evict "Block two.\n\n" (LRU), not "Block one.\n\n".
     parser.parse("Block one.\n\nBlock two.\n\nBlock three.\n\nBlock four.\n\nTail\n", true, s1);
     expect(cache.getStats().blockCount).toBe(3);
     expect(cache.getStats().evictions).toBe(1);
@@ -59,8 +57,7 @@ describe("ClosedMarkdownBlockAstCache", () => {
     for (let i = 0; i < 20; i += 1) {
       text += `Paragraph ${i} ${"x".repeat(120)}.\n\n`;
       state = parser.parse(`${text}pending\n`, true, state);
-      const stats = cache.getStats();
-      expect(stats.totalBytes).toBeLessThanOrEqual(maxBytes);
+      expect(cache.getStats().totalBytes).toBeLessThanOrEqual(maxBytes);
     }
     expect(cache.getStats().evictions).toBeGreaterThan(0);
     expect(cache.getStats().blockCount).toBeGreaterThan(0);
@@ -96,10 +93,8 @@ describe("IncrementalMarkdownParser", () => {
       step1,
     );
     expect(step2.closedBlocks).toHaveLength(2);
-    // Exact object identity preserved for previously closed block.
     expect(step2.closedBlocks[0]).toBe(step1.closedBlocks[0]);
     expect(step2.closedBlocks[1]?.source).toBe("Second paragraph.\n\n");
-    // Only the unclosed suffix after step1.closedPrefixLength was reparsed.
     expect(step2.reparsedChars).toBeLessThan(step2.source.length);
 
     const step3 = parser.parse(
@@ -113,22 +108,10 @@ describe("IncrementalMarkdownParser", () => {
   });
 
   it.each([
-    {
-      name: "shortcut link reference stays in tail",
-      block: "[label]",
-    },
-    {
-      name: "link reference definition stays in tail",
-      block: "[label]: /target",
-    },
-    {
-      name: "inline HTML block stays in tail",
-      block: "<div>body</div>",
-    },
-    {
-      name: "multiline HTML block stays in tail",
-      block: "<div>\nbody\n\nmore\n</div>",
-    },
+    { name: "shortcut link reference stays in tail", block: "[label]" },
+    { name: "link reference definition stays in tail", block: "[label]: /target" },
+    { name: "inline HTML block stays in tail", block: "<div>body</div>" },
+    { name: "multiline HTML block stays in tail", block: "<div>\nbody\n\nmore\n</div>" },
   ])("falls back to shared unclosed tail for document-context constructs: $name", ({ block }) => {
     const parser = createIncrementalMarkdownParser();
     const source = `Intro.\n\n${block}\n\nNext paragraph.\n\nEnd.\n`;
@@ -205,20 +188,9 @@ describe("IncrementalMarkdownParser", () => {
 describe("decodeNativeHighlightSpans", () => {
   it("decodes line-indexed compact [startUtf16, lenUtf16, roleId] triples and preserves gaps", () => {
     const code = "const answer = 42;\n// comment";
-    const spans = new Uint32Array([
-      0,
-      5,
-      1, // "const" -> keyword
-      15,
-      2,
-      4, // "42" -> number
-      0,
-      10,
-      2, // "// comment" -> comment
-    ]);
+    const spans = new Uint32Array([0, 5, 1, 15, 2, 4, 0, 10, 2]);
     const lineSpanOffsets = new Uint32Array([0, 2, 3]);
-    const lines = decodeNativeHighlightSpans({ code, spans, lineSpanOffsets });
-    expect(lines).toEqual([
+    expect(decodeNativeHighlightSpans({ code, spans, lineSpanOffsets })).toEqual([
       [
         { text: "const", style: "keyword" },
         { text: " answer = ", style: null },
@@ -231,17 +203,7 @@ describe("decodeNativeHighlightSpans", () => {
 
   it("decodes whole-document offsets across multiple lines and handles unknown role IDs safely", () => {
     const code = "let x = 'hi';\nreturn x;";
-    const spans = new Uint32Array([
-      0,
-      3,
-      1, // "let" -> keyword
-      8,
-      4,
-      3, // "'hi'" -> string
-      14,
-      6,
-      999, // "return" -> unknown role -> null
-    ]);
+    const spans = new Uint32Array([0, 3, 1, 8, 4, 3, 14, 6, 999]);
     const lines = decodeNativeHighlightSpans({ code, spans });
     expect(lines[0]?.map((token) => token.text).join("")).toBe("let x = 'hi';");
     expect(lines[1]?.map((token) => token.text).join("")).toBe("return x;");
@@ -251,13 +213,13 @@ describe("decodeNativeHighlightSpans", () => {
 });
 
 describe("StreamWorkerPipeline", () => {
-  it("unpacks 0x38 binary and JSON frames, batches deltas per frame, and flushes immediately on turn boundaries", () => {
+  it("unpacks 0x38 binary and JSON frames, batches deltas per frame, flushes on turn boundaries, and resets agent state", () => {
     const pipeline = createStreamWorkerPipeline();
     const now = new Date("2026-12-01T12:00:00.000Z");
 
     const turnStartFrame = encodeBinaryStreamFrame({
-      opcode: BinaryStreamMuxOpcode.AgentStream,
-      channelId: 1,
+      opcode: BinaryStreamOpcode.AgentStream,
+      channelId: 0,
       seq: 1,
       message: {
         type: "agent_stream",
@@ -276,17 +238,15 @@ describe("StreamWorkerPipeline", () => {
         { type: "stream_open", turn: { turnId: "turn-1", startedAt: now } },
       ]);
     }
-    const startPatch = pipeline.flushAgent("agent-1");
-    expect(startPatch?.turnLiveness).toHaveLength(1);
+    expect(pipeline.flushAgent("agent-1")?.turnLiveness).toHaveLength(1);
 
-    // Enqueue 3 normal streaming deltas via mixed binary 0x38 and JSON envelopes.
     const chunks = ["Paragraph one.\n\n", "Paragraph two.\n\n", "Streaming tail"];
     for (let i = 0; i < chunks.length; i += 1) {
       const seq = i + 1;
       if (i % 2 === 0) {
         const binary = encodeBinaryStreamFrame({
-          opcode: BinaryStreamMuxOpcode.AgentStream,
-          channelId: 1,
+          opcode: BinaryStreamOpcode.AgentStream,
+          channelId: 0,
           seq,
           message: {
             type: "agent_stream",
@@ -305,9 +265,7 @@ describe("StreamWorkerPipeline", () => {
         });
         const res = pipeline.ingestWireFrame(binary, now);
         expect(res.kind).toBe("agent_stream");
-        if (res.kind === "agent_stream") {
-          expect(res.flushImmediately).toBe(false);
-        }
+        if (res.kind === "agent_stream") expect(res.flushImmediately).toBe(false);
       } else {
         const json = JSON.stringify({
           type: "agent_stream",
@@ -322,8 +280,7 @@ describe("StreamWorkerPipeline", () => {
             },
           },
         });
-        const res = pipeline.ingestWireFrame(json, now);
-        expect(res.kind).toBe("agent_stream");
+        expect(pipeline.ingestWireFrame(json, now).kind).toBe("agent_stream");
       }
     }
 
@@ -338,12 +295,10 @@ describe("StreamWorkerPipeline", () => {
     if (liveItem.kind === "assistant_message") {
       expect(liveItem.text).toBe("Paragraph one.\n\nParagraph two.\n\nStreaming tail");
       const split = deltaPatch.markdownSplits[liveItem.id];
-      expect(split).toBeDefined();
       expect(split?.closedBlockCount).toBe(1);
       expect(split?.closedPrefixLength).toBe("Paragraph one.\n\n".length);
     }
 
-    // Turn completion triggers immediate flush & finalizes streaming markdown.
     const turnCompleteJson = JSON.stringify({
       type: "agent_stream",
       payload: {
@@ -354,9 +309,7 @@ describe("StreamWorkerPipeline", () => {
     });
     const unpackedEnd = pipeline.ingestWireFrame(turnCompleteJson, now);
     expect(unpackedEnd.kind).toBe("agent_stream");
-    if (unpackedEnd.kind === "agent_stream") {
-      expect(unpackedEnd.flushImmediately).toBe(true);
-    }
+    if (unpackedEnd.kind === "agent_stream") expect(unpackedEnd.flushImmediately).toBe(true);
     const endPatch = pipeline.flushAgent("agent-1");
     expect(endPatch?.turnLiveness).toEqual([{ type: "stream_close", turnId: "turn-1" }]);
     expect(endPatch?.result.head).toHaveLength(0);
@@ -365,11 +318,26 @@ describe("StreamWorkerPipeline", () => {
     expect(finalizedState?.streaming).toBe(false);
     expect(finalizedState?.closedBlocks.length).toBeGreaterThanOrEqual(3);
 
+    // resetAgent clears agent state and pending work.
+    pipeline.enqueueEvent("agent-1", {
+      event: {
+        type: "timeline",
+        provider: "claude",
+        item: { type: "assistant_message", text: "discard me" },
+      },
+      seq: 99,
+      epoch: "ep-1",
+      timestamp: now,
+    });
+    expect(pipeline.hasPendingWork()).toBe(true);
+    pipeline.resetAgent("agent-1");
+    expect(pipeline.hasPendingWork()).toBe(false);
+    expect(pipeline.getMarkdownState("agent-1", liveItem.id)).toBeUndefined();
+    expect(pipeline.flushAgent("agent-1")).toBeNull();
+
     // Malformed frames are dropped cleanly without throwing.
-    const badBinary = pipeline.ingestWireFrame(new Uint8Array([0x38, 0x01, 0x00]));
-    expect(badBinary.kind).toBe("malformed");
-    const badJson = pipeline.ingestWireFrame("{not-json");
-    expect(badJson.kind).toBe("malformed");
+    expect(pipeline.ingestWireFrame(new Uint8Array([0x38, 0x01, 0x00])).kind).toBe("malformed");
+    expect(pipeline.ingestWireFrame("{not-json").kind).toBe("malformed");
     expect(pipeline.getStats().droppedMalformedFrames).toBe(2);
   });
 });
@@ -410,12 +378,10 @@ describe("StreamFrameScheduler", () => {
     expect(timers.size).toBe(1);
     expect(timers.get(1)?.delayMs).toBe(STREAM_HIDDEN_FALLBACK_FLUSH_MS);
 
-    // Visible rAF fires first and cancels the 250ms fallback timer.
     frames.get(1)?.();
     expect(calls).toBe(1);
     expect(timers.size).toBe(0);
 
-    // Hidden/dormant skips rAF entirely and relies solely on the 250ms timer.
     backgrounded = true;
     scheduler.schedule(() => {
       calls += 1;

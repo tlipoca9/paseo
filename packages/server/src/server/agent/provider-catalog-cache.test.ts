@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -389,5 +389,80 @@ describe("ProviderCatalogCache persistent SWR commands and controls", () => {
     // Full deleteProvider removes models/modes as well.
     cache.deleteProvider("cursor");
     expect(await cache.get("cursor", "models-key")).toBeUndefined();
+  });
+
+  test("preserves early in-memory mutations and untouched disk keys across cold-start hydration with 0o600 permissions", async () => {
+    const cachePath = await createTempCachePath("paseo-catalog-cold-interleave-");
+    const logger = createTestLogger();
+    const nowMs = 1_700_000_000_000;
+    const fetchedAt = new Date(nowMs).toISOString();
+
+    const cursorCmdKey: ProviderCatalogSwrKey = {
+      provider: "cursor",
+      cwd: "/workspace/a",
+      providerVersion: "v1",
+      configFingerprint: "fp1",
+    };
+    const codexCmdKey: ProviderCatalogSwrKey = {
+      provider: "codex",
+      cwd: "/workspace/b",
+      providerVersion: "v1",
+      configFingerprint: "fp1",
+    };
+
+    const seed = new ProviderCatalogCache(cachePath, logger, { now: () => nowMs });
+    seed.set("cursor", "key-a", {
+      fetchedAt,
+      catalog: { models: [{ provider: "cursor", id: "old-a", label: "Old A" }], modes: [] },
+    });
+    seed.set("cursor", "key-sibling", {
+      fetchedAt,
+      catalog: { models: [{ provider: "cursor", id: "sibling", label: "Sibling" }], modes: [] },
+    });
+    seed.set("codex", "key-b", {
+      fetchedAt,
+      catalog: { models: [{ provider: "codex", id: "model-b", label: "Model B" }], modes: [] },
+    });
+    seed.set("claude", "key-c", {
+      fetchedAt,
+      catalog: { models: [{ provider: "claude", id: "model-c", label: "Model C" }], modes: [] },
+    });
+    seed.writeCommands(cursorCmdKey, SAMPLE_COMMANDS);
+    seed.writeCommands(codexCmdKey, SAMPLE_COMMANDS);
+    seed.writeControls(codexCmdKey, SAMPLE_CONTROLS);
+    await seed.flush();
+
+    // Start a cold cache and mutate synchronously BEFORE hydrate() finishes reading disk.
+    const cold = new ProviderCatalogCache(cachePath, logger, { now: () => nowMs + 1_000 });
+    const updatedEntryA = {
+      fetchedAt: new Date(nowMs + 1_000).toISOString(),
+      catalog: { models: [{ provider: "cursor", id: "new-a", label: "New A" }], modes: [] },
+    };
+    cold.set("cursor", "key-a", updatedEntryA);
+    cold.deleteProvider("claude");
+    cold.writeCommands(cursorCmdKey, UPDATED_COMMANDS);
+    await cold.flush();
+
+    expect(await cold.get("cursor", "key-a")).toEqual(updatedEntryA);
+    expect((await cold.get("cursor", "key-sibling"))?.catalog.models[0]?.id).toBe("sibling");
+    expect((await cold.get("codex", "key-b"))?.catalog.models[0]?.id).toBe("model-b");
+    expect(await cold.get("claude", "key-c")).toBeUndefined();
+    expect((await cold.getCommands(cursorCmdKey))?.commands).toEqual(UPDATED_COMMANDS);
+    expect((await cold.getCommands(codexCmdKey))?.commands).toEqual(SAMPLE_COMMANDS);
+    expect((await cold.getControls(codexCmdKey))?.options).toEqual(SAMPLE_CONTROLS.options);
+
+    if (process.platform !== "win32") {
+      const info = await stat(cachePath);
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+
+    // Reload from disk to confirm the merged state was persisted without clobbering B.
+    const reloaded = new ProviderCatalogCache(cachePath, logger, { now: () => nowMs + 2_000 });
+    expect(await reloaded.get("cursor", "key-a")).toEqual(updatedEntryA);
+    expect((await reloaded.get("cursor", "key-sibling"))?.catalog.models[0]?.id).toBe("sibling");
+    expect((await reloaded.get("codex", "key-b"))?.catalog.models[0]?.id).toBe("model-b");
+    expect(await reloaded.get("claude", "key-c")).toBeUndefined();
+    expect((await reloaded.getCommands(cursorCmdKey))?.commands).toEqual(UPDATED_COMMANDS);
+    expect((await reloaded.getCommands(codexCmdKey))?.commands).toEqual(SAMPLE_COMMANDS);
   });
 });

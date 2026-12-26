@@ -364,6 +364,50 @@ describe("WorkspaceGitService native engine, persistent SWR, circuit breaker, an
   });
 
   test.skipIf(process.platform !== "darwin")(
+    "uses default real NativeGitAdapter with zero JS producer overrides and zero fallbacks on a real git repo",
+    async () => {
+      const { repo, home } = await createTempGitRepo("real-native-proof");
+      const service = new WorkspaceGitServiceImpl({
+        logger: pino({ enabled: false }),
+        paseoHome: home,
+      });
+      services.add(service);
+
+      // Verify default native engine adapter is active (not null).
+      expect(service.getNativeGitStats().active).toBe(true);
+
+      // 1. Clean snapshot via real native path with zero fallbacks.
+      const clean = await service.getSnapshot(repo, { includeForge: false });
+      expect(clean.git.isGit).toBe(true);
+      expect(clean.git.currentBranch).toBe("main");
+      expect(clean.git.isDirty).toBe(false);
+      expect(clean.git.diffStat).toEqual({ additions: 0, deletions: 0 });
+
+      // 2. Dirty snapshot + structured uncommitted diff via real native path with zero fallbacks.
+      await writeFile(join(repo, "README.md"), "# initial\n+ real native edit\n");
+      const dirty = await service.getSnapshot(repo, {
+        force: true,
+        includeForge: false,
+        reason: "native-proof-dirty",
+      });
+      expect(dirty.git.isDirty).toBe(true);
+      expect(dirty.git.diffStat).toEqual({ additions: 1, deletions: 0 });
+
+      const diff = await service.getCheckoutDiff(repo, {
+        mode: "uncommitted",
+        includeStructured: true,
+      });
+      expect(diff.diff).toContain("+ real native edit");
+      expect(diff.structured?.length).toBe(1);
+
+      const stats = service.getNativeGitStats();
+      expect(stats.active).toBe(true);
+      expect(stats.hits).toBeGreaterThanOrEqual(5);
+      expect(stats.fallbacks).toBe(0);
+    },
+  );
+
+  test.skipIf(process.platform !== "darwin")(
     "tracks focus tiers across registered workspaces with zero tracked files on macOS",
     async () => {
       const repos = await Promise.all(

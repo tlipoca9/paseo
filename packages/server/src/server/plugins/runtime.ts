@@ -20,8 +20,8 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import type {
   PluginHookEvents,
-  PluginServerPaseoApi,
   PluginHookAgent,
+  PluginServerPaseoApi,
   PluginTurnFinishDecision,
   PluginTurnFinishEvent,
   AgentToolResult,
@@ -33,12 +33,7 @@ import type {
   TunnelTarget,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import {
-  validateBeforeRequest,
-  validateBeforeResult,
-  validateTurnFinishDecision,
-  validateTurnFinishEvent,
-} from "./lifecycle/index.js";
+import { validateBeforeRequest, validateBeforeResult, validateTurnFinishDecision, validateTurnFinishEvent } from "./lifecycle/index.js";
 import { fork } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,18 +49,9 @@ import {
   type ProviderInput,
 } from "@getpaseo/plugin/server/provider";
 import type { PluginLogEntry } from "@getpaseo/protocol/messages";
-import { PluginActivationController, type LazyPluginRegistration } from "./activation.js";
-import { ContentAddressedCompileCache } from "./compile-cache.js";
 import { compileDirectoryPlugin } from "./compiler.js";
-import { CircuitBreakerStore, resolveExecutionTier } from "./execution-tier.js";
-import {
-  resolvePluginRuntimeConfig,
-  type PluginHookName,
-  type PluginManifest,
-  type ResolvedPluginRuntimeConfig,
-} from "./manifest.js";
-import type { SharedHostRuntimePort } from "./node-runtime.js";
-import { SharedPluginHost, type SharedHostCrashEvent, type SharedHostInfo } from "./shared-host.js";
+import { PluginHostSupervisor, parsePluginProcessMessage, type CircuitBreakerStore, type ContentAddressedCompileCache, type PluginExecutionState, type PluginExecutionTier, type SharedHostInfo, type SharedHostRuntimePort } from "./host-supervisor.js";
+export type { PluginExecutionState, PluginExecutionTier };
 import type { PluginRequirements } from "@getpaseo/protocol/messages";
 import type {
   PluginProcessMessage,
@@ -75,10 +61,7 @@ import type {
   PluginUsageSourceMetadata,
   PluginWorktreeManagerCapabilities,
 } from "./plugin-process-protocol.js";
-import {
-  PluginProcessMessageSchema,
-  TunnelProviderStatusSchema,
-} from "./plugin-process-protocol.js";
+import { TunnelProviderStatusSchema } from "./plugin-process-protocol.js";
 import {
   BufferedPluginSubscription,
   type PluginRuntimeSubscription,
@@ -128,38 +111,15 @@ const MAX_LOG_ENTRIES = 500;
 const MAX_LOG_BYTES = 256 * 1024;
 const MAX_LOG_LINE_BYTES = 16 * 1024;
 const SOFT_SHUTDOWN_TIMEOUT_MS = 2_000;
-const UNATTRIBUTED_CRASH_LOOP_WINDOW_MS = 30_000;
-const MAX_UNATTRIBUTED_CRASHES_IN_WINDOW = 5;
 
-export type PluginExecutionTier = "builtin" | "client_only" | "shared" | "process";
-
-export interface PluginExecutionState {
-  status: "active" | "dormant" | "stopped";
-  tier: PluginExecutionTier | null;
-  pid: number | null;
-  downgraded: boolean;
-}
-
-interface ExternalLaunchSpec {
-  directory: string;
-  manifest: PluginManifest;
-  runtimeConfig: ResolvedPluginRuntimeConfig;
-  clientBundle: string;
-  clientBundleHash: string;
-  serverBundle: string;
-  serverBytecode: Uint8Array | null;
-  hasNativeAddon: boolean;
-  canPublish: () => boolean;
-}
-
-export interface PluginOutputStream {
+interface PluginOutputStream {
   on(event: "data", listener: (chunk: Buffer | string) => void): this;
 }
 
 export interface PluginChild {
+  readonly pid?: number;
   connected: boolean;
   killed: boolean;
-  readonly pid?: number;
   stdout?: PluginOutputStream | null;
   stderr?: PluginOutputStream | null;
   send(message: PluginProcessRequest, callback?: (error: Error | null) => void): boolean;
@@ -208,8 +168,6 @@ interface LoadedPlugin {
   tunnelExposures: Map<string, RemoteTunnelExposure>;
   sessionSocket: PluginSessionSocket | null;
   sessionClosed: Promise<void> | null;
-  executionTier: PluginExecutionTier;
-  externalSpec: ExternalLaunchSpec | null;
 }
 
 /** The session socket a loaded plugin currently speaks through. */
@@ -268,16 +226,16 @@ const sessionSearchInput = z
 
 export interface PluginRuntimeDependencies {
   searchSessions?: PluginServerPaseoApi["sessions"]["search"];
-  settingsDirectory?: string;
   compileCacheDirectory?: string;
   compileCache?: ContentAddressedCompileCache;
   circuitBreakerPath?: string;
   circuitBreakerStore?: CircuitBreakerStore;
   sharedHostIdleGraceMs?: number;
   sharedHostRuntimePort?: SharedHostRuntimePort;
+  onRegistrationsChanged?: (pluginId: string) => void;
+  settingsDirectory?: string;
   onSettingsChanged?: (pluginId: string, settingsId: string) => void;
   onTunnelProvidersChanged?: (pluginId: string) => void;
-  onRegistrationsChanged?: (pluginId: string) => void;
   spawnChild?: () => PluginChild;
   sessionHost?: PluginPaseoSessionHost;
 }
@@ -452,20 +410,13 @@ function send(child: PluginChild, message: PluginProcessRequest): Promise<void> 
   });
 }
 
-export class PluginRuntime {
+class CorePluginRuntime {
+  protected readonly supervisor: PluginHostSupervisor;
   private readonly plugins = new Map<string, LoadedPlugin>();
   private readonly pendingEvents = new Set<Promise<void>>();
   private readonly logTails = new Map<string, PluginLogTail>();
   private readonly logger: pino.Logger;
   private readonly spawnChild: () => PluginChild;
-  private readonly useCustomChildSpawner: boolean;
-  private readonly sharedHost: SharedPluginHost | null;
-  private readonly circuitBreaker: CircuitBreakerStore;
-  private readonly activationController = new PluginActivationController();
-  private readonly recoveringPlugins = new Map<string, Promise<void>>();
-  private readonly recoveringChildren = new WeakSet<PluginChild>();
-  private readonly unattributedCrashTimestamps: number[] = [];
-  private readonly compileCache: ContentAddressedCompileCache | null;
   private sessionHost: PluginPaseoSessionHost | null;
   private readonly listeners = new Set<(pluginId: string, error?: string) => void>();
   private readonly notifications: PluginNotificationDispatcher;
@@ -478,39 +429,41 @@ export class PluginRuntime {
     private readonly dependencies: PluginRuntimeDependencies = {},
   ) {
     this.logger = logger.child({ module: "plugins" });
-    this.useCustomChildSpawner = dependencies.spawnChild !== undefined;
     this.spawnChild = dependencies.spawnChild ?? spawnPluginChild;
-    this.circuitBreaker =
-      dependencies.circuitBreakerStore ??
-      new CircuitBreakerStore({
-        filePath: dependencies.circuitBreakerPath,
-        onCorruptFile: (error) => {
-          this.logger.warn(
-            { err: error, filePath: dependencies.circuitBreakerPath },
-            "Corrupt plugin circuit-breaker state file; starting fresh",
-          );
+    this.supervisor = new PluginHostSupervisor({
+      logger: this.logger, daemonVersion, spawnChild: this.spawnChild, useCustomChildSpawner: dependencies.spawnChild !== undefined,
+      compileCacheDirectory: dependencies.compileCacheDirectory, compileCache: dependencies.compileCache,
+      circuitBreakerPath: dependencies.circuitBreakerPath, circuitBreakerStore: dependencies.circuitBreakerStore,
+      sharedHostIdleGraceMs: dependencies.sharedHostIdleGraceMs, sharedHostRuntimePort: dependencies.sharedHostRuntimePort,
+      host: {
+        hasActivePlugin: (id) => this.plugins.has(id),
+        activePluginIds: () => new Set(this.plugins.keys()),
+        getActivePid: (id) => this.plugins.get(id)?.child?.pid ?? null,
+        getActiveTierHint: (id) => { const p = this.plugins.get(id); return !p ? null : p.child === null ? "client_only" : p.child instanceof InternalPluginChild ? "builtin" : "process"; },
+        getActiveHookPlugins: (h) => [...this.plugins.values()].filter((p) => p.hooks.includes(h)).map((p) => p.id).sort((a, b) => a.localeCompare(b)),
+        dispatchHook: (id, name, input, signal) => { const p = this.plugins.get(id); return p ? this.request(p, { type: "hook", requestId: randomUUID(), name, input }, { signal }) : Promise.resolve(undefined); },
+        isPluginBusy: (id) => { const p = this.plugins.get(id); return p !== undefined && (p.pending.size > 0 || p.subscriptions.size > 0 || p.providerConnections.size > 0 || p.tunnelExposures.size > 0 || this.sessionAttachments.hasAttachedPlugin(id)); },
+        launchWithLease: async ({ spec, child, lease }) => {
+          const loaded = await this.launchPlugin({ pluginId: spec.pluginId, pluginDirectory: spec.directory, requirements: spec.manifest.requirements, child, bundle: spec.serverBundle, clientBundle: spec.clientBundle });
+          if (!lease.canCommit()) { await this.stopPlugin(loaded); return false; }
+          this.plugins.set(spec.pluginId, loaded);
+          return true;
         },
-      });
-    this.sharedHost = this.useCustomChildSpawner
-      ? null
-      : new SharedPluginHost({
-          logger: this.logger,
-          idleGraceMs: dependencies.sharedHostIdleGraceMs,
-          runtimePort: dependencies.sharedHostRuntimePort,
-          onHostCrash: (event) => this.handleSharedHostCrash(event),
-        });
-    this.compileCache =
-      dependencies.compileCache ??
-      (dependencies.compileCacheDirectory
-        ? new ContentAddressedCompileCache({ cacheDirectory: dependencies.compileCacheDirectory })
-        : null);
+        unloadIdlePlugin: async (id) => { const p = this.plugins.get(id); if (!p) return; this.plugins.delete(id); this.notifications.clearPlugin(id); this.appendLog(id, "stdout", "[paseo] Unloading idle plugin"); await this.stopPlugin(p); },
+        prepareRecovery: (id) => { const p = this.plugins.get(id); if (!p?.child) return null; p.sessionSocket?.peerClosed(); return { child: p.child, waitForSessionClose: async () => { await p.sessionClosed; } }; },
+        failRecovery: (id, err) => { this.plugins.delete(id); this.appendLog(id, "stderr", `[paseo] Plugin recovery failed: ${describeError(err)}`); this.notify(id, `Plugin recovery failed: ${describeError(err)}`); },
+        appendLog: (id, s, m) => this.appendLog(id, s, m),
+        trackPendingEvent: (p) => { this.pendingEvents.add(p); void p.finally(() => this.pendingEvents.delete(p)); },
+        onRegistrationsChanged: dependencies.onRegistrationsChanged,
+      },
+    });
     this.sessionHost = dependencies.sessionHost ?? null;
     this.notifications = new PluginNotificationDispatcher({
       deliver: (notification) => this.sessionHost?.sendPluginNotification?.(notification),
     });
     this.sessionAttachments = new SessionAttachments(
       {
-        activateSessionOpenPlugins: () => this.activatePluginsForHook("agent.open.before"),
+        activateSessionOpenPlugins: () => this.supervisor.ensureHookActivated("agent.open.before"),
         sessionOpenPlugins: () => this.sessionOpenPlugins(),
         detachEverywhere: (agentId) => this.detachTools(agentId),
       },
@@ -529,57 +482,14 @@ export class PluginRuntime {
     return () => this.listeners.delete(listener);
   }
 
-  getSharedHostInfo(): SharedHostInfo | null {
-    return this.sharedHost?.getHostInfo() ?? null;
-  }
-
-  resetPluginCircuitBreaker(pluginId: string): boolean {
-    return this.circuitBreaker.clear(pluginId);
-  }
-
-  isPluginCircuitBreakerDowngraded(pluginId: string): boolean {
-    return this.circuitBreaker.isDowngraded(pluginId);
-  }
-
-  getPluginExecutionState(pluginId: string): PluginExecutionState {
-    const downgraded = this.circuitBreaker.isDowngraded(pluginId);
-    const loaded = this.plugins.get(pluginId);
-    if (loaded) {
-      const pid = loaded.executionTier === "builtin" ? process.pid : (loaded.child?.pid ?? null);
-      return {
-        status: "active",
-        tier: loaded.executionTier,
-        pid,
-        downgraded,
-      };
-    }
-    if (this.activationController.isDormant(pluginId)) {
-      return {
-        status: "dormant",
-        tier: null,
-        pid: null,
-        downgraded,
-      };
-    }
-    return {
-      status: "stopped",
-      tier: null,
-      pid: null,
-      downgraded,
-    };
-  }
-
   async startPlugin(
     pluginId: string,
     configuredPath: string,
     canPublish: () => boolean = () => true,
   ): Promise<void> {
-    if (this.plugins.has(pluginId) || this.activationController.has(pluginId)) {
-      throw new Error(`Plugin is already running: ${pluginId}`);
-    }
-    await this.circuitBreaker.ensureLoaded();
+    if (this.plugins.has(pluginId)) throw new Error(`Plugin is already running: ${pluginId}`);
     this.appendLog(pluginId, "stdout", "[paseo] Loading plugin");
-    const prepared = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
+    const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
       (error) => {
         this.appendLog(
           pluginId,
@@ -589,15 +499,7 @@ export class PluginRuntime {
         throw error;
       },
     );
-    if (prepared.kind === "lazy") {
-      if (!canPublish()) {
-        throw new Error(`Plugin start cancelled: ${pluginId}`);
-      }
-      this.activationController.register(prepared.registration);
-      this.appendLog(pluginId, "stdout", "[paseo] Plugin ready");
-      return;
-    }
-    const loaded = prepared.loaded;
+    if (!loaded) { this.appendLog(pluginId, "stdout", "[paseo] Plugin ready"); return; }
     if (!canPublish()) {
       await this.stopPlugin(loaded);
       throw new Error(`Plugin start cancelled: ${pluginId}`);
@@ -610,9 +512,7 @@ export class PluginRuntime {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
     this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
     const directory = path.resolve(input.directory);
-    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion, input.id, {
-      cache: this.compileCache,
-    });
+    const bundles = await this.supervisor.compileDirectory(directory, input.id);
     const { manifest } = bundles;
     if (!bundles.serverBundle) throw new Error(`Built-in plugin ${input.id} needs a server entry`);
     const loaded = await this.launchPlugin({
@@ -622,26 +522,18 @@ export class PluginRuntime {
       child: new InternalPluginChild(evaluateBundle(bundles.serverBundle)),
       bundle: "",
       clientBundle: bundles.clientBundle ?? "",
-      clientBundleHash: bundles.clientBundleHash,
-      executionTier: "builtin",
-      externalSpec: null,
     });
     this.plugins.set(input.id, loaded);
     this.appendLog(input.id, "stdout", "[paseo] Plugin ready");
   }
 
   async validatePlugin(configuredPath: string): Promise<void> {
-    await compileDirectoryPlugin(path.resolve(configuredPath), this.daemonVersion, undefined, {
-      cache: this.compileCache,
-    });
+    await compileDirectoryPlugin(path.resolve(configuredPath), this.daemonVersion);
   }
 
   async stopPluginById(pluginId: string): Promise<boolean> {
-    const wasLazy = this.activationController.has(pluginId);
-    this.activationController.unregister(pluginId);
-    this.recoveringPlugins.delete(pluginId);
     const loaded = this.plugins.get(pluginId);
-    if (!loaded) return wasLazy;
+    if (!loaded) return false;
     this.plugins.delete(pluginId);
     this.notifications.clearPlugin(pluginId);
     this.rejectPending(loaded, `Plugin stopped: ${pluginId}`);
@@ -655,34 +547,22 @@ export class PluginRuntime {
     clientBundleHash: string;
     requirements?: PluginRequirements;
   }> {
-    const entries: Array<{
-      id: string;
-      clientBundle: string;
-      clientBundleHash: string;
-      requirements?: PluginRequirements;
-    }> = [...this.plugins.values()].map(({ id, clientBundle, clientBundleHash, requirements }) => ({
-      id,
-      clientBundle,
-      clientBundleHash,
-      requirements,
-    }));
-    const activeIds = new Set(entries.map((entry) => entry.id));
-    for (const dormant of this.activationController.getCatalogEntries()) {
-      if (!activeIds.has(dormant.id)) entries.push(dormant);
-    }
-    return entries.sort((left, right) => left.id.localeCompare(right.id));
+    return [...this.plugins.values()]
+      .map(({ id, clientBundle, clientBundleHash, requirements }) => ({
+        id,
+        clientBundle,
+        clientBundleHash,
+        requirements,
+      }))
+      .sort((left, right) => left.id.localeCompare(right.id));
   }
 
   getProviderRegistrations(pluginId: string): readonly PluginProviderMetadata[] {
-    const active = this.plugins.get(pluginId);
-    if (active) return active.providers;
-    return this.activationController.getProviderStubs(pluginId);
+    return this.plugins.get(pluginId)?.providers ?? [];
   }
 
   getUsageSourceRegistrations(pluginId: string): readonly PluginUsageSourceMetadata[] {
-    const active = this.plugins.get(pluginId);
-    if (active) return active.usageSources;
-    return this.activationController.getUsageSourceStubs(pluginId);
+    return this.plugins.get(pluginId)?.usageSources ?? [];
   }
 
   getTunnelProviderRegistrations(pluginId: string): readonly PluginTunnelProviderMetadata[] {
@@ -743,9 +623,7 @@ export class PluginRuntime {
       loaded.tunnelExposures.delete(exposureId);
       state.resolveClosed();
       state.onClosed(error);
-      this.maybeScheduleIdleUnload(loaded);
     };
-    this.touchPluginActivity(loaded.id);
     loaded.tunnelExposures.set(exposureId, state);
     void send(loaded.child, {
       type: "tunnel.open",
@@ -783,42 +661,20 @@ export class PluginRuntime {
   }
 
   fetchUsage(pluginId: string, sourceId: string, input: unknown): Promise<unknown> {
-    if (!this.recoveringPlugins.has(pluginId)) {
-      const active = this.plugins.get(pluginId);
-      if (active) {
-        return this.request(active, {
-          type: "usage.fetch",
-          requestId: randomUUID(),
-          sourceId,
-          input,
-        });
-      }
-    }
-    return this.resolvePluginForUsage(pluginId, sourceId).then((loaded) =>
-      this.request(loaded, { type: "usage.fetch", requestId: randomUUID(), sourceId, input }),
-    );
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
+    return this.request(loaded, { type: "usage.fetch", requestId: randomUUID(), sourceId, input });
   }
 
   discoverUsage(pluginId: string, sourceId: string, scope: UsageScope): Promise<unknown> {
-    if (!this.recoveringPlugins.has(pluginId)) {
-      const active = this.plugins.get(pluginId);
-      if (active) {
-        return this.request(active, {
-          type: "usage.discover",
-          requestId: randomUUID(),
-          sourceId,
-          scope,
-        });
-      }
-    }
-    return this.resolvePluginForUsage(pluginId, sourceId).then((loaded) =>
-      this.request(loaded, {
-        type: "usage.discover",
-        requestId: randomUUID(),
-        sourceId,
-        scope,
-      }),
-    );
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
+    return this.request(loaded, {
+      type: "usage.discover",
+      requestId: randomUUID(),
+      sourceId,
+      scope,
+    });
   }
 
   async getProviderStatus(
@@ -826,7 +682,8 @@ export class PluginRuntime {
     providerId: string,
     request: ProviderStatusRequest,
   ): Promise<ProviderStatus> {
-    const loaded = await this.resolvePluginForProvider(pluginId, providerId);
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     return ProviderStatusSchema.parse(
       await this.request(loaded, {
         type: "provider.status",
@@ -842,7 +699,8 @@ export class PluginRuntime {
     providerId: string,
     context: ProviderInstallationContext,
   ): Promise<ProviderInspection> {
-    const loaded = await this.resolvePluginForProvider(pluginId, providerId);
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     return ProviderInspectionSchema.parse(
       await this.request(
         loaded,
@@ -862,7 +720,8 @@ export class PluginRuntime {
     providerId: string,
     context: ProviderUpdateCheckContext,
   ): Promise<ProviderUpdateCheck> {
-    const loaded = await this.resolvePluginForProvider(pluginId, providerId);
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     return ProviderUpdateCheckSchema.parse(
       await this.request(
         loaded,
@@ -882,7 +741,8 @@ export class PluginRuntime {
     providerId: string,
     context: ProviderUpdateContext,
   ): Promise<ProviderUpdateResult> {
-    const loaded = await this.resolvePluginForProvider(pluginId, providerId);
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     return ProviderUpdateResultSchema.parse(
       await this.request(
         loaded,
@@ -897,35 +757,16 @@ export class PluginRuntime {
     );
   }
 
-  connectProvider(
+  async connectProvider(
     pluginId: string,
     providerId: string,
     request: ProviderConnectRequest,
   ): Promise<ProviderConnection> {
-    if (!this.recoveringPlugins.has(pluginId)) {
-      const active = this.plugins.get(pluginId);
-      if (active) {
-        return this.connectActiveProvider(active, providerId, request);
-      }
-    }
-    return this.resolvePluginForProvider(pluginId, providerId).then((loaded) =>
-      this.connectActiveProvider(loaded, providerId, request),
-    );
-  }
-
-  private connectActiveProvider(
-    loaded: LoadedPlugin,
-    providerId: string,
-    request: ProviderConnectRequest,
-  ): Promise<ProviderConnection> {
-    const pluginId = loaded.id;
-    if (!loaded.child) return Promise.reject(new Error(`Plugin is not available: ${pluginId}`));
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded?.child) throw new Error(`Plugin is not available: ${pluginId}`);
     if (!loaded.providers.some((provider) => provider.id === providerId)) {
-      return Promise.reject(
-        new Error(`Plugin ${pluginId} does not contribute provider ${providerId}`),
-      );
+      throw new Error(`Plugin ${pluginId} does not contribute provider ${providerId}`);
     }
-    this.touchPluginActivity(loaded.id);
     const connectionId = randomUUID();
     let resolveConnected!: (connection: ProviderConnection) => void;
     let rejectConnected!: (error: Error) => void;
@@ -991,96 +832,20 @@ export class PluginRuntime {
     this.logTails.delete(pluginId);
   }
 
-  invoke(pluginId: string, method: string, input: unknown): Promise<unknown> {
-    if (!this.recoveringPlugins.has(pluginId)) {
-      const active = this.plugins.get(pluginId);
-      if (active) {
-        if (!active.methods.has(method)) {
-          return Promise.reject(new Error(`Plugin ${pluginId} does not contribute RPC ${method}`));
-        }
-        return this.request(active, { type: "invoke", requestId: randomUUID(), method, input });
-      }
-    }
-    return this.resolvePluginForRpc(pluginId, method).then((loaded) => {
-      if (!loaded.methods.has(method)) {
-        throw new Error(`Plugin ${pluginId} does not contribute RPC ${method}`);
-      }
-      return this.request(loaded, { type: "invoke", requestId: randomUUID(), method, input });
-    });
+  async invoke(pluginId: string, method: string, input: unknown): Promise<unknown> {
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
+    if (!loaded.methods.has(method))
+      throw new Error(`Plugin ${pluginId} does not contribute RPC ${method}`);
+    return this.request(loaded, { type: "invoke", requestId: randomUUID(), method, input });
   }
 
   /** Starts one subscriber's handler in the plugin process. */
   startSubscription(pluginId: string, method: string, input: unknown): PluginRuntimeSubscription {
     const loaded = this.plugins.get(pluginId);
-    if (loaded) {
-      return this.startActiveSubscription(loaded, method, input);
-    }
-    if (!this.activationController.matchesRpc(pluginId, method)) {
-      throw new Error(`Plugin is not available: ${pluginId}`);
-    }
-    const subscriptionId = randomUUID();
-    const subscription = new BufferedPluginSubscription();
-    let released = false;
-    let activeLoaded: LoadedPlugin | null = null;
-    const ready = (async () => {
-      await this.activateLazyPlugin(pluginId);
-      if (released) return;
-      const activated = this.plugins.get(pluginId);
-      if (!activated) throw new Error(`Plugin is not available: ${pluginId}`);
-      if (!activated.subscriptionMethods.has(method)) {
-        throw new Error(`Plugin ${pluginId} does not contribute subscription ${method}`);
-      }
-      activeLoaded = activated;
-      this.touchPluginActivity(activated.id);
-      activated.subscriptions.set(subscriptionId, subscription);
-      try {
-        await this.request(activated, {
-          type: "subscribe",
-          requestId: randomUUID(),
-          subscriptionId,
-          method,
-          input,
-        });
-      } catch (error) {
-        activated.subscriptions.delete(subscriptionId);
-        this.maybeScheduleIdleUnload(activated);
-        throw error;
-      }
-      if (released) {
-        if (activated.subscriptions.delete(subscriptionId) && activated.child?.connected) {
-          void send(activated.child, { type: "unsubscribe", subscriptionId }).catch(
-            () => undefined,
-          );
-        }
-        this.maybeScheduleIdleUnload(activated);
-      }
-    })();
-    return {
-      ready,
-      attach: (sink) => subscription.attach(sink),
-      release: () => {
-        released = true;
-        subscription.released();
-        if (!activeLoaded) return;
-        if (!activeLoaded.subscriptions.delete(subscriptionId)) return;
-        if (activeLoaded.child?.connected) {
-          void send(activeLoaded.child, { type: "unsubscribe", subscriptionId }).catch(
-            () => undefined,
-          );
-        }
-        this.maybeScheduleIdleUnload(activeLoaded);
-      },
-    };
-  }
-
-  private startActiveSubscription(
-    loaded: LoadedPlugin,
-    method: string,
-    input: unknown,
-  ): PluginRuntimeSubscription {
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     if (!loaded.subscriptionMethods.has(method))
-      throw new Error(`Plugin ${loaded.id} does not contribute subscription ${method}`);
-    this.touchPluginActivity(loaded.id);
+      throw new Error(`Plugin ${pluginId} does not contribute subscription ${method}`);
     const subscriptionId = randomUUID();
     const subscription = new BufferedPluginSubscription();
     loaded.subscriptions.set(subscriptionId, subscription);
@@ -1094,7 +859,6 @@ export class PluginRuntime {
       () => undefined,
       (error: unknown) => {
         loaded.subscriptions.delete(subscriptionId);
-        this.maybeScheduleIdleUnload(loaded);
         throw error;
       },
     );
@@ -1106,15 +870,12 @@ export class PluginRuntime {
         if (!loaded.subscriptions.delete(subscriptionId)) return;
         if (loaded.child?.connected)
           void send(loaded.child, { type: "unsubscribe", subscriptionId }).catch(() => undefined);
-        this.maybeScheduleIdleUnload(loaded);
       },
     };
   }
 
   emit<Name extends keyof PluginHookEvents>(name: Name, event: PluginHookEvents[Name]): void {
-    const activeIds = new Set<string>();
     for (const loaded of this.plugins.values()) {
-      activeIds.add(loaded.id);
       if (!loaded.hooks.includes(name)) {
         continue;
       }
@@ -1135,30 +896,6 @@ export class PluginRuntime {
       this.pendingEvents.add(request);
       void request.finally(() => this.pendingEvents.delete(request));
     }
-    for (const pluginId of this.activationController.getPluginsForHook(name)) {
-      if (activeIds.has(pluginId)) continue;
-      const request = (async () => {
-        try {
-          await this.activateLazyPlugin(pluginId);
-          const loaded = this.plugins.get(pluginId);
-          if (!loaded || !loaded.hooks.includes(name)) return;
-          await this.request(loaded, {
-            type: "hook",
-            requestId: randomUUID(),
-            name,
-            input: wireEvent(name, event),
-          });
-        } catch (error) {
-          this.appendLog(
-            pluginId,
-            "stderr",
-            `Lifecycle hook ${name} failed: ${describeError(error)}`,
-          );
-        }
-      })();
-      this.pendingEvents.add(request);
-      void request.finally(() => this.pendingEvents.delete(request));
-    }
   }
 
   async drainEvents(): Promise<void> {
@@ -1169,7 +906,6 @@ export class PluginRuntime {
     name: "worktree.create.after",
     payload: PluginHookPayload<"worktree.create.after">,
   ): Promise<void> {
-    await this.activatePluginsForHook(name);
     const plugins = [...this.plugins.values()].sort((left, right) =>
       left.id.localeCompare(right.id),
     );
@@ -1190,7 +926,6 @@ export class PluginRuntime {
     input: PluginWireBeforeRequests[Name],
   ): Promise<PluginWireBeforeRequests[Name]> {
     let request = validateBeforeRequest(name, input);
-    await this.activatePluginsForHook(name);
     const plugins = [...this.plugins.values()].sort((left, right) => {
       return left.id.localeCompare(right.id);
     });
@@ -1220,93 +955,6 @@ export class PluginRuntime {
       }
     }
     return request;
-  }
-
-  hasBeforeTurnFinishHooks(): boolean {
-    if (this.activationController.hasHook("agent.turn.finish.before")) return true;
-    for (const loaded of this.plugins.values()) {
-      if (loaded.hooks.includes("agent.turn.finish.before")) return true;
-    }
-    return false;
-  }
-
-  private async activateLazyPluginsForTurnFinish(
-    event: PluginTurnFinishEvent,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    if (!this.activationController.hasHook("agent.turn.finish.before")) return;
-    for (const pluginId of this.activationController.getPluginsForHook(
-      "agent.turn.finish.before",
-    )) {
-      if (this.plugins.has(pluginId)) continue;
-      signal?.throwIfAborted();
-      try {
-        await this.activateLazyPlugin(pluginId);
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        const message = describeError(error);
-        this.logger.warn(
-          { pluginId, agentId: event.agent.id, turnId: event.turnId, err: error },
-          "Lazy plugin activation for agent.turn.finish.before failed; failing open",
-        );
-        this.appendLog(
-          pluginId,
-          "stderr",
-          `Lifecycle hook agent.turn.finish.before failed: ${message}`,
-        );
-      }
-    }
-  }
-
-  async beforeTurnFinish(
-    input: PluginTurnFinishEvent,
-    options?: { signal?: AbortSignal },
-  ): Promise<PluginTurnFinishDecision> {
-    const event = validateTurnFinishEvent(input);
-    if (this.recoveringPlugins.size > 0) {
-      await Promise.all(this.recoveringPlugins.values());
-    }
-    await this.activateLazyPluginsForTurnFinish(event, options?.signal);
-    const plugins = [...this.plugins.values()].sort((left, right) => {
-      return left.id.localeCompare(right.id);
-    });
-    for (const loaded of plugins) {
-      if (!loaded.hooks.includes("agent.turn.finish.before")) {
-        continue;
-      }
-      options?.signal?.throwIfAborted();
-      try {
-        const output = await this.request(
-          loaded,
-          {
-            type: "hook",
-            requestId: randomUUID(),
-            name: "agent.turn.finish.before",
-            input: event,
-          },
-          { signal: options?.signal },
-        );
-        const decision = validateTurnFinishDecision(output);
-        if (decision.action !== "finish") {
-          return decision;
-        }
-      } catch (error) {
-        if (options?.signal?.aborted) {
-          throw error;
-        }
-        const message = describeError(error);
-        this.logger.warn(
-          { pluginId: loaded.id, agentId: event.agent.id, turnId: event.turnId, err: error },
-          "Plugin agent.turn.finish.before hook failed; failing open",
-        );
-        this.appendLog(
-          loaded.id,
-          "stderr",
-          `Lifecycle hook agent.turn.finish.before failed: ${message}`,
-        );
-      }
-    }
-    return { action: "finish" };
   }
 
   hasWorktreeManager(options?: {
@@ -1417,7 +1065,8 @@ export class PluginRuntime {
     providerId: string,
     options: ProviderCatalogOptions,
   ): Promise<string | undefined> {
-    const loaded = await this.resolvePluginForProvider(pluginId, providerId);
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
     const output = await this.request(loaded, {
       type: "provider.catalog_key",
       requestId: randomUUID(),
@@ -1497,13 +1146,7 @@ export class PluginRuntime {
     if (!child) throw new Error(`Plugin ${pluginId} has no server entry`);
     const requestId = message.requestId;
     signal?.throwIfAborted();
-    this.touchPluginActivity(pluginId);
-    const endInFlight =
-      loaded.executionTier === "shared" ? this.sharedHost?.beginInFlight(pluginId) : undefined;
-    const finishTracking = () => {
-      endInFlight?.();
-      this.maybeScheduleIdleUnload(loaded);
-    };
+    const endRequest = this.supervisor.beginRequest(pluginId);
     return new Promise((resolve, reject) => {
       const cancel = () => {
         clearTimeout(timeout);
@@ -1519,7 +1162,6 @@ export class PluginRuntime {
         if (message.type === "tunnel.status")
           void send(child, { type: "tunnel.status.cancel", requestId }).catch(() => {});
         signal?.removeEventListener("abort", cancel);
-        finishTracking();
         reject(signal?.reason ?? new Error("Plugin request canceled"));
       };
       const timeoutMs = options.timeoutMs ?? requestTimeoutMs(message);
@@ -1548,19 +1190,16 @@ export class PluginRuntime {
                 );
               if (message.type === "tunnel.status")
                 void send(child, { type: "tunnel.status.cancel", requestId }).catch(() => {});
-              finishTracking();
               reject(new Error(`Plugin RPC timed out: ${pluginId}.${message.type}`));
             }, timeoutMs);
       signal?.addEventListener("abort", cancel, { once: true });
       loaded.pending.set(requestId, {
         resolve: (value) => {
           signal?.removeEventListener("abort", cancel);
-          finishTracking();
           resolve(value);
         },
         reject: (error) => {
           signal?.removeEventListener("abort", cancel);
-          finishTracking();
           reject(error);
         },
         timeout,
@@ -1570,15 +1209,12 @@ export class PluginRuntime {
         clearTimeout(timeout);
         signal?.removeEventListener("abort", cancel);
         loaded.pending.delete(requestId);
-        finishTracking();
         reject(error);
       });
-    });
+    }).finally(endRequest);
   }
 
   async stopAll(): Promise<void> {
-    this.activationController.clear();
-    this.recoveringPlugins.clear();
     const loaded = [...this.plugins.values()];
     this.plugins.clear();
     this.notifications.clearAll();
@@ -1586,151 +1222,54 @@ export class PluginRuntime {
       this.rejectPending(plugin, `Plugin stopped: ${plugin.id}`);
     }
     await Promise.all(loaded.map((plugin) => this.stopPlugin(plugin)));
-    await this.sharedHost?.dispose();
-    await this.circuitBreaker.flush();
   }
 
   private async loadDirectoryPlugin(
     pluginId: string,
     configuredPath: string,
     canPublish: () => boolean,
-  ): Promise<
-    | { kind: "loaded"; loaded: LoadedPlugin }
-    | { kind: "lazy"; registration: LazyPluginRegistration }
-  > {
+  ): Promise<LoadedPlugin | null> {
     const directory = path.resolve(configuredPath);
-    const bundles = await compileDirectoryPlugin(directory, this.daemonVersion, undefined, {
-      cache: this.compileCache,
-    });
+    const bundles = await this.supervisor.compileDirectory(directory);
     const { manifest } = bundles;
     if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
     const serverBundle = bundles.serverBundle;
-    const clientBundle = bundles.clientBundle ?? "";
-    const clientBundleHash = bundles.clientBundleHash ?? hashClientBundle(clientBundle);
     if (!serverBundle) {
+      const clientBundle = bundles.clientBundle ?? "";
       return {
-        kind: "loaded",
-        loaded: {
-          id: pluginId,
-          instanceId: randomUUID(),
-          clientBundle,
-          clientBundleHash,
-          requirements: manifest.requirements,
-          methods: new Set(),
-          subscriptionMethods: new Set(),
-          subscriptions: new Map(),
-          hooks: [],
-          worktreeManager: null,
-          providers: [],
-          usageSources: [],
-          tunnelProviders: [],
-          child: null,
-          outputCapture: null,
-          pending: new Map(),
-          providerConnections: new Map(),
-          providerConnectionTombstones: new Set(),
-          tunnelExposures: new Map(),
-          sessionSocket: null,
-          sessionClosed: null,
-          executionTier: "client_only",
-          externalSpec: null,
-        },
+        id: pluginId,
+        instanceId: randomUUID(),
+        clientBundle,
+        clientBundleHash: hashClientBundle(clientBundle),
+        requirements: manifest.requirements,
+        methods: new Set(),
+        subscriptionMethods: new Set(),
+        subscriptions: new Map(),
+        hooks: [],
+        worktreeManager: null,
+        providers: [],
+        usageSources: [],
+        tunnelProviders: [],
+        child: null,
+        outputCapture: null,
+        pending: new Map(),
+        providerConnections: new Map(),
+        providerConnectionTombstones: new Set(),
+        tunnelExposures: new Map(),
+        sessionSocket: null,
+        sessionClosed: null,
       };
     }
-
-    const runtimeConfig = resolvePluginRuntimeConfig(manifest.runtime);
-    const externalSpec: ExternalLaunchSpec = {
-      directory,
-      manifest,
-      runtimeConfig,
-      clientBundle,
-      clientBundleHash,
-      serverBundle,
-      serverBytecode: bundles.serverBytecode,
-      hasNativeAddon: bundles.hasNativeAddon,
-      canPublish,
-    };
-
-    if (!runtimeConfig.activatesOnStartup) {
-      return {
-        kind: "lazy",
-        registration: {
-          pluginId,
-          ...externalSpec,
-        },
-      };
-    }
-
-    const loaded = await this.launchExternalPlugin(pluginId, externalSpec);
-    return { kind: "loaded", loaded };
-  }
-
-  private async launchExternalPlugin(
-    pluginId: string,
-    spec: ExternalLaunchSpec,
-  ): Promise<LoadedPlugin> {
-    await this.circuitBreaker.ensureLoaded();
-    const instanceId = randomUUID();
-    let child: PluginChild;
-    let executionTier: PluginExecutionTier;
-
-    if (this.useCustomChildSpawner || !this.sharedHost) {
-      child = this.spawnChild();
-      executionTier = "process";
-    } else {
-      const decision = resolveExecutionTier({
-        manifestIsolation: spec.runtimeConfig.isolation,
-        hasNativeAddon: spec.hasNativeAddon,
-        circuitBreakerDowngraded: this.circuitBreaker.isDowngraded(pluginId),
-      });
-      if (decision.tier === "shared") {
-        child = await this.sharedHost.openSlot({
-          pluginId,
-          slotId: instanceId,
-          serverBytecode: spec.serverBytecode,
-        });
-        executionTier = "shared";
-      } else {
-        this.logger.info(
-          { pluginId, tier: decision.tier, reason: decision.reason },
-          "Routing plugin to isolated Tier 2 process",
-        );
-        child = this.spawnChild();
-        executionTier = "process";
-      }
-    }
-
-    const endInFlight =
-      executionTier === "shared" ? this.sharedHost?.beginInFlight(pluginId) : undefined;
-    try {
-      return await this.launchPlugin({
-        pluginId,
-        instanceId,
-        pluginDirectory: spec.directory,
-        requirements: spec.manifest.requirements,
-        child,
-        bundle: spec.serverBundle,
-        clientBundle: spec.clientBundle,
-        clientBundleHash: spec.clientBundleHash,
-        executionTier,
-        externalSpec: spec,
-      });
-    } finally {
-      endInFlight?.();
-    }
+    return this.supervisor.startServerBundle({ pluginId, directory, bundles, canPublish });
   }
 
   private async launchPlugin(input: {
     pluginId: string;
-    instanceId?: string;
     pluginDirectory: string;
     requirements: PluginRequirements | undefined;
     child: PluginChild;
     bundle: string;
     clientBundle: string;
-    clientBundleHash: string | null;
-    executionTier: PluginExecutionTier;
-    externalSpec: ExternalLaunchSpec | null;
   }): Promise<LoadedPlugin> {
     const { pluginId, requirements, child, bundle, clientBundle } = input;
     const sessionHost = this.sessionHost;
@@ -1767,22 +1306,16 @@ export class PluginRuntime {
             reject(error);
           };
           child.on("message", (rawMessage) => {
-            const fastMessage = tryParseHotChildMessage(rawMessage);
-            let message: PluginProcessMessage;
-            if (fastMessage !== null) {
-              message = fastMessage;
-            } else {
-              const parsed = PluginProcessMessageSchema.safeParse(rawMessage);
-              if (!parsed.success) {
-                const error = new Error(
-                  `Plugin ${pluginId} sent an invalid message: ${parsed.error.message}`,
-                );
-                if (loaded) this.handleMalformedChildMessage(loaded, rawMessage, error);
-                else fail(error);
-                return;
-              }
-              message = parsed.data;
+            const parsed = parsePluginProcessMessage(rawMessage);
+            if (!parsed.success) {
+              const error = new Error(
+                `Plugin ${pluginId} sent an invalid message: ${parsed.error.message}`,
+              );
+              if (loaded) this.handleMalformedChildMessage(loaded, rawMessage, error);
+              else fail(error);
+              return;
             }
+            const message = parsed.data;
             if (message.type === "paseo_frame") {
               this.routePluginFrame({
                 session,
@@ -1833,9 +1366,9 @@ export class PluginRuntime {
     }
     loaded = {
       id: pluginId,
-      instanceId: input.instanceId ?? randomUUID(),
+      instanceId: randomUUID(),
       clientBundle,
-      clientBundleHash: input.clientBundleHash ?? hashClientBundle(clientBundle),
+      clientBundleHash: hashClientBundle(clientBundle),
       requirements,
       methods: new Set(ready.methods),
       subscriptionMethods: new Set(ready.subscriptions ?? []),
@@ -1853,12 +1386,10 @@ export class PluginRuntime {
       tunnelExposures: new Map(),
       sessionSocket: session.socket,
       sessionClosed: sessionAttachment.closed,
-      executionTier: input.executionTier,
-      externalSpec: input.externalSpec,
     };
     session.plugin = loaded;
     this.logger.info(
-      { pluginId, tier: input.executionTier, methods: ready.methods, providers: ready.providers },
+      { pluginId, methods: ready.methods, providers: ready.providers },
       "Loaded plugin",
     );
     return loaded;
@@ -1953,7 +1484,6 @@ export class PluginRuntime {
       const subscription = loaded.subscriptions.get(message.subscriptionId);
       loaded.subscriptions.delete(message.subscriptionId);
       subscription?.closed(message.error);
-      this.maybeScheduleIdleUnload(loaded);
       return;
     }
     if (message.type === "sessions.search") {
@@ -1991,7 +1521,6 @@ export class PluginRuntime {
         loaded.tunnelExposures.delete(message.exposureId);
         exposure.resolveClosed();
         exposure.onClosed(message.error);
-        this.maybeScheduleIdleUnload(loaded);
       }
       return true;
     }
@@ -2082,13 +1611,11 @@ export class PluginRuntime {
       loaded.providerConnections.delete(message.connectionId);
       if (message.error) {
         this.failRemoteProviderConnection(state, new Error(message.error));
-        this.maybeScheduleIdleUnload(loaded);
         return;
       }
       state.closed = true;
       this.rejectProviderSends(state, "Provider connection closed");
       state.resolveClosed();
-      this.maybeScheduleIdleUnload(loaded);
     }
   }
 
@@ -2163,7 +1690,6 @@ export class PluginRuntime {
     if (loaded.child?.connected) {
       void send(loaded.child, { type: "provider.close", connectionId }).catch(() => undefined);
     }
-    this.maybeScheduleIdleUnload(loaded);
   }
 
   private sendProviderInput(
@@ -2287,7 +1813,6 @@ export class PluginRuntime {
     if (loaded.child?.connected) {
       void send(loaded.child, { type: "provider.close", connectionId }).catch(() => undefined);
     }
-    this.maybeScheduleIdleUnload(loaded);
   }
 
   private trackAcceptedProviderInput(state: RemoteProviderConnection, input: ProviderInput): void {
@@ -2335,28 +1860,13 @@ export class PluginRuntime {
 
   private async handleChildClose(loaded: LoadedPlugin): Promise<void> {
     loaded.sessionSocket?.peerClosed();
-    const isRecoveringSharedCrash =
-      loaded.child !== null && this.recoveringChildren.has(loaded.child);
-    if (isRecoveringSharedCrash) {
-      this.cleanupClosedPluginResources(loaded, `Shared plugin host crashed: ${loaded.id}`);
-      await loaded.sessionClosed;
-      return;
-    }
-    const wasPublished = this.plugins.get(loaded.id) === loaded;
-    if (wasPublished) {
-      this.plugins.delete(loaded.id);
-      this.activationController.unregister(loaded.id);
-    }
-    this.notifications.clearPlugin(loaded.id);
-    this.cleanupClosedPluginResources(loaded, `Plugin process exited: ${loaded.id}`);
-    await loaded.sessionClosed;
-    if (wasPublished) this.notify(loaded.id, `Plugin process exited: ${loaded.id}`);
-  }
-
-  private cleanupClosedPluginResources(loaded: LoadedPlugin, reason: string): void {
-    this.rejectPending(loaded, reason);
+    const recovering = this.supervisor.isRecoveringChild(loaded.child);
+    const wasPublished = !recovering && this.plugins.get(loaded.id) === loaded;
+    if (wasPublished) { this.plugins.delete(loaded.id); this.supervisor.unregisterPlugin(loaded.id); }
+    if (!recovering) this.notifications.clearPlugin(loaded.id);
+    this.rejectPending(loaded, `Plugin process exited: ${loaded.id}`);
     for (const state of loaded.providerConnections.values()) {
-      this.failRemoteProviderConnection(state, new Error(reason));
+      this.failRemoteProviderConnection(state, new Error(`Plugin process exited: ${loaded.id}`));
     }
     loaded.providerConnections.clear();
     const exposures = [...loaded.tunnelExposures.values()];
@@ -2365,253 +1875,10 @@ export class PluginRuntime {
       if (exposure.closed) continue;
       exposure.closed = true;
       exposure.resolveClosed();
-      exposure.onClosed(reason);
+      exposure.onClosed(`Plugin process exited: ${loaded.id}`);
     }
-  }
-
-  private handleSharedHostCrash(event: SharedHostCrashEvent): void {
-    if (event.attribution.kind === "blamed") {
-      const { pluginId } = event.attribution;
-      const recorded = this.circuitBreaker.recordCrash(pluginId);
-      this.logger.warn(
-        {
-          pluginId,
-          crashCount: recorded.crashCount,
-          downgraded: recorded.downgraded,
-          code: event.code,
-          signal: event.signal,
-        },
-        "Attributed shared plugin host crash to plugin",
-      );
-      this.appendLog(
-        pluginId,
-        "stderr",
-        `[paseo] Plugin caused shared host crash (${recorded.crashCount}/3 within 10 minutes)`,
-      );
-      if (recorded.newlyDowngraded) {
-        this.logger.warn(
-          { pluginId },
-          "Plugin reached 3 attributed shared-host crashes in 10 minutes; downgrading to isolated Tier 2 process",
-        );
-        this.appendLog(
-          pluginId,
-          "stderr",
-          "[paseo] Plugin crashed the shared host 3 times in 10 minutes; downgrading to isolated process execution",
-        );
-      }
-    } else {
-      this.logger.warn(
-        {
-          attribution: event.attribution.kind,
-          suspects: event.attribution.suspects,
-          code: event.code,
-          signal: event.signal,
-        },
-        "Shared plugin host crashed without single-plugin attribution; skipping circuit-breaker strike",
-      );
-      const now = Date.now();
-      const cutoff = now - UNATTRIBUTED_CRASH_LOOP_WINDOW_MS;
-      while (
-        this.unattributedCrashTimestamps.length > 0 &&
-        this.unattributedCrashTimestamps[0]! < cutoff
-      ) {
-        this.unattributedCrashTimestamps.shift();
-      }
-      this.unattributedCrashTimestamps.push(now);
-      if (this.unattributedCrashTimestamps.length > MAX_UNATTRIBUTED_CRASHES_IN_WINDOW) {
-        this.logger.error(
-          { count: this.unattributedCrashTimestamps.length },
-          "Shared plugin host exceeded unattributed crash recovery limit; halting auto-recovery",
-        );
-        return;
-      }
-    }
-
-    const targets: LoadedPlugin[] = [];
-    for (const pluginId of event.affectedPluginIds) {
-      const loaded = this.plugins.get(pluginId);
-      if (!loaded || !loaded.child || !loaded.externalSpec) continue;
-      if (!loaded.externalSpec.canPublish()) continue;
-      this.recoveringChildren.add(loaded.child);
-      targets.push(loaded);
-    }
-    if (targets.length === 0) return;
-
-    const recovery = this.recoverCrashedSharedPlugins(targets, () => recovery);
-    for (const target of targets) {
-      this.recoveringPlugins.set(target.id, recovery);
-    }
-  }
-
-  private async recoverCrashedSharedPlugins(
-    targets: readonly LoadedPlugin[],
-    getSelf: () => Promise<void>,
-  ): Promise<void> {
-    try {
-      await Promise.all(
-        targets.map(async (oldLoaded) => {
-          const pluginId = oldLoaded.id;
-          const spec = oldLoaded.externalSpec;
-          if (!spec) return;
-          oldLoaded.sessionSocket?.peerClosed();
-          this.cleanupClosedPluginResources(oldLoaded, `Shared plugin host crashed: ${pluginId}`);
-          await oldLoaded.sessionClosed;
-          if (this.plugins.get(pluginId) !== oldLoaded || !spec.canPublish()) return;
-          try {
-            this.appendLog(pluginId, "stdout", "[paseo] Recovering plugin after shared host crash");
-            const replacement = await this.launchExternalPlugin(pluginId, spec);
-            if (this.plugins.get(pluginId) !== oldLoaded || !spec.canPublish()) {
-              await this.stopPlugin(replacement);
-              return;
-            }
-            this.plugins.set(pluginId, replacement);
-            this.appendLog(pluginId, "stdout", "[paseo] Plugin recovered");
-            this.maybeScheduleIdleUnload(replacement);
-          } catch (error) {
-            if (this.plugins.get(pluginId) === oldLoaded) {
-              this.plugins.delete(pluginId);
-              this.activationController.unregister(pluginId);
-              this.appendLog(
-                pluginId,
-                "stderr",
-                `[paseo] Plugin recovery failed: ${describeError(error)}`,
-              );
-              this.notify(pluginId, `Plugin recovery failed: ${describeError(error)}`);
-            }
-          }
-        }),
-      );
-    } finally {
-      const self = getSelf();
-      for (const target of targets) {
-        if (this.recoveringPlugins.get(target.id) === self) {
-          this.recoveringPlugins.delete(target.id);
-        }
-      }
-    }
-  }
-
-  private async waitForRecovery(pluginId: string): Promise<void> {
-    const recovery = this.recoveringPlugins.get(pluginId);
-    if (recovery) await recovery;
-  }
-
-  private async resolvePluginForRpc(pluginId: string, method: string): Promise<LoadedPlugin> {
-    await this.waitForRecovery(pluginId);
-    const active = this.plugins.get(pluginId);
-    if (active) return active;
-    if (this.activationController.matchesRpc(pluginId, method)) {
-      await this.activateLazyPlugin(pluginId);
-      const activated = this.plugins.get(pluginId);
-      if (activated) return activated;
-    }
-    throw new Error(`Plugin is not available: ${pluginId}`);
-  }
-
-  private async resolvePluginForProvider(
-    pluginId: string,
-    providerId: string,
-  ): Promise<LoadedPlugin> {
-    await this.waitForRecovery(pluginId);
-    const active = this.plugins.get(pluginId);
-    if (active) return active;
-    if (this.activationController.matchesProvider(pluginId, providerId)) {
-      await this.activateLazyPlugin(pluginId);
-      const activated = this.plugins.get(pluginId);
-      if (activated) return activated;
-    }
-    throw new Error(`Plugin is not available: ${pluginId}`);
-  }
-
-  private async resolvePluginForUsage(pluginId: string, sourceId: string): Promise<LoadedPlugin> {
-    await this.waitForRecovery(pluginId);
-    const active = this.plugins.get(pluginId);
-    if (active) return active;
-    if (this.activationController.matchesUsageSource(pluginId, sourceId)) {
-      await this.activateLazyPlugin(pluginId);
-      const activated = this.plugins.get(pluginId);
-      if (activated) return activated;
-    }
-    throw new Error(`Plugin is not available: ${pluginId}`);
-  }
-
-  private async activatePluginsForHook(hookName: PluginHookName): Promise<void> {
-    const candidates = this.activationController
-      .getPluginsForHook(hookName)
-      .filter((pluginId) => !this.plugins.has(pluginId));
-    if (candidates.length === 0) return;
-    await Promise.all(candidates.map((pluginId) => this.activateLazyPlugin(pluginId)));
-  }
-
-  private async activateLazyPlugin(pluginId: string): Promise<void> {
-    await this.waitForRecovery(pluginId);
-    if (this.plugins.has(pluginId)) return;
-    await this.activationController.activate(pluginId, async (registration) => {
-      if (!registration.canPublish() || !this.activationController.has(pluginId)) {
-        throw new Error(`Plugin is not available: ${pluginId}`);
-      }
-      this.appendLog(pluginId, "stdout", "[paseo] Activating lazy plugin");
-      const loaded = await this.launchExternalPlugin(pluginId, {
-        directory: registration.directory,
-        manifest: registration.manifest,
-        runtimeConfig: registration.runtimeConfig,
-        clientBundle: registration.clientBundle,
-        clientBundleHash: registration.clientBundleHash,
-        serverBundle: registration.serverBundle,
-        serverBytecode: registration.serverBytecode,
-        hasNativeAddon: registration.hasNativeAddon,
-        canPublish: registration.canPublish,
-      });
-      if (!registration.canPublish() || !this.activationController.has(pluginId)) {
-        await this.stopPlugin(loaded);
-        throw new Error(`Plugin start cancelled: ${pluginId}`);
-      }
-      this.plugins.set(pluginId, loaded);
-      this.appendLog(pluginId, "stdout", "[paseo] Plugin activated");
-      this.dependencies.onRegistrationsChanged?.(pluginId);
-    });
-    const active = this.plugins.get(pluginId);
-    if (active) {
-      this.maybeScheduleIdleUnload(active);
-    }
-  }
-
-  private touchPluginActivity(pluginId: string): void {
-    this.activationController.cancelIdleTimer(pluginId);
-  }
-
-  private isPluginBusy(loaded: LoadedPlugin): boolean {
-    return (
-      loaded.pending.size > 0 ||
-      loaded.subscriptions.size > 0 ||
-      loaded.providerConnections.size > 0 ||
-      loaded.tunnelExposures.size > 0 ||
-      this.sessionAttachments.hasAttachedPlugin(loaded.id)
-    );
-  }
-
-  private maybeScheduleIdleUnload(loaded: LoadedPlugin): void {
-    if (!this.activationController.has(loaded.id)) return;
-    this.activationController.scheduleIdleUnload({
-      pluginId: loaded.id,
-      isBusy: () => {
-        const current = this.plugins.get(loaded.id);
-        return current !== loaded || this.isPluginBusy(loaded);
-      },
-      onUnload: () => this.unloadIdlePlugin(loaded),
-    });
-  }
-
-  private async unloadIdlePlugin(loaded: LoadedPlugin): Promise<void> {
-    if (this.plugins.get(loaded.id) !== loaded) return;
-    if (this.isPluginBusy(loaded)) {
-      this.activationController.markActive(loaded.id);
-      return;
-    }
-    this.plugins.delete(loaded.id);
-    this.notifications.clearPlugin(loaded.id);
-    this.appendLog(loaded.id, "stdout", "[paseo] Unloading idle plugin");
-    await this.stopPlugin(loaded);
+    await loaded.sessionClosed;
+    if (wasPublished) this.notify(loaded.id, `Plugin process exited: ${loaded.id}`);
   }
 
   private async stopPlugin(loaded: LoadedPlugin): Promise<void> {
@@ -2698,27 +1965,6 @@ export class PluginRuntime {
   }
 }
 
-function tryParseHotChildMessage(raw: unknown): PluginProcessMessage | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  if (Object.keys(raw).length !== 3) return null;
-  const type: unknown = Reflect.get(raw, "type");
-  if (type === "result") {
-    const requestId: unknown = Reflect.get(raw, "requestId");
-    if (typeof requestId === "string" && requestId.length > 0 && "output" in raw) {
-      return { type: "result", requestId, output: Reflect.get(raw, "output") };
-    }
-    return null;
-  }
-  if (type === "subscription.event") {
-    const subscriptionId: unknown = Reflect.get(raw, "subscriptionId");
-    if (typeof subscriptionId === "string" && subscriptionId.length > 0 && "event" in raw) {
-      return { type: "subscription.event", subscriptionId, event: Reflect.get(raw, "event") };
-    }
-    return null;
-  }
-  return null;
-}
-
 function isSessionHelloFrame(input: { frame: string | Uint8Array; isBinary: boolean }): boolean {
   const { frame, isBinary } = input;
   if (isBinary || typeof frame !== "string") return false;
@@ -2741,4 +1987,48 @@ function wireEvent<Name extends keyof PluginHookEvents>(
   event: PluginHookEvents[Name],
 ): PluginHookEvents[Name] {
   return name === "agent.turn.after" ? { ...event, timeline: [] } : event;
+}
+
+export class PluginRuntime extends CorePluginRuntime {
+  getSharedHostInfo(): SharedHostInfo | null { return this.supervisor.getSharedHostInfo(); }
+  resetPluginCircuitBreaker(pluginId: string): boolean { return this.supervisor.resetCircuitBreaker(pluginId); }
+  isPluginCircuitBreakerDowngraded(pluginId: string): boolean { return this.supervisor.isCircuitBreakerDowngraded(pluginId); }
+  getPluginExecutionState(pluginId: string): PluginExecutionState { return this.supervisor.getExecutionState(pluginId); }
+  override startPlugin(id: string, configuredPath: string, canPublish: () => boolean = () => true) {
+    if (this.supervisor.hasRegisteredPlugin(id)) return Promise.reject(new Error(`Plugin is already running: ${id}`));
+    return super.startPlugin(id, configuredPath, canPublish);
+  }
+  override validatePlugin(configuredPath: string) { return this.supervisor.compileDirectory(path.resolve(configuredPath)).then(() => undefined); }
+  override async stopPluginById(id: string) { const lazy = this.supervisor.unregisterPlugin(id); return (await super.stopPluginById(id)) || lazy; }
+  override async stopAll() { this.supervisor.clearAllState(); await super.stopAll(); await this.supervisor.dispose(); }
+  override catalog() { return this.supervisor.mergeCatalog(super.catalog()); }
+  override getProviderRegistrations(id: string) { return this.supervisor.getProviderRegistrations(id, () => super.getProviderRegistrations(id)); }
+  override getUsageSourceRegistrations(id: string) { return this.supervisor.getUsageSourceRegistrations(id, () => super.getUsageSourceRegistrations(id)); }
+  private callWithPrep<T>(id: string, kind: "rpc" | "provider" | "usage", target: string, fn: () => Promise<T>): Promise<T> {
+    const prep = this.supervisor.prepareCall(id, kind, target);
+    return prep ? prep.then(fn) : fn();
+  }
+  override fetchUsage(id: string, sourceId: string, input: unknown) { return this.callWithPrep(id, "usage", sourceId, () => super.fetchUsage(id, sourceId, input)); }
+  override discoverUsage(id: string, sourceId: string, scope: UsageScope) { return this.callWithPrep(id, "usage", sourceId, () => super.discoverUsage(id, sourceId, scope)); }
+  override getProviderStatus(id: string, providerId: string, req: ProviderStatusRequest) { return this.callWithPrep(id, "provider", providerId, () => super.getProviderStatus(id, providerId, req)); }
+  override inspectProviderInstallation(id: string, providerId: string, ctx: ProviderInstallationContext) { return this.callWithPrep(id, "provider", providerId, () => super.inspectProviderInstallation(id, providerId, ctx)); }
+  override checkProviderUpdates(id: string, providerId: string, ctx: ProviderUpdateCheckContext) { return this.callWithPrep(id, "provider", providerId, () => super.checkProviderUpdates(id, providerId, ctx)); }
+  override updateProvider(id: string, providerId: string, ctx: ProviderUpdateContext) { return this.callWithPrep(id, "provider", providerId, () => super.updateProvider(id, providerId, ctx)); }
+  override connectProvider(id: string, providerId: string, req: ProviderConnectRequest) { return this.callWithPrep(id, "provider", providerId, () => super.connectProvider(id, providerId, req)); }
+  override getProviderCatalogCacheKey(id: string, providerId: string, opts: ProviderCatalogOptions) { return this.callWithPrep(id, "provider", providerId, () => super.getProviderCatalogCacheKey(id, providerId, opts)); }
+  override invoke(id: string, method: string, input: unknown) { return this.callWithPrep(id, "rpc", method, () => super.invoke(id, method, input)); }
+  override startSubscription(id: string, method: string, input: unknown) {
+    return this.supervisor.isActivePlugin(id) ? super.startSubscription(id, method, input) : this.supervisor.startLazySubscription(id, method, () => super.startSubscription(id, method, input));
+  }
+  override emit<Name extends keyof PluginHookEvents>(name: Name, event: PluginHookEvents[Name]) {
+    const activeIds = this.supervisor.activePluginIds();
+    super.emit(name, event);
+    this.supervisor.emitDormantHook(name, activeIds, wireEvent(name, event));
+  }
+  override async wait(name: "worktree.create.after", payload: PluginHookPayload<"worktree.create.after">) { await this.supervisor.ensureHookActivated(name); return super.wait(name, payload); }
+  override async before<Name extends PluginLifecycleBeforeName>(name: Name, input: PluginWireBeforeRequests[Name]) { await this.supervisor.ensureHookActivated(name); return super.before(name, input); }
+  hasBeforeTurnFinishHooks(): boolean { return this.supervisor.hasBeforeTurnFinishHooks(); }
+  beforeTurnFinish(input: PluginTurnFinishEvent, options?: { signal?: AbortSignal }): Promise<PluginTurnFinishDecision> {
+    return this.supervisor.runBeforeTurnFinish(validateTurnFinishEvent(input), validateTurnFinishDecision, options?.signal);
+  }
 }

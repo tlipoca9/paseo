@@ -4,35 +4,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
-import {
-  BinaryStreamMuxOpcode,
-  decodeMuxFrame,
-  decodeMuxTextPayload,
-  encodeMuxFrame,
-  MuxResetReason,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
 import { PluginFrameOpcode } from "@getpaseo/protocol/binary-frames/plugin";
 import {
   createLocalTransportManager,
+  LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON,
   type LocalTransportPort,
   type LocalTransportPortClientMessage,
   type LocalTransportPortServerMessage,
 } from "./local-transport";
 
-interface UdsTestServer {
+interface UdsEchoServer {
   readonly socketPath: string;
   readonly wss: WebSocketServer;
-  readonly openedChannels: Set<number>;
-  readonly closedChannels: Set<number>;
-  readonly resetChannels: Array<{ channelId: number; reasonCode: MuxResetReason }>;
-  readonly receivedCredits: Array<{ channelId: number; creditBytes: number }>;
-  sendOnChannel(input: {
-    channelId: number;
-    payloadKind: "text" | "binary";
-    payload: string | Uint8Array;
-    lowPriority?: boolean;
-  }): void;
-  close(): Promise<void>;
+  readonly clients: Set<WebSocket>;
+  close(options?: { removeDir?: boolean }): Promise<void>;
 }
 
 const cleanupStack: Array<() => Promise<void>> = [];
@@ -55,116 +40,33 @@ function rawToUint8Array(data: RawData): Uint8Array {
   return new Uint8Array(data);
 }
 
-async function startRealUdsMuxServer(existingSocketPath?: string): Promise<UdsTestServer> {
+async function startRealUdsEchoServer(existingSocketPath?: string): Promise<UdsEchoServer> {
   const isWindows = process.platform === "win32";
-  const dir = existingSocketPath || isWindows ? null : await mkdtemp("/tmp/pdmux-");
+  const dir = existingSocketPath || isWindows ? null : await mkdtemp("/tmp/puds-");
   const socketPath =
     existingSocketPath ??
-    (isWindows ? `\\\\.\\pipe\\paseo-dmux-${randomUUID()}` : path.join(dir!, "d.sock"));
+    (isWindows ? `\\\\.\\pipe\\paseo-uds-${randomUUID()}` : path.join(dir!, "d.sock"));
 
   const httpServer = http.createServer();
   const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
-  const openedChannels = new Set<number>();
-  const closedChannels = new Set<number>();
-  const resetChannels: Array<{ channelId: number; reasonCode: MuxResetReason }> = [];
-  const receivedCredits: Array<{ channelId: number; creditBytes: number }> = [];
-  let activePhysicalWs: WebSocket | null = null;
+  const clients = new Set<WebSocket>();
 
   wss.on("connection", (ws) => {
-    activePhysicalWs = ws;
-    let multiplexed = false;
-
+    clients.add(ws);
+    ws.on("close", () => {
+      clients.delete(ws);
+    });
     ws.on("message", (data, isBinary) => {
-      if (!multiplexed) {
-        const parsed = JSON.parse(String(data)) as {
-          type?: string;
-          capabilities?: Record<string, unknown>;
-        };
-        if (parsed.type === "hello" && parsed.capabilities?.multiplex === true) {
-          multiplexed = true;
-          openedChannels.add(1);
-          ws.send(
-            JSON.stringify({
-              type: "session",
-              message: {
-                type: "status",
-                payload: {
-                  status: "server_info",
-                  serverId: "srv_real_uds",
-                  features: { multiplex: true, encoding: "binary-v1" },
-                },
-              },
-            }),
-          );
-        }
-        return;
-      }
-
-      if (!isBinary) {
-        return;
-      }
-      const frame = decodeMuxFrame(rawToUint8Array(data));
-      switch (frame.opcode) {
-        case BinaryStreamMuxOpcode.MuxOpen:
-          openedChannels.add(frame.channelId);
-          return;
-        case BinaryStreamMuxOpcode.MuxClose:
-          openedChannels.delete(frame.channelId);
-          closedChannels.add(frame.channelId);
-          return;
-        case BinaryStreamMuxOpcode.MuxReset:
-          openedChannels.delete(frame.channelId);
-          resetChannels.push({ channelId: frame.channelId, reasonCode: frame.reasonCode });
-          return;
-        case BinaryStreamMuxOpcode.MuxCredit:
-          receivedCredits.push({ channelId: frame.channelId, creditBytes: frame.creditBytes });
-          return;
-        case BinaryStreamMuxOpcode.MuxEnvelope: {
-          if (frame.payloadKind === "text") {
-            const text = decodeMuxTextPayload(frame.payload);
-            const parsed = JSON.parse(text) as { type?: string };
-            if (parsed.type === "hello") {
-              ws.send(
-                encodeMuxFrame({
-                  opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-                  channelId: frame.channelId,
-                  payloadKind: "text",
-                  payload: JSON.stringify({
-                    type: "session",
-                    message: {
-                      type: "status",
-                      payload: {
-                        status: "server_info",
-                        serverId: "srv_real_uds",
-                        features: { multiplex: true, encoding: "binary-v1" },
-                      },
-                    },
-                  }),
-                }),
-              );
-            } else {
-              ws.send(
-                encodeMuxFrame({
-                  opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-                  channelId: frame.channelId,
-                  payloadKind: "text",
-                  payload: text,
-                }),
-              );
-            }
-          } else {
-            // Echo binary payloads verbatim across real UDS without base64.
-            ws.send(
-              encodeMuxFrame({
-                opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-                channelId: frame.channelId,
-                payloadKind: "binary",
-                payload: frame.payload,
-              }),
-            );
-          }
+      if (isBinary) {
+        ws.send(rawToUint8Array(data));
+      } else {
+        const text = String(data);
+        if (text.startsWith("flood:")) {
+          const size = Number.parseInt(text.slice("flood:".length), 10);
+          ws.send(new Uint8Array(size).fill(0x5a));
           return;
         }
+        ws.send(text);
       }
     });
   });
@@ -175,28 +77,11 @@ async function startRealUdsMuxServer(existingSocketPath?: string): Promise<UdsTe
   });
 
   let closed = false;
-  const server: UdsTestServer = {
+  const server: UdsEchoServer = {
     socketPath,
     wss,
-    openedChannels,
-    closedChannels,
-    resetChannels,
-    receivedCredits,
-    sendOnChannel(input) {
-      if (!activePhysicalWs || activePhysicalWs.readyState !== WebSocket.OPEN) {
-        throw new Error("No open physical UDS WebSocket");
-      }
-      activePhysicalWs.send(
-        encodeMuxFrame({
-          opcode: BinaryStreamMuxOpcode.MuxEnvelope,
-          channelId: input.channelId,
-          payloadKind: input.payloadKind,
-          lowPriority: input.lowPriority,
-          payload: input.payload,
-        }),
-      );
-    },
-    async close() {
+    clients,
+    async close(options?: { removeDir?: boolean }) {
       if (closed) {
         return;
       }
@@ -206,13 +91,20 @@ async function startRealUdsMuxServer(existingSocketPath?: string): Promise<UdsTe
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-      if (dir) {
+      if (dir && options?.removeDir !== false) {
         await rm(dir, { recursive: true, force: true });
       }
     },
   };
 
-  cleanupStack.push(() => server.close());
+  if (dir) {
+    cleanupStack.push(async () => {
+      await server.close({ removeDir: true });
+      await rm(dir, { recursive: true, force: true });
+    });
+  } else {
+    cleanupStack.push(() => server.close({ removeDir: false }));
+  }
   return server;
 }
 
@@ -228,10 +120,7 @@ function adaptNodeMessagePort(port: MessagePort): LocalTransportPort {
       closeListeners.add(listener);
     },
     send(message: LocalTransportPortServerMessage) {
-      if (message.kind === "message" && "binary" in message) {
-        port.postMessage(message, [message.binary]);
-        return;
-      }
+      // Mirrors Electron MessagePortMain.postMessage(message, []) (never transfer ArrayBuffer).
       port.postMessage(message, []);
     },
     start() {
@@ -257,9 +146,6 @@ function createRendererMessagePortClient(port: MessagePort) {
     received,
     hasOpen(sessionId: string): boolean {
       return received.some((msg) => msg.kind === "open" && msg.sessionId === sessionId);
-    },
-    openCount(): number {
-      return received.filter((msg) => msg.kind === "open").length;
     },
     hasBinaryMessage(sessionId: string): boolean {
       return received.some(
@@ -299,6 +185,7 @@ function createRendererMessagePortClient(port: MessagePort) {
 function createRealUdsLocalTransportManager(options?: {
   softLimitBytes?: number;
   hardLimitBytes?: number;
+  inboundStallTimeoutMs?: number;
 }) {
   const manager = createLocalTransportManager({
     resolveEndpoint: async (target) => {
@@ -319,6 +206,7 @@ function createRealUdsLocalTransportManager(options?: {
     },
     softLimitBytes: options?.softLimitBytes,
     hardLimitBytes: options?.hardLimitBytes,
+    inboundStallTimeoutMs: options?.inboundStallTimeoutMs,
   });
   cleanupStack.push(async () => {
     manager.closeAll();
@@ -327,8 +215,8 @@ function createRealUdsLocalTransportManager(options?: {
 }
 
 describe("Real UDS + MessageChannel LocalTransportManager integration", () => {
-  it("multiplexes 24 logical sessions across 2 real MessageChannel windows over 1 physical UDS socket with 0 base64", async () => {
-    const server = await startRealUdsMuxServer();
+  it("opens independent UDS sockets per session across 2 windows with zero base64, isolates reload cleanup, and reconnects after daemon restart", async () => {
+    const server = await startRealUdsEchoServer();
     const manager = createRealUdsLocalTransportManager();
 
     const win1Channel = new MessageChannel();
@@ -340,73 +228,65 @@ describe("Real UDS + MessageChannel LocalTransportManager integration", () => {
 
     const target = { transportType: "socket", transportPath: server.socketPath } as const;
 
-    for (let index = 1; index <= 24; index += 1) {
-      const client = index <= 12 ? win1 : win2;
-      client.send({ kind: "open", sessionId: `s-${index}`, target });
-    }
+    win1.send({ kind: "open", sessionId: "win1-s1", target });
+    win1.send({ kind: "open", sessionId: "win1-s2", target });
+    win2.send({ kind: "open", sessionId: "win2-s1", target });
 
-    // Bootstrap session 1 opens first and sends hello to negotiate mux.
-    await expect.poll(() => win1.hasOpen("s-1")).toBe(true);
-    win1.send({
-      kind: "send",
-      sessionId: "s-1",
-      text: JSON.stringify({
-        type: "hello",
-        clientId: "c-1",
-        clientType: "browser",
-        protocolVersion: 1,
-      }),
-    });
+    await expect.poll(() => win1.hasOpen("win1-s1")).toBe(true);
+    await expect.poll(() => win1.hasOpen("win1-s2")).toBe(true);
+    await expect.poll(() => win2.hasOpen("win2-s1")).toBe(true);
 
-    // All 24 sessions become open across 1 physical UDS WebSocket.
-    await expect.poll(() => win1.openCount()).toBe(12);
-    await expect.poll(() => win2.openCount()).toBe(12);
-    expect(server.wss.clients.size).toBe(1);
-    expect(server.openedChannels.size).toBe(24);
-    expect(manager.getStats().physicalLocalConnections).toBe(1);
+    expect(server.wss.clients.size).toBe(3);
+    expect(manager.getStats().physicalLocalConnections).toBe(3);
 
-    // Round-trip binary plugin frame (0x22) via transferable ArrayBuffer over MessageChannel + real UDS.
+    // Round-trip binary plugin frame (0x22) over MessageChannel + real UDS without base64.
     const pluginBytes = new Uint8Array([PluginFrameOpcode.Input, 2, 0x70, 0x32, 0x00, 0xfe, 0xed]);
-    const transferable = pluginBytes.buffer.slice(0);
-    win2.send({ kind: "send", sessionId: "s-24", binary: transferable }, [transferable]);
-    // Transfer detached the sender buffer (zero-copy transfer verified!).
-    expect(transferable.byteLength).toBe(0);
+    const copy = new Uint8Array(pluginBytes.byteLength);
+    copy.set(pluginBytes);
+    win2.send({ kind: "send", sessionId: "win2-s1", binary: copy.buffer }, [copy.buffer]);
 
-    await expect.poll(() => win2.hasBinaryMessage("s-24")).toBe(true);
+    await expect.poll(() => win2.hasBinaryMessage("win2-s1")).toBe(true);
     const echoed = win2.received.find(
-      (msg) => msg.kind === "message" && msg.sessionId === "s-24" && "binary" in msg,
+      (msg) => msg.kind === "message" && msg.sessionId === "win2-s1" && "binary" in msg,
     );
     if (!echoed || echoed.kind !== "message" || !("binary" in echoed)) {
       throw new Error("Expected binary echo on window 2");
     }
     expect(Array.from(new Uint8Array(echoed.binary))).toEqual(Array.from(pluginBytes));
-    // Window 1 never received window 2's session-24 traffic.
-    expect(win1.received.some((msg) => msg.sessionId === "s-24")).toBe(false);
+    expect(win1.received.some((msg) => msg.sessionId === "win2-s1")).toBe(false);
 
-    // Window 1 reload cleans up ONLY window 1's 12 channels without affecting window 2.
+    // Window 1 reload closes ONLY window 1's 2 UDS sockets without affecting window 2.
     manager.detachWindow(1, "window_reloaded");
-    await expect.poll(() => server.resetChannels.length).toBe(12);
-    expect(
-      server.resetChannels.every((entry) => entry.reasonCode === MuxResetReason.WindowReloaded),
-    ).toBe(true);
-    expect(server.wss.clients.size).toBe(1);
+    await expect.poll(() => server.wss.clients.size).toBe(1);
+    expect(manager.getStats().physicalLocalConnections).toBe(1);
 
-    // Close window 2's remaining 12 sessions -> refcount 0 closes the real physical UDS socket.
-    for (let index = 13; index <= 24; index += 1) {
-      win2.send({ kind: "close", sessionId: `s-${index}` });
-    }
-    await expect.poll(() => server.wss.clients.size).toBe(0);
+    win2.send({ kind: "send", sessionId: "win2-s1", text: "after-win1-reload" });
+    await expect.poll(() => win2.hasTextMessage("win2-s1", "after-win1-reload")).toBe(true);
+
+    // Simulate daemon restart on the same UDS socket path: old socket closes cleanly, new session reconnects.
+    const socketPath = server.socketPath;
+    await server.close({ removeDir: false });
+    await expect.poll(() => win2.hasClose("win2-s1")).toBe(true);
     expect(manager.getStats().physicalLocalConnections).toBe(0);
+
+    const restartedServer = await startRealUdsEchoServer(socketPath);
+    win2.send({ kind: "open", sessionId: "win2-s2", target });
+    await expect.poll(() => win2.hasOpen("win2-s2")).toBe(true);
+    expect(restartedServer.wss.clients.size).toBe(1);
+
+    win2.send({ kind: "send", sessionId: "win2-s2", text: "after-daemon-restart" });
+    await expect.poll(() => win2.hasTextMessage("win2-s2", "after-daemon-restart")).toBe(true);
 
     win1.close();
     win2.close();
   });
 
-  it("enforces per-channel soft/hard flow control and daemon restart broadcast over real UDS", async () => {
-    const server = await startRealUdsMuxServer();
+  it("pauses/resumes on ack and isolates hard-limit overrun on real UDS without affecting sibling window", async () => {
+    const server = await startRealUdsEchoServer();
     const manager = createRealUdsLocalTransportManager({
-      softLimitBytes: 4 * 1024,
-      hardLimitBytes: 16 * 1024,
+      softLimitBytes: 1_024,
+      hardLimitBytes: 4_096,
+      inboundStallTimeoutMs: 30_000,
     });
 
     const win1Channel = new MessageChannel();
@@ -415,56 +295,43 @@ describe("Real UDS + MessageChannel LocalTransportManager integration", () => {
     manager.attachWindowPort({ windowId: 2, port: adaptNodeMessagePort(win2Channel.port1) });
     const win1 = createRendererMessagePortClient(win1Channel.port2);
     const win2 = createRendererMessagePortClient(win2Channel.port2);
+
     const target = { transportType: "socket", transportPath: server.socketPath } as const;
+    win1.send({ kind: "open", sessionId: "slow-uds", target });
+    win2.send({ kind: "open", sessionId: "fast-uds", target });
 
-    win1.send({ kind: "open", sessionId: "slow", target });
-    win2.send({ kind: "open", sessionId: "healthy", target });
-    await expect.poll(() => win1.hasOpen("slow")).toBe(true);
-    win1.send({
-      kind: "send",
-      sessionId: "slow",
-      text: JSON.stringify({
-        type: "hello",
-        clientId: "slow-c",
-        clientType: "browser",
-        protocolVersion: 1,
-      }),
+    await expect.poll(() => win1.hasOpen("slow-uds")).toBe(true);
+    await expect.poll(() => win2.hasOpen("fast-uds")).toBe(true);
+
+    // 1. Trigger soft limit (1,536 >= 1,024), ack bytes, and confirm session stays healthy.
+    const softBurst = new Uint8Array(1_536).fill(0x41);
+    win1.send({ kind: "send", sessionId: "slow-uds", binary: softBurst.buffer }, [
+      softBurst.buffer,
+    ]);
+    await expect.poll(() => win1.hasBinaryMessage("slow-uds")).toBe(true);
+    win1.send({ kind: "ack", sessionId: "slow-uds", bytes: 1_536 });
+    win1.send({ kind: "send", sessionId: "slow-uds", text: "after-ack" });
+    await expect.poll(() => win1.hasTextMessage("slow-uds", "after-ack")).toBe(true);
+
+    // 2. Ask server to push a 5,120 B binary frame (> 4,096 B inbound hard limit) to slow-uds ->
+    // closes ONLY slow-uds with 1008 inbound backpressure before delivery.
+    win1.send({ kind: "send", sessionId: "slow-uds", text: "flood:5120" });
+
+    await expect.poll(() => win1.hasClose("slow-uds", 1008)).toBe(true);
+    const closeMsg = win1.received.find(
+      (msg) => msg.kind === "close" && msg.sessionId === "slow-uds",
+    );
+    expect(closeMsg).toEqual({
+      kind: "close",
+      sessionId: "slow-uds",
+      code: 1008,
+      reason: LOCAL_TRANSPORT_INBOUND_BACKPRESSURE_REASON,
     });
-    await expect.poll(() => win2.hasOpen("healthy")).toBe(true);
 
-    // Push 20 KiB (> 16 KiB hard limit) of low-priority stream frames on slow channel 1 without credit.
-    for (let index = 0; index < 5; index += 1) {
-      const chunk = new Uint8Array(4 * 1024);
-      chunk[0] = BinaryStreamMuxOpcode.AgentStream;
-      server.sendOnChannel({
-        channelId: 1,
-        payloadKind: "binary",
-        lowPriority: true,
-        payload: chunk,
-      });
-    }
-
-    // Slow channel 1 is reset with 1009 + MuxReset(BackpressureLimitExceeded), while healthy channel 2 keeps working.
-    await expect.poll(() => win1.hasClose("slow", 1009)).toBe(true);
-    const hasBackpressureReset = () =>
-      server.resetChannels.some(
-        (entry) =>
-          entry.channelId === 1 && entry.reasonCode === MuxResetReason.BackpressureLimitExceeded,
-      );
-    await expect.poll(hasBackpressureReset).toBe(true);
-
-    // Healthy channel 2 still communicates cleanly over the same real physical UDS socket.
-    server.sendOnChannel({
-      channelId: 2,
-      payloadKind: "text",
-      payload: '{"healthy":true}',
-    });
-    await expect.poll(() => win2.hasTextMessage("healthy", '{"healthy":true}')).toBe(true);
-    expect(server.wss.clients.size).toBe(1);
-
-    // Real server shutdown broadcasts close to remaining healthy channel 2.
-    await server.close();
-    await expect.poll(() => win2.hasClose("healthy")).toBe(true);
+    // Healthy window 2 session remains open and responsive over its independent UDS socket.
+    win2.send({ kind: "send", sessionId: "fast-uds", text: "still-responsive" });
+    await expect.poll(() => win2.hasTextMessage("fast-uds", "still-responsive")).toBe(true);
+    await expect.poll(() => server.wss.clients.size).toBe(1);
 
     win1.close();
     win2.close();

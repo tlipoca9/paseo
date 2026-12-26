@@ -5,7 +5,7 @@ export const BINARY_STREAM_ENCODING_V1 = "binary-v1";
 export const JSON_STREAM_ENCODING = "json";
 
 export type StreamDataEncoding = typeof JSON_STREAM_ENCODING | typeof BINARY_STREAM_ENCODING_V1;
-export type LocalTransportMode = "direct" | "multiplex";
+export type LocalTransportMode = "direct";
 export type ProtocolCodecMode = "lean" | "strict";
 export type ConnectionTrustKind = "local" | "relay" | "ssh" | "remote";
 
@@ -96,20 +96,11 @@ export function negotiateServerStreamEncoding(
     : JSON_STREAM_ENCODING;
 }
 
-export function negotiateServerMultiplex(
-  clientCapabilities: Readonly<Record<string, unknown>> | null | undefined,
-  serverSupportsMultiplex: boolean,
-): boolean {
-  return serverSupportsMultiplex && clientCapabilities?.[CLIENT_CAPS.multiplex] === true;
-}
-
 export function negotiateTransportCapabilities(
   input: TransportNegotiationInput,
 ): NegotiatedCapabilities {
-  const multiplex =
-    input.clientCapabilities?.[CLIENT_CAPS.multiplex] === true &&
-    input.serverFeatures?.multiplex === true;
-  const transportMode: LocalTransportMode = multiplex ? "multiplex" : "direct";
+  const multiplex = false;
+  const transportMode: LocalTransportMode = "direct";
 
   const clientWantsBinaryV1 =
     input.clientCapabilities?.[CLIENT_CAPS.encoding] === BINARY_STREAM_ENCODING_V1;

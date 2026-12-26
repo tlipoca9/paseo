@@ -1,8 +1,8 @@
 import { bench, describe } from "vitest";
 import {
-  BinaryStreamMuxOpcode,
+  BinaryStreamOpcode,
   encodeBinaryStreamFrame,
-} from "@getpaseo/protocol/binary-frames/stream-mux";
+} from "@getpaseo/protocol/binary-frames/binary-stream";
 import type { StreamItem, ToolCallItem } from "@/types/stream";
 import {
   prepareToolCallHistory,
@@ -12,7 +12,7 @@ import { findMountedWindowStart, getMountedRecentStreamItems } from "./history-w
 import { layoutStream } from "./layout";
 import { buildAgentStreamRenderModel } from "./model";
 import { resolveStreamRenderStrategy } from "./strategy-resolver";
-import { createStreamWorkerPipeline } from "./worker/stream-worker-core";
+import { createStreamWorkerPipeline } from "./worker/stream-worker-pipeline";
 
 // One coalesced delta replaces the stream head. This is the pure work AgentStreamView
 // does per delta on a long timeline, without React:
@@ -131,7 +131,7 @@ function buildBinaryStreamFrames(frames: number, tokensPerFrame: number): Uint8A
       const text = t === tokensPerFrame - 1 && frame % 4 === 3 ? "token.\n\n" : "token ";
       batch.push(
         encodeBinaryStreamFrame({
-          opcode: BinaryStreamMuxOpcode.AgentStream,
+          opcode: BinaryStreamOpcode.AgentStream,
           channelId: 1,
           seq,
           message: {

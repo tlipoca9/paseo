@@ -56,7 +56,10 @@ interface HostProcessState {
   child: ChildProcess;
   channel: SharedHostFrameChannel;
   info: SharedHostInfo;
+  slots: Map<string, SharedPluginChild>;
+  inFlightCounts: Map<string, number>;
   shuttingDown: boolean;
+  closed: boolean;
   exited: Promise<void>;
 }
 
@@ -166,12 +169,12 @@ class SharedPluginChild extends EventEmitter implements PluginChild {
         slotId: this.slotId,
       });
     } else {
-      this.host.finalizeSlotClose(this.slotId, null, "SIGTERM");
+      this.host.finalizeSlotClose(this.hostState, this.slotId, null, "SIGTERM");
       return;
     }
     if (!this.terminateTimer) {
       this.terminateTimer = setTimeout(() => {
-        this.host.finalizeSlotClose(this.slotId, null, "SIGTERM");
+        this.host.finalizeSlotClose(this.hostState, this.slotId, null, "SIGTERM");
       }, TERMINATE_FALLBACK_MS);
       this.terminateTimer.unref();
     }
@@ -186,8 +189,6 @@ export class SharedPluginHost {
   private cachedLaunchSpec: Promise<SharedHostLaunchSpec> | null = null;
   private hostState: HostProcessState | null = null;
   private startingHost: Promise<HostProcessState> | null = null;
-  private readonly slots = new Map<string, SharedPluginChild>();
-  private readonly inFlightCounts = new Map<string, number>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: SharedPluginHostOptions) {
@@ -202,18 +203,25 @@ export class SharedPluginHost {
   }
 
   activeSlotCount(): number {
-    return this.slots.size;
+    return this.hostState?.slots.size ?? 0;
   }
 
   beginInFlight(pluginId: string): () => void {
-    this.inFlightCounts.set(pluginId, (this.inFlightCounts.get(pluginId) ?? 0) + 1);
+    const targetState = this.hostState;
+    if (!targetState || targetState.closed) {
+      return () => undefined;
+    }
+    targetState.inFlightCounts.set(
+      pluginId,
+      (targetState.inFlightCounts.get(pluginId) ?? 0) + 1,
+    );
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const count = (this.inFlightCounts.get(pluginId) ?? 1) - 1;
-      if (count <= 0) this.inFlightCounts.delete(pluginId);
-      else this.inFlightCounts.set(pluginId, count);
+      const count = (targetState.inFlightCounts.get(pluginId) ?? 1) - 1;
+      if (count <= 0) targetState.inFlightCounts.delete(pluginId);
+      else targetState.inFlightCounts.set(pluginId, count);
     };
   }
 
@@ -227,7 +235,7 @@ export class SharedPluginHost {
       slotId: input.slotId,
       serverBytecode: input.serverBytecode ?? null,
     });
-    this.slots.set(input.slotId, child);
+    state.slots.set(input.slotId, child);
     return child;
   }
 
@@ -236,20 +244,25 @@ export class SharedPluginHost {
     message: SharedHostRequest,
     callback?: (error: Error | null) => void,
   ): boolean {
-    if (this.hostState !== targetState || !targetState.channel.isConnected()) {
+    if (this.hostState !== targetState || targetState.closed || !targetState.channel.isConnected()) {
       callback?.(new Error("Shared plugin host is disconnected"));
       return false;
     }
     return targetState.channel.send(message, callback);
   }
 
-  finalizeSlotClose(slotId: string, code: number | null, signal: NodeJS.Signals | null): void {
-    const slot = this.slots.get(slotId);
+  finalizeSlotClose(
+    targetState: HostProcessState,
+    slotId: string,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): void {
+    const slot = targetState.slots.get(slotId);
     if (!slot) return;
-    this.slots.delete(slotId);
+    targetState.slots.delete(slotId);
     slot.finishClose(code, signal);
-    if (this.slots.size === 0) {
-      this.scheduleIdleShutdown();
+    if (this.hostState === targetState && targetState.slots.size === 0) {
+      this.scheduleIdleShutdown(targetState);
     }
   }
 
@@ -265,7 +278,12 @@ export class SharedPluginHost {
   }
 
   private async ensureHostStarted(): Promise<HostProcessState> {
-    if (this.hostState && !this.hostState.shuttingDown && this.hostState.channel.isConnected()) {
+    if (
+      this.hostState &&
+      !this.hostState.shuttingDown &&
+      !this.hostState.closed &&
+      this.hostState.channel.isConnected()
+    ) {
       return this.hostState;
     }
     if (this.startingHost) return this.startingHost;
@@ -315,6 +333,25 @@ export class SharedPluginHost {
 
     let attachedState: HostProcessState | null = null;
     let onReadyMessage: ((raw: unknown) => void) | null = null;
+    let failPendingReady: ((error: Error) => void) | null = null;
+
+    const handleChannelFailure = (error: Error | null): void => {
+      if (failPendingReady) {
+        if (!child.killed) child.kill("SIGKILL");
+        failPendingReady(error ?? new Error("Shared plugin host channel closed before ready"));
+        return;
+      }
+      if (!attachedState || attachedState.shuttingDown || attachedState.closed) return;
+      if (error) {
+        this.logger.warn({ pid: child.pid, err: error }, "Shared plugin host channel error");
+      } else {
+        this.logger.warn({ pid: child.pid }, "Shared plugin host channel closed unexpectedly");
+      }
+      if (!attachedState.child.killed) attachedState.child.kill("SIGKILL");
+      const code = attachedState.child.exitCode;
+      const signal = attachedState.child.signalCode ?? "SIGKILL";
+      this.handleHostClose(attachedState, code, signal);
+    };
 
     const channel = new SharedHostFrameChannel({
       readable: frameReadable,
@@ -329,75 +366,84 @@ export class SharedPluginHost {
         }
       },
       onError: (error) => {
-        this.logger.warn({ pid: child.pid, err: error }, "Shared plugin host channel error");
+        handleChannelFailure(error);
+      },
+      onClose: () => {
+        handleChannelFailure(null);
       },
     });
 
-    const readyInfo = await new Promise<SharedHostInfo>((resolve, reject) => {
+    const state = await new Promise<HostProcessState>((resolve, reject) => {
       let settled = false;
-      const timeout = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        onReadyMessage = null;
-        channel.close();
-        child.kill("SIGKILL");
-        reject(new Error("Shared plugin host failed to become ready"));
-      }, HOST_READY_TIMEOUT_MS);
-
       const fail = (error: Error): void => {
         if (settled) return;
         settled = true;
         onReadyMessage = null;
+        failPendingReady = null;
         clearTimeout(timeout);
         channel.close();
+        if (!child.killed) child.kill("SIGKILL");
         reject(error);
       };
+      failPendingReady = fail;
+
+      const timeout = setTimeout(() => {
+        fail(new Error("Shared plugin host failed to become ready"));
+      }, HOST_READY_TIMEOUT_MS);
 
       onReadyMessage = (raw: unknown): void => {
         if (!isSharedHostMessage(raw) || raw.type !== "host.ready") return;
         if (settled) return;
         settled = true;
         onReadyMessage = null;
+        failPendingReady = null;
         clearTimeout(timeout);
-        resolve({
-          pid: raw.pid,
-          runtimeKind: raw.runtimeKind,
-          nodeVersion: raw.nodeVersion,
-          runtimeAbiVersion: raw.runtimeAbiVersion,
-        });
+        const readyState: HostProcessState = {
+          child,
+          channel,
+          info: {
+            pid: raw.pid,
+            runtimeKind: raw.runtimeKind,
+            nodeVersion: raw.nodeVersion,
+            runtimeAbiVersion: raw.runtimeAbiVersion,
+          },
+          slots: new Map(),
+          inFlightCounts: new Map(),
+          shuttingDown: false,
+          closed: false,
+          exited,
+        };
+        attachedState = readyState;
+        this.hostState = readyState;
+        resolve(readyState);
       };
 
-      child.once("error", (error) => fail(error));
+      child.once("error", (error) => {
+        if (attachedState) {
+          this.handleHostClose(attachedState, null, "SIGKILL");
+        } else {
+          fail(error);
+        }
+      });
       child.once("close", (code, signal) => {
         resolveExited();
-        fail(
-          new Error(
-            `Shared plugin host exited before ready (code=${String(code)}, signal=${String(signal)})`,
-          ),
-        );
+        if (attachedState) {
+          this.handleHostClose(attachedState, code, signal);
+        } else {
+          fail(
+            new Error(
+              `Shared plugin host exited before ready (code=${String(code)}, signal=${String(signal)})`,
+            ),
+          );
+        }
       });
-    });
-
-    const state: HostProcessState = {
-      child,
-      channel,
-      info: readyInfo,
-      shuttingDown: false,
-      exited,
-    };
-    attachedState = state;
-    this.hostState = state;
-
-    child.once("close", (code, signal) => {
-      resolveExited();
-      this.handleHostClose(state, code, signal);
     });
 
     this.logger.info(
       {
-        pid: readyInfo.pid,
-        runtimeKind: readyInfo.runtimeKind,
-        nodeVersion: readyInfo.nodeVersion,
+        pid: state.info.pid,
+        runtimeKind: state.info.runtimeKind,
+        nodeVersion: state.info.nodeVersion,
       },
       "Started shared plugin host",
     );
@@ -405,23 +451,23 @@ export class SharedPluginHost {
   }
 
   private handleHostMessage(state: HostProcessState, raw: unknown): void {
-    if (this.hostState !== state) return;
+    if (this.hostState !== state || state.closed) return;
     if (!isSharedHostMessage(raw)) return;
-    this.dispatchHostMessage(raw);
+    this.dispatchHostMessage(state, raw);
   }
 
-  private dispatchHostMessage(message: SharedHostMessage): void {
+  private dispatchHostMessage(state: HostProcessState, message: SharedHostMessage): void {
     if (message.type === "host.ready") return;
     if (message.type === "compartment.message") {
-      this.slots.get(message.slotId)?.deliverMessage(message.payload);
+      state.slots.get(message.slotId)?.deliverMessage(message.payload);
       return;
     }
     if (message.type === "compartment.log") {
-      this.slots.get(message.slotId)?.deliverLog(message.stream, message.chunk);
+      state.slots.get(message.slotId)?.deliverLog(message.stream, message.chunk);
       return;
     }
     if (message.type === "compartment.closed") {
-      this.finalizeSlotClose(message.slotId, message.code, message.signal);
+      this.finalizeSlotClose(state, message.slotId, message.code, message.signal);
     }
   }
 
@@ -430,16 +476,19 @@ export class SharedPluginHost {
     code: number | null,
     signal: NodeJS.Signals | null,
   ): void {
+    if (state.closed) return;
+    state.closed = true;
     state.channel.close();
     if (this.hostState === state) {
       this.hostState = null;
+      this.clearIdleTimer();
     }
-    this.clearIdleTimer();
 
-    const affectedSlots = [...this.slots.values()];
-    this.slots.clear();
+    const affectedSlots = [...state.slots.values()];
+    state.slots.clear();
     const affectedPluginIds = [...new Set(affectedSlots.map((slot) => slot.pluginId))];
-    const inFlightPluginIds = [...this.inFlightCounts.keys()];
+    const inFlightPluginIds = [...state.inFlightCounts.keys()];
+    state.inFlightCounts.clear();
     const wasCrash = !state.shuttingDown && affectedSlots.length > 0;
 
     if (wasCrash) {
@@ -467,13 +516,14 @@ export class SharedPluginHost {
     }
   }
 
-  private scheduleIdleShutdown(): void {
+  private scheduleIdleShutdown(state: HostProcessState): void {
     this.clearIdleTimer();
-    const state = this.hostState;
-    if (!state || state.shuttingDown || this.slots.size > 0) return;
+    if (this.hostState !== state || state.shuttingDown || state.closed || state.slots.size > 0) {
+      return;
+    }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (this.slots.size > 0 || this.hostState !== state) return;
+      if (this.hostState !== state || state.slots.size > 0 || state.closed) return;
       void this.shutdownHostState(state);
     }, this.idleGraceMs);
     this.idleTimer.unref();
@@ -491,23 +541,24 @@ export class SharedPluginHost {
       return;
     }
     state.shuttingDown = true;
-    this.clearIdleTimer();
     if (this.hostState === state) {
       this.hostState = null;
+      this.clearIdleTimer();
     }
-    const openSlots = [...this.slots.values()];
-    this.slots.clear();
+    const openSlots = [...state.slots.values()];
+    state.slots.clear();
+    state.inFlightCounts.clear();
     if (state.channel.isConnected()) {
       state.channel.send({ type: "host.shutdown" } satisfies SharedHostRequest, () => undefined);
     }
-    let killTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    const killTimer = setTimeout(() => {
       if (!state.child.killed) state.child.kill("SIGKILL");
     }, HOST_SHUTDOWN_FORCE_MS);
     killTimer.unref();
     try {
       await state.exited;
     } finally {
-      if (killTimer) clearTimeout(killTimer);
+      clearTimeout(killTimer);
       state.channel.close();
     }
     for (const slot of openSlots) {
