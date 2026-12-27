@@ -19,7 +19,10 @@ import type { AgentSnapshotPayload, WorkspaceDescriptorPayload } from "./message
 import { WorkspaceDirectory } from "./workspace-directory.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
-import type { ProviderSubagentWorkspaceActivity } from "./workspace-directory.js";
+import type {
+  ProviderSubagentWorkspaceActivity,
+  WorkspaceActivityTimestampEntry,
+} from "./workspace-directory.js";
 
 const NOW = "2026-03-01T12:00:00.000Z";
 
@@ -79,6 +82,10 @@ class WorkspaceStatus {
     workspaceId?: string;
     activity: TerminalActivity | null;
   }> = [];
+  private readonly workspaceActivityTimestamps = new Map<
+    string,
+    WorkspaceActivityTimestampEntry[]
+  >();
   private readonly directory = new WorkspaceDirectory({
     getArchivingAt: () => null,
     logger: createTestLogger(),
@@ -100,6 +107,8 @@ class WorkspaceStatus {
     },
     listProviderSubagentActivity: async () => this.providerSubagents,
     listTerminalActivityContributions: async () => this.terminals,
+    getWorkspaceActivityTimestamps: (workspaceId) =>
+      this.workspaceActivityTimestamps.get(workspaceId) ?? [],
     isProviderVisibleToClient: () => true,
     resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
     buildWorkspaceDescriptor: async ({ workspace }) => ({
@@ -159,6 +168,15 @@ class WorkspaceStatus {
 
   hasProviderSubagent(input: ProviderSubagentWorkspaceActivity): void {
     this.providerSubagents.push(input);
+  }
+
+  hasActivityTimestamp(
+    entry: WorkspaceActivityTimestampEntry,
+    workspaceId: string = this.workspace.workspaceId,
+  ): void {
+    const entries = this.workspaceActivityTimestamps.get(workspaceId) ?? [];
+    entries.push(entry);
+    this.workspaceActivityTimestamps.set(workspaceId, entries);
   }
 
   hasWorktreeWorkspace(): void {
@@ -271,12 +289,14 @@ class WorkspaceStatus {
 interface AgentState {
   id: string;
   status: AgentSnapshotPayload["status"];
+  updatedAt?: string;
   lastUserMessageAt?: string | null;
   archivedAt?: string | null;
   pendingPermissionCount?: number;
   requiresAttention?: boolean;
   attentionReason?: AgentSnapshotPayload["attentionReason"];
   backgroundWork?: AgentSnapshotPayload["backgroundWork"];
+  activity?: AgentSnapshotPayload["activity"];
   background?: boolean;
 }
 
@@ -294,10 +314,11 @@ function createAgent(
     thinkingOptionId: null,
     effectiveThinkingOptionId: null,
     createdAt: NOW,
-    updatedAt: NOW,
+    updatedAt: input.updatedAt ?? NOW,
     lastUserMessageAt: input.lastUserMessageAt ?? null,
     status: input.status,
     backgroundWork: input.backgroundWork,
+    ...(input.activity !== undefined ? { activity: input.activity } : {}),
     capabilities: {
       supportsStreaming: true,
       supportsSessionPersistence: true,
@@ -626,6 +647,227 @@ describe("WorkspaceDirectory", () => {
     expect(descriptor.status).toBe("running");
     // terminal timestamp (2027) is newer than agent updatedAt (NOW = 2026-03-01)
     expect(descriptor.statusEnteredAt).toBe("2027-01-01T00:00:00.000Z");
+  });
+
+  test("root agent activity.delegated.needsInput elevates workspace to needs_input over running and failed", async () => {
+    const overRunning = new WorkspaceStatus();
+    overRunning.hasRootAgent({
+      id: "root-running",
+      status: "running",
+      activity: {
+        delegated: { running: 1, needsInput: 1, waitingCallbacks: 1 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    await expect(overRunning.workspaceStatus()).resolves.toBe("needs_input");
+
+    const overFailed = new WorkspaceStatus();
+    overFailed.hasRootAgent({
+      id: "root-failed",
+      status: "error",
+      requiresAttention: true,
+      attentionReason: "error",
+      activity: {
+        delegated: { running: 0, needsInput: 1, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 0,
+      },
+    });
+    await expect(overFailed.workspaceStatus()).resolves.toBe("needs_input");
+  });
+
+  test("root agent activity running sources elevate idle root workspace to running", async () => {
+    const delegatedRunning = new WorkspaceStatus();
+    delegatedRunning.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    await expect(delegatedRunning.workspaceStatus()).resolves.toBe("running");
+
+    const waitingCallbacks = new WorkspaceStatus();
+    waitingCallbacks.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      activity: {
+        delegated: { running: 0, needsInput: 0, waitingCallbacks: 1 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 0,
+      },
+    });
+    await expect(waitingCallbacks.workspaceStatus()).resolves.toBe("running");
+
+    const pluginRunning = new WorkspaceStatus();
+    pluginRunning.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      activity: {
+        delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 1, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    await expect(pluginRunning.workspaceStatus()).resolves.toBe("running");
+  });
+
+  test("root agent activity.plugins.needsInput elevates workspace to needs_input", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      activity: {
+        delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 1 },
+        stoppableCount: 0,
+      },
+    });
+
+    await expect(workspace.workspaceStatus()).resolves.toBe("needs_input");
+  });
+
+  test("skips redundant non-root traversal when root carries authoritative activity while preserving fallback without activity", async () => {
+    const withEmptyRootActivity = new WorkspaceStatus();
+    withEmptyRootActivity.hasRootAgent({
+      id: "parent-agent",
+      status: "idle",
+      activity: {
+        delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 0,
+      },
+    });
+    withEmptyRootActivity.hasDelegatedAgent({
+      id: "child-agent",
+      status: "running",
+    });
+    await expect(withEmptyRootActivity.workspaceStatus()).resolves.toBe("done");
+
+    const withPluginRootActivity = new WorkspaceStatus();
+    withPluginRootActivity.hasRootAgent({
+      id: "parent-agent",
+      status: "idle",
+      activity: {
+        delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 1, needsInput: 0 },
+        stoppableCount: 0,
+      },
+    });
+    withPluginRootActivity.hasDelegatedAgent({
+      id: "child-agent",
+      status: "idle",
+      pendingPermissionCount: 1,
+    });
+    await expect(withPluginRootActivity.workspaceStatus()).resolves.toBe("running");
+
+    const withoutRootActivity = new WorkspaceStatus();
+    withoutRootActivity.hasRootAgent({
+      id: "parent-agent",
+      status: "idle",
+    });
+    withoutRootActivity.hasDelegatedAgent({
+      id: "child-agent",
+      status: "running",
+    });
+    await expect(withoutRootActivity.workspaceStatus()).resolves.toBe("running");
+  });
+
+  test("getWorkspaceActivityTimestamps resolves cold-start statusEnteredAt by winning bucket", async () => {
+    const runningWorkspace = new WorkspaceStatus();
+    runningWorkspace.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      updatedAt: "2026-03-01T12:02:00.000Z",
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    runningWorkspace.hasActivityTimestamp({
+      bucket: "running",
+      changedAtIso: "2026-03-01T12:05:00.000Z",
+    });
+    runningWorkspace.hasActivityTimestamp({
+      bucket: "needs_input",
+      changedAtIso: "2026-03-01T12:09:00.000Z",
+    });
+    await expect(runningWorkspace.workspaceDescriptor()).resolves.toMatchObject({
+      status: "running",
+      statusEnteredAt: "2026-03-01T12:05:00.000Z",
+    });
+
+    const runningAgentNewer = new WorkspaceStatus();
+    runningAgentNewer.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      updatedAt: "2026-03-01T12:08:00.000Z",
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    runningAgentNewer.hasActivityTimestamp({
+      bucket: "running",
+      changedAtIso: "2026-03-01T12:05:00.000Z",
+    });
+    await expect(runningAgentNewer.workspaceDescriptor()).resolves.toMatchObject({
+      status: "running",
+      statusEnteredAt: "2026-03-01T12:08:00.000Z",
+    });
+
+    const needsInputWorkspace = new WorkspaceStatus();
+    needsInputWorkspace.hasRootAgent({
+      id: "root-agent",
+      status: "idle",
+      updatedAt: "2026-03-01T12:01:00.000Z",
+      activity: {
+        delegated: { running: 1, needsInput: 1, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    needsInputWorkspace.hasActivityTimestamp({
+      bucket: "needs_input",
+      changedAtIso: "2026-03-01T12:04:00.000Z",
+    });
+    needsInputWorkspace.hasActivityTimestamp({
+      bucket: "running",
+      changedAtIso: "2026-03-01T12:10:00.000Z",
+    });
+    await expect(needsInputWorkspace.workspaceDescriptor()).resolves.toMatchObject({
+      status: "needs_input",
+      statusEnteredAt: "2026-03-01T12:04:00.000Z",
+    });
+  });
+
+  test("preserves provider subagent statusEnteredAt when root already carries activity", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({
+      id: "parent-agent",
+      status: "idle",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 0,
+      },
+    });
+    workspace.hasProviderSubagent({
+      parentAgentId: "parent-agent",
+      status: "running",
+      updatedAt: "2026-03-01T12:06:30.000Z",
+    });
+
+    await expect(workspace.workspaceDescriptor()).resolves.toMatchObject({
+      status: "running",
+      statusEnteredAt: "2026-03-01T12:06:30.000Z",
+    });
   });
 });
 

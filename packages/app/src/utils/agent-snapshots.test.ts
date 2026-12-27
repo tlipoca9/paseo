@@ -36,6 +36,7 @@ function createSnapshot(
     ...(input.controls ? { controls: input.controls } : {}),
     ...(input.options ? { options: input.options } : {}),
     ...(input.sessionMetrics ? { sessionMetrics: input.sessionMetrics } : {}),
+    ...(input.activity ? { activity: input.activity } : {}),
   };
 }
 
@@ -86,6 +87,24 @@ describe("normalizeAgentSnapshot", () => {
 
     expect(agent.sessionMetrics).toEqual(sessionMetrics);
     expect(projectAgentSnapshot(agent).sessionMetrics).toEqual(sessionMetrics);
+  });
+
+  it("round-trips activity summary through the canonical snapshot boundary", () => {
+    const activity = {
+      delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+      plugins: { running: 1, needsInput: 0 },
+      stoppableCount: 2,
+    };
+
+    const withActivity = normalizeAgentSnapshot(createSnapshot({ activity }), "server-1");
+    expect(withActivity.activity).toEqual(activity);
+    expect(projectAgentSnapshot(withActivity).activity).toEqual(activity);
+
+    const withoutActivity = normalizeAgentSnapshot(createSnapshot(), "server-1");
+    expect(withoutActivity.activity).toBeUndefined();
+    const projectedWithoutActivity = projectAgentSnapshot(withoutActivity);
+    expect(projectedWithoutActivity.activity).toBeUndefined();
+    expect("activity" in projectedWithoutActivity).toBe(false);
   });
 
   it("normalizes identified and legacy active turns at the snapshot boundary", () => {

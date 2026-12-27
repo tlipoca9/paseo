@@ -10,6 +10,8 @@ export interface WorkspaceSummary {
   workspaceKind: WorkspaceDescriptor["workspaceKind"];
   /** Started by automation rather than the user. The sidebar hides it unless asked. */
   background: boolean;
+  /** Non-empty when spawned as a child/subagent workspace from another workspace. */
+  parentWorkspaceId?: string;
   status: WorkspaceDescriptor["status"];
   currentBranch: string | null;
   archivingAt?: string;
@@ -161,6 +163,7 @@ function toWorkspaceSummary(workspace: WorkspaceDescriptor): WorkspaceSummary {
     ...(workspace.title ? { title: workspace.title } : {}),
     workspaceKind: workspace.workspaceKind,
     background: workspace.background ?? false,
+    ...(workspace.parentWorkspaceId ? { parentWorkspaceId: workspace.parentWorkspaceId } : {}),
     status: workspace.status,
     currentBranch: currentBranch && currentBranch !== "HEAD" ? currentBranch : null,
     ...(workspace.archivingAt ? { archivingAt: workspace.archivingAt } : {}),

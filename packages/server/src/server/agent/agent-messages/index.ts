@@ -19,6 +19,7 @@ export {
   type PromoteStoreResult,
   type QueuedMessageState,
   type QueuedMessageUrgency,
+  type ReorderStoreResult,
   type WithdrawStoreResult,
 } from "./store.js";
 export { createMemoryAgentMessageQueueStore } from "./internal/memory-store.js";

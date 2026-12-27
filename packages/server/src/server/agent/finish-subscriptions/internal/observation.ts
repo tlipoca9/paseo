@@ -16,6 +16,10 @@ export function createFinishObservation(input: {
   waitForResume(agentId: string, signal: AbortSignal): Promise<void>;
   messages(): FinishMessages;
   hosts(): ToolHosts;
+  /** True when the agent has active plugin work with `wakesAgent: true`. */
+  hasPluginWakingWork?(agentId: string): boolean;
+  /** Notifies when plugin waking work changes for local agents. */
+  subscribePluginWakingWork?(listener: (agentIds: readonly string[]) => void): () => void;
   serverId: string;
   logger: Logger;
 }): FinishObservation {
@@ -109,6 +113,34 @@ export function createFinishObservation(input: {
           },
           { agentId, replayState: false },
         );
+        const unsubscribePluginWakingWork = input.subscribePluginWakingWork?.(
+          (affectedAgentIds) => {
+            if (!affectedAgentIds.includes(agentId)) return;
+            if (input.hasPluginWakingWork?.(agentId)) return;
+            const current = agentManager.getAgent(agentId);
+            if (current) {
+              if (current.lifecycle !== "idle" || current.pendingPermissions.size > 0) return;
+              publish(toAgentPayload(current, { title: stored?.title }), {
+                type: "background_work",
+                provider: current.provider,
+                items: [],
+              });
+              return;
+            }
+            if (stored && stored.lastStatus === "idle") {
+              publish(
+                buildStoredAgentPayload(stored, [stored.provider], (provider, own) =>
+                  agentManager.effectiveOptionsFor(provider, own),
+                ),
+                {
+                  type: "background_work",
+                  provider: stored.provider,
+                  items: [],
+                },
+              );
+            }
+          },
+        );
         const current = agentManager.getAgent(agentId);
         // An agent with messages still queued has not settled: its next turn is on the way.
         if (!current && !input.messages().hasPending(agentId))
@@ -119,11 +151,17 @@ export function createFinishObservation(input: {
                 )
               : null,
           );
-        const stop = () => unsubscribe();
+        let stopped = false;
+        const stop = () => {
+          if (stopped) return;
+          stopped = true;
+          unsubscribe();
+          unsubscribePluginWakingWork?.();
+        };
         signal.addEventListener("abort", stop, { once: true });
         return async () => {
           signal.removeEventListener("abort", stop);
-          unsubscribe();
+          stop();
         };
       },
     },
@@ -138,7 +176,12 @@ export function createFinishObservation(input: {
       if (record.serverId && record.serverId !== input.serverId) return [];
       const work: PendingWork[] = [];
       if (agentManager.hasPendingTurnWork(record.childAgentId)) work.push("turn");
-      if (agentManager.hasPendingWakeup(record.childAgentId)) work.push("background work");
+      if (
+        agentManager.hasPendingWakeup(record.childAgentId) ||
+        input.hasPluginWakingWork?.(record.childAgentId)
+      ) {
+        work.push("background work");
+      }
       if (input.messages().hasPending(record.childAgentId, { includeNotifications: false }))
         work.push("queued messages");
       return work;
@@ -147,5 +190,17 @@ export function createFinishObservation(input: {
       if (record.serverId && record.serverId !== input.serverId) return false;
       return agentManager.hasInFlightRun(record.childAgentId);
     },
+    ...(input.subscribePluginWakingWork
+      ? {
+          subscribePendingWorkChanges(listener: (agentIds: readonly string[]) => void) {
+            return input.subscribePluginWakingWork!((affectedAgentIds) => {
+              const cleared = affectedAgentIds.filter(
+                (agentId) => !input.hasPluginWakingWork?.(agentId),
+              );
+              if (cleared.length > 0) listener(cleared);
+            });
+          },
+        }
+      : {}),
   };
 }

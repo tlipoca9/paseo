@@ -1,3 +1,4 @@
+import { hasActivityNeedsInput, type AgentActivitySummary } from "./agent-activity.js";
 import type { AgentLifecycleStatus } from "./agent-lifecycle.js";
 import type { AgentBackgroundWorkSummary, WorkspaceStateBucket } from "./messages.js";
 
@@ -10,14 +11,41 @@ export interface AgentStateBucketInput {
   requiresAttention?: boolean;
   attentionReason?: AgentAttentionReason;
   backgroundWork?: AgentBackgroundWorkSummary | null;
+  activity?: AgentActivitySummary | null;
+}
+
+export function hasNeedsInput(input: {
+  pendingPermissionCount?: number;
+  attentionReason?: AgentAttentionReason;
+  activity?: AgentActivitySummary | null;
+}): boolean {
+  return (
+    (input.pendingPermissionCount ?? 0) > 0 ||
+    input.attentionReason === "permission" ||
+    hasActivityNeedsInput(input.activity)
+  );
 }
 
 export function isAgentRunning(input: {
   status: AgentLifecycleStatus | null | undefined;
   backgroundWork?: AgentBackgroundWorkSummary | null;
+  activity?: AgentActivitySummary | null;
 }): boolean {
-  const { status, backgroundWork } = input;
-  return status === "running" || (backgroundWork?.runningCount ?? backgroundWork?.count ?? 0) > 0;
+  const { status, backgroundWork, activity } = input;
+  return (
+    status === "running" ||
+    (backgroundWork?.runningCount ?? backgroundWork?.count ?? 0) > 0 ||
+    (activity?.delegated.running ?? 0) > 0 ||
+    (activity?.delegated.waitingCallbacks ?? 0) > 0 ||
+    (activity?.plugins.running ?? 0) > 0
+  );
+}
+
+export function isOwnTurnRunning(input: {
+  status?: AgentLifecycleStatus | null;
+  isTurnActive?: boolean | null;
+}): boolean {
+  return input.isTurnActive === true || input.status === "running";
 }
 
 const WORKSPACE_STATE_BUCKET_PRIORITY = {
@@ -35,7 +63,7 @@ function hasUnreadError(input: AgentStateBucketInput): boolean {
 }
 
 export function deriveAgentStateBucket(input: AgentStateBucketInput): WorkspaceStateBucket {
-  if ((input.pendingPermissionCount ?? 0) > 0 || input.attentionReason === "permission") {
+  if (hasNeedsInput(input)) {
     return "needs_input";
   }
   if (hasUnreadError(input)) {
@@ -55,7 +83,7 @@ export function getWorkspaceStateBucketPriority(bucket: WorkspaceStateBucket): n
 }
 
 export function getAgentStatusPriority(input: AgentStateBucketInput): number {
-  if ((input.pendingPermissionCount ?? 0) > 0 || input.attentionReason === "permission") {
+  if (hasNeedsInput(input)) {
     return 0;
   }
   if (hasUnreadError(input)) {

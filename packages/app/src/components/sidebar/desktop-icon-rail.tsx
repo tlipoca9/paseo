@@ -136,7 +136,13 @@ function RailActions() {
   const attention = useSessionStore((state) => {
     for (const session of Object.values(state.sessions)) {
       for (const ws of session.workspaces.values()) {
-        if (!ws.background && !ws.archivingAt && attentionStates.has(ws.status)) return true;
+        if (
+          !ws.background &&
+          !ws.parentWorkspaceId &&
+          !ws.archivingAt &&
+          attentionStates.has(ws.status)
+        )
+          return true;
       }
     }
     return false;

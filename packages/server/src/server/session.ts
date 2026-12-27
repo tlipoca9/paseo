@@ -1,10 +1,8 @@
 import { DiffSession } from "./diff/index.js";
 import {
-  compactMobileTimelineEntriesWithState,
-  MobileLiveStreamCompactor,
-  type CompactedMobileTimelineResult,
-  type MobileTimelineEntryShape,
-} from "./session/mobile-timeline.js";
+  MOBILE_WORKSPACE_SYNC_SCOPE,
+  MobileDeliveryAdapter,
+} from "./mobile/mobile-delivery-adapter.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
 import { AgentDirectory, type BackgroundVisibility } from "./agent/directory.js";
@@ -165,13 +163,13 @@ import {
   AgentProviderSwitchStartError,
   AgentRunCancellationError,
 } from "./agent/agent-manager.js";
-import { discoverAgentExtensions } from "./agent/agent-extensions.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
   AgentTimelineCursor,
   AgentTimelineFetchDirection,
+  AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   ManagedAgent,
 } from "./agent/agent-manager.js";
@@ -192,6 +190,11 @@ import {
   updateAgentCommand,
 } from "./agent/lifecycle-command.js";
 import { buildStoredAgentPayload, toAgentPayload } from "./agent/agent-projections.js";
+import type {
+  AgentActivityChangeEvent,
+  AgentActivityCoordinator,
+  StopCoordinator,
+} from "./agent-activity/index.js";
 import {
   assertPluginTimelineDataSize,
   assertPluginTimelineKind,
@@ -522,6 +525,7 @@ interface WorkspaceUpdatesSubscriptionState {
   subscriptionId: string;
   owner: OwnedSubscription;
   syncEnabled?: boolean;
+  hideChildWorkspaces?: boolean;
   filter?: WorkspaceUpdatesFilter;
   isBootstrapping: boolean;
   pendingUpdatesByWorkspaceId: Map<string, WorkspaceUpdatePayload>;
@@ -531,44 +535,6 @@ interface WorkspaceUpdatesSubscriptionState {
   queuedFlush: PendingWorkspaceFlush | null;
   outboundPacedByWorkspaceId: Map<string, WorkspaceUpdatePayload>;
   outboundPump: Promise<void> | null;
-}
-
-function stitchMobileHistoryGroup<TRange, T extends MobileTimelineEntryShape<TRange>>(
-  entries: T[],
-  compacted: CompactedMobileTimelineResult<T>,
-  previousGroup: { groupId: string; turnId?: string } | null,
-  allowNonLeadingTailStitch: boolean,
-): CompactedMobileTimelineResult<T> {
-  const tailGroup = compacted.tailGroup;
-  const sameTurn =
-    previousGroup?.turnId !== undefined &&
-    tailGroup?.turnId !== undefined &&
-    previousGroup.turnId === tailGroup.turnId;
-  const isLeadingTailGroup =
-    entries.length === 1 &&
-    entries[0]?.item.type === "tool_call" &&
-    entries[0].item.name === "mobile_steps" &&
-    entries[0].item.callId === tailGroup?.groupId;
-  if (
-    !previousGroup ||
-    !tailGroup ||
-    !sameTurn ||
-    (!allowNonLeadingTailStitch && !isLeadingTailGroup)
-  ) {
-    return { entries, tailGroup: compacted.tailGroup };
-  }
-
-  const nextEntries = entries.map((entry) =>
-    entry.item.type === "tool_call" &&
-    entry.item.name === "mobile_steps" &&
-    entry.item.callId === tailGroup.groupId
-      ? { ...entry, item: { ...entry.item, callId: previousGroup.groupId } }
-      : entry,
-  );
-  return {
-    entries: nextEntries,
-    tailGroup: { ...tailGroup, groupId: previousGroup.groupId },
-  };
 }
 
 class SessionRequestError extends Error {
@@ -630,6 +596,11 @@ export interface SessionOptions {
   agentMessages: AgentMessageDelivery;
   agentQueue?: AgentQueueBackend;
   finishSubscriptions?: Pick<FinishSubscriptions, "list" | "subscribe">;
+  activityCoordinator?: Pick<
+    AgentActivityCoordinator,
+    "getSummary" | "getWorkspaceActivityTimestamps" | "subscribe"
+  >;
+  stopCoordinator?: StopCoordinator;
   sessionRecallIndex?: SessionRecallIndex;
   creationService: Pick<CreationService, "create" | "subscribe">;
   projectRegistry: ProjectRegistry;
@@ -995,7 +966,10 @@ export class Session {
   }
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
   private readonly finishSubscriptions: SessionOptions["finishSubscriptions"];
+  private readonly activityCoordinator: SessionOptions["activityCoordinator"];
+  private readonly stopCoordinator: SessionOptions["stopCoordinator"];
   private unsubscribeAgentEvents: (() => void) | null = null;
+  private unsubscribeActivity: (() => void) | null = null;
   private unsubscribeFinishSubscriptions: (() => void) | null = null;
   private finishSubscriptionsUpdateQueue: Promise<void> = Promise.resolve();
   private lastEmittedFinishSubscriptions: AgentFinishSubscriptionItemPayload[] | null = null;
@@ -1017,11 +991,11 @@ export class Session {
       capabilities: ReadonlySet<ClientCapability>;
       appVersion: string | null;
       inferredMobile?: boolean;
-      mobileCompactor?: MobileLiveStreamCompactor;
       activity: ClientActivity | null;
       pushToken: string | null;
     }
   >();
+  private readonly mobileAdapters = new Map<object, MobileDeliveryAdapter>();
   private unsubscribeTerminalWorkspaceContributionEvents: (() => void) | null = null;
   private readonly agentUpdates: AgentUpdatesService;
   private readonly workspaceUpdatesSubscriptions = new Map<
@@ -1164,6 +1138,8 @@ export class Session {
     this.ownsAgentQueue = !options.agentQueue;
     this.agentQueue = this.resolveAgentQueue(options);
     this.finishSubscriptions = options.finishSubscriptions;
+    this.activityCoordinator = options.activityCoordinator;
+    this.stopCoordinator = options.stopCoordinator;
     this.creationService = options.creationService;
     this.projectIcons = new ProjectIconReader(paseoHome);
     this.worktreesRoot = worktreesRoot;
@@ -1580,6 +1556,8 @@ export class Session {
       workspaceLastUserMessageTimes: (workspaceIds) =>
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
       listProviderSubagentActivity: async () => this.agentManager.listProviderSubagentActivity(),
+      getWorkspaceActivityTimestamps: (workspaceId) =>
+        this.activityCoordinator?.getWorkspaceActivityTimestamps(workspaceId) ?? [],
       listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
@@ -1644,16 +1622,19 @@ export class Session {
     this.clientCapabilities = parseClientCapabilities(capabilities);
     if (source) {
       const existing = this.clientSources.get(source);
+      const wasMobile = this.isMobileSource(source);
       this.delivery.attach(source, capabilities?.[CLIENT_CAPS.ownedSubscriptions] === true);
       this.clientSources.set(source, {
         capabilities: this.clientCapabilities,
         appVersion,
         inferredMobile:
           inferredMobile !== undefined ? inferredMobile : (existing?.inferredMobile ?? false),
-        mobileCompactor: existing?.mobileCompactor,
         activity: existing?.activity ?? null,
         pushToken: existing?.pushToken ?? null,
       });
+      if (wasMobile && !this.isMobileSource(source)) {
+        this.disposeMobileAdapter(source);
+      }
       this.refreshObservationProducers();
       // COMPAT(ownedSubscriptions): added in v0.8.0, remove capability-driven legacy host registration after 2027-03-09.
       if (
@@ -1684,6 +1665,7 @@ export class Session {
     void this.delivery
       .detach(source)
       .catch((err) => this.sessionLogger.error({ err }, "Failed to release source subscriptions"));
+    this.disposeMobileAdapter(source);
     this.clientSources.delete(source);
     this.refreshObservationProducers();
   }
@@ -1783,100 +1765,21 @@ export class Session {
     return meta.inferredMobile === true;
   }
 
-  private getMobileCompactor(source: object): MobileLiveStreamCompactor | null {
-    if (!this.isMobileSource(source)) return null;
-    const meta = this.clientSources.get(source)!;
-    if (!meta.mobileCompactor) {
-      meta.mobileCompactor = new MobileLiveStreamCompactor();
+  private getMobileAdapter(source?: object): MobileDeliveryAdapter | null {
+    if (!source || !this.isMobileSource(source)) return null;
+    let adapter = this.mobileAdapters.get(source);
+    if (!adapter) {
+      adapter = new MobileDeliveryAdapter();
+      this.mobileAdapters.set(source, adapter);
     }
-    return meta.mobileCompactor;
+    return adapter;
   }
 
-  private compactStreamMessagesForSource(
-    source: object,
-    event: Extract<AgentManagerEvent, { type: "agent_stream" }>,
-    serializedEvent: Extract<SessionOutboundMessage, { type: "agent_stream" }>["payload"]["event"],
-    defaultMessage: SessionOutboundMessage,
-  ): SessionOutboundMessage[] {
-    const compactor = this.getMobileCompactor(source);
-    if (!compactor) return [defaultMessage];
-    if (serializedEvent.type === "turn_started") {
-      compactor.resetAgent(event.agentId);
-      return [defaultMessage];
-    }
-    if (
-      serializedEvent.type === "turn_completed" ||
-      serializedEvent.type === "turn_failed" ||
-      serializedEvent.type === "turn_canceled"
-    ) {
-      const settled = compactor.settleAgent(event.agentId);
-      if (!settled) return [defaultMessage];
-      return [
-        {
-          type: "agent_stream",
-          payload: this.buildAgentStreamPayload(event, {
-            type: "timeline",
-            provider:
-              event.event.type === "turn_completed" ||
-              event.event.type === "turn_failed" ||
-              event.event.type === "turn_canceled"
-                ? event.event.provider
-                : "antigravity",
-            item: settled,
-          }),
-        },
-        defaultMessage,
-      ];
-    }
-    if (serializedEvent.type !== "timeline") {
-      return [defaultMessage];
-    }
-    const transformed = compactor.transformTimelineItem(
-      event.agentId,
-      serializedEvent.item,
-      event.seq,
-      serializedEvent.turnId,
-    );
-    if (transformed.action === "drop") return [];
-    const messages: SessionOutboundMessage[] = [];
-    if (transformed.settledBefore) {
-      messages.push({
-        type: "agent_stream",
-        payload: this.buildAgentStreamPayload(event, {
-          ...serializedEvent,
-          item: transformed.settledBefore,
-        }),
-      });
-    }
-    if (transformed.item === serializedEvent.item) {
-      messages.push(defaultMessage);
-    } else {
-      messages.push({
-        type: "agent_stream",
-        payload: this.buildAgentStreamPayload(event, {
-          ...serializedEvent,
-          item: transformed.item,
-        }),
-      });
-    }
-    return messages;
-  }
-
-  private emitCompactedStreamMessages(
-    source: object,
-    event: Extract<AgentManagerEvent, { type: "agent_stream" }>,
-    serializedEvent: Extract<SessionOutboundMessage, { type: "agent_stream" }>["payload"]["event"],
-    message: SessionOutboundMessage,
-    emit: (outbound: SessionOutboundMessage) => void,
-  ): void {
-    for (const outbound of this.compactStreamMessagesForSource(
-      source,
-      event,
-      serializedEvent,
-      message,
-    )) {
-      emit(outbound);
-    }
+  private disposeMobileAdapter(source: object): void {
+    const adapter = this.mobileAdapters.get(source);
+    if (!adapter) return;
+    adapter.dispose();
+    this.mobileAdapters.delete(source);
   }
 
   private forwardAgentStream(
@@ -1897,16 +1800,34 @@ export class Session {
       });
     }
     const payload = this.buildAgentStreamPayload(event, serializedEvent);
-    const messageFor = (source?: object): SessionOutboundMessage => ({
+    const wireEpochFor = (source?: object): string | undefined =>
+      payload.epoch === undefined
+        ? undefined
+        : this.wireEpoch(payload.epoch, event.retirementCount ?? 0, source);
+    const messageFor = (wireEpoch?: string): SessionOutboundMessage => ({
       type: "agent_stream",
-      payload:
-        payload.epoch === undefined
-          ? payload
-          : {
-              ...payload,
-              epoch: this.wireEpoch(payload.epoch, event.retirementCount ?? 0, source),
-            },
+      payload: wireEpoch === undefined ? payload : { ...payload, epoch: wireEpoch },
     });
+    const emitStreamForSource = (
+      source: object,
+      emit: (outbound: SessionOutboundMessage) => void,
+    ): void => {
+      const wireEpoch = wireEpochFor(source);
+      const defaultMessage = messageFor(wireEpoch);
+      const adapter = this.getMobileAdapter(source);
+      if (!adapter) {
+        emit(defaultMessage);
+        return;
+      }
+      for (const outbound of adapter.transformLiveStreamMessages(
+        event,
+        serializedEvent,
+        wireEpoch,
+        defaultMessage,
+      )) {
+        emit(outbound);
+      }
+    };
     for (const subscription of this.timelineSubscriptions.values()) {
       const source = subscription.owner.source;
       if (!subscription.agentIds.has(event.agentId)) continue;
@@ -1921,13 +1842,7 @@ export class Session {
         !this.supportsTimelineItem(serializedEvent.item, source)
       )
         continue;
-      this.emitCompactedStreamMessages(
-        source,
-        event,
-        serializedEvent,
-        messageFor(source),
-        (outbound) => subscription.owner.emit(outbound),
-      );
+      emitStreamForSource(source, (outbound) => subscription.owner.emit(outbound));
     }
     // COMPAT(ownedSubscriptions): added in v0.8.0, remove implicit timeline delivery after 2027-03-09.
     for (const [source, { capabilities }] of this.clientSources) {
@@ -1943,13 +1858,7 @@ export class Session {
           subscription.owner.source === source && subscription.agentIds.has(event.agentId),
       );
       if (!alreadyDelivered) {
-        this.emitCompactedStreamMessages(
-          source,
-          event,
-          serializedEvent,
-          messageFor(source),
-          (outbound) => this.onMessageToSource?.(source, outbound),
-        );
+        emitStreamForSource(source, (outbound) => this.onMessageToSource?.(source, outbound));
       }
     }
     if (
@@ -1957,7 +1866,7 @@ export class Session {
       !this.supports(CLIENT_CAPS.selectiveAgentTimeline) &&
       this.timelineSubscriptions.size === 0
     )
-      this.emit(messageFor());
+      this.emit(messageFor(wireEpochFor()));
   }
 
   // COMPAT(timelineRewindOperations): added in v0.18.0, remove after 2027-05-25 with
@@ -2021,7 +1930,11 @@ export class Session {
       return;
     const descriptor = await this.describeWorkspaceRecord(workspace);
     const demanded = [...this.workspaceUpdatesSubscriptions.values()].some((subscription) =>
-      this.matchesWorkspaceFilter({ workspace: descriptor, filter: subscription.filter }),
+      this.matchesWorkspaceFilter({
+        workspace: descriptor,
+        filter: subscription.filter,
+        excludeChildWorkspaces: subscription.hideChildWorkspaces,
+      }),
     );
     if (demanded || this.wantsEvent("checkout_status_update"))
       this.workspaceGitObserver.syncObservers([descriptor]);
@@ -2044,7 +1957,9 @@ export class Session {
     }
     // COMPAT(workspaceCreateCausalUpdate): added in v0.1.106, remove after 2027-01-12.
     // Older clients create before subscribing and require the causal update beside the response.
-    if (workspace.background) return;
+    const mobileAdapter = this.getMobileAdapter(this.delivery.currentSource);
+    if (workspace.background || (mobileAdapter && !mobileAdapter.isWorkspaceVisible(workspace)))
+      return;
     this.emit({
       type: "workspace_update",
       payload: {
@@ -2306,6 +2221,16 @@ export class Session {
       this.unsubscribeAgentEvents?.();
       this.unsubscribeAgentEvents = null;
     }
+    if (agents && this.activityCoordinator && !this.unsubscribeActivity) {
+      this.unsubscribeActivity = this.activityCoordinator.subscribe((event) => {
+        void this.handleActivityChange(event).catch((error) => {
+          this.sessionLogger.error({ err: error }, "Failed to emit agent activity update");
+        });
+      });
+    } else if (!agents) {
+      this.unsubscribeActivity?.();
+      this.unsubscribeActivity = null;
+    }
     const observingFinishSubscriptions = this.wantsEvent("agent.finish_subscriptions.update");
     if (
       observingFinishSubscriptions &&
@@ -2439,7 +2364,11 @@ export class Session {
       !descriptor ||
       (!this.wantsEvent("checkout_status_update") &&
         ![...this.workspaceUpdatesSubscriptions.values()].some((subscription) =>
-          this.matchesWorkspaceFilter({ workspace: descriptor, filter: subscription.filter }),
+          this.matchesWorkspaceFilter({
+            workspace: descriptor,
+            filter: subscription.filter,
+            excludeChildWorkspaces: subscription.hideChildWorkspaces,
+          }),
         ))
     ) {
       this.workspaceGitObserver.removeForWorkspaceId(mutation.workspaceId);
@@ -2773,6 +2702,30 @@ export class Session {
     else if (record) await this.agentUpdates.forwardStoredAgent(record);
   }
 
+  private async handleActivityChange(event: AgentActivityChangeEvent): Promise<void> {
+    if (this.isCleanedUp) return;
+    const forwardedWorkspaceIds = new Set<string>();
+    for (const agentId of event.changedAgentIds) {
+      if (this.isCleanedUp) return;
+      const live = this.agentManager.getAgent(agentId);
+      if (live) {
+        if (live.internal) continue;
+        await this.agentUpdates.forwardLiveAgent(live);
+        if (live.workspaceId) forwardedWorkspaceIds.add(live.workspaceId);
+        continue;
+      }
+      const stored = await this.agentStorage.get(agentId);
+      if (!stored || stored.internal || stored.archivedAt) continue;
+      await this.agentUpdates.forwardStoredAgent(stored);
+      if (stored.workspaceId) forwardedWorkspaceIds.add(stored.workspaceId);
+    }
+    for (const workspaceId of event.affectedWorkspaceIds) {
+      if (this.isCleanedUp) return;
+      if (forwardedWorkspaceIds.has(workspaceId)) continue;
+      await this.emitWorkspaceUpdateForWorkspaceId(workspaceId);
+    }
+  }
+
   private projectBackgroundWorkItems(items: AgentBackgroundWorkItem[]): AgentBackgroundWorkItem[] {
     if (
       this.authorization.allowsPermission("automation.manage") &&
@@ -2824,6 +2777,14 @@ export class Session {
     payload.archivedAt = storedRecord?.archivedAt ?? null;
     if (!payload.internal && !storedRecord?.internal && !payload.archivedAt) {
       payload.backgroundWork = this.agentManager.getAgentBackgroundWorkSummary(payload.id);
+      if (!payload.background && !storedRecord?.background) {
+        const activity = this.activityCoordinator?.getSummary(payload.id);
+        if (activity) {
+          payload.activity = activity;
+        } else {
+          delete payload.activity;
+        }
+      }
     }
     return payload;
   }
@@ -2854,6 +2815,7 @@ export class Session {
       registeredProviderIds,
       (provider, own) => this.agentManager.effectiveOptionsFor(provider, own),
       this.agentManager.getAgentBackgroundWorkSummary(record.id),
+      this.activityCoordinator?.getSummary(record.id),
     );
   }
 
@@ -3406,7 +3368,9 @@ export class Session {
             tool: normalizedName,
             callerAgentId,
             isError: true,
-            content: [{ type: "text", text: `Unknown Paseo MCP tool: "${requestedName}".${scopeHint}` }],
+            content: [
+              { type: "text", text: `Unknown Paseo MCP tool: "${requestedName}".${scopeHint}` },
+            ],
             error: `Unknown Paseo MCP tool: "${requestedName}".${scopeHint}`,
           },
         });
@@ -3547,11 +3511,16 @@ export class Session {
       const cached = new Map(
         msg.cachedClientBundles?.map((entry) => [entry.id, entry.clientBundleHash]),
       );
-      const plugins = (this.pluginRuntime?.catalog() ?? []).map(({ clientBundle, ...plugin }) =>
-        plugin.clientBundleHash !== undefined && cached.get(plugin.id) === plugin.clientBundleHash
-          ? plugin
-          : Object.assign(plugin, { clientBundle }),
-      );
+      const catalog = this.pluginRuntime?.catalog() ?? [];
+      const adapter = this.getMobileAdapter(this.delivery.currentSource);
+      const plugins = adapter
+        ? adapter.transformPluginCatalog(catalog, cached)
+        : catalog.map(({ clientBundle, ...plugin }) =>
+            plugin.clientBundleHash !== undefined &&
+            cached.get(plugin.id) === plugin.clientBundleHash
+              ? plugin
+              : Object.assign(plugin, { clientBundle }),
+          );
       this.emit({
         type: "plugin.catalog.get.response",
         payload: { requestId: msg.requestId, plugins },
@@ -3858,6 +3827,8 @@ export class Session {
         return this.handleAgentBackgroundWorkListRequest(msg);
       case "agent.background_work.stop.request":
         return this.handleAgentBackgroundWorkStopRequest(msg);
+      case "agent.activity.stop.request":
+        return this.handleAgentActivityStopRequest(msg);
       case "agent.finish_subscriptions.list.request":
         return this.handleAgentFinishSubscriptionsListRequest(msg);
       case "agent.queue.sync.request":
@@ -3866,6 +3837,8 @@ export class Session {
         return this.handleAgentQueueWithdrawRequest(msg);
       case "agent.queue.promote.request":
         return this.handleAgentQueuePromoteRequest(msg);
+      case "agent.queue.reorder.request":
+        return this.handleAgentQueueReorderRequest(msg);
       case "agent.provider_subagents.timeline.get.request":
         return this.handleProviderSubagentTimelineRequest(msg, source);
       case "session.events.set_subscription.request": {
@@ -4341,9 +4314,6 @@ export class Session {
       case "list_commands_request":
         await this.handleListCommandsRequest(msg);
         return;
-      case "list_agent_extensions_request":
-        await this.handleListAgentExtensionsRequest(msg);
-        return;
       case "register_push_token":
         this.handleRegisterPushToken(msg.token, msg.preferences);
         return;
@@ -4550,7 +4520,8 @@ export class Session {
 
   private async archiveAgentForClose(
     agentId: string,
-  ): Promise<{ agentId: string; archivedAt: string }> {
+    options?: { emitWorkspaceUpdate?: boolean },
+  ): Promise<{ agentId: string; archivedAt: string; workspaceId: string | null }> {
     const { archivedAt, record: archivedRecord } = await archiveAgentCommand(
       {
         agentManager: this.agentManager,
@@ -4560,14 +4531,17 @@ export class Session {
       agentId,
     );
 
+    let workspaceId: string | null = archivedRecord?.workspaceId ?? null;
     if (archivedRecord && this.agentUpdates.hasSubscription()) {
       const payload = await this.agentUpdates.emitStoredRecord(archivedRecord);
-      if (payload.workspaceId) {
-        await this.emitWorkspaceUpdateForWorkspaceId(payload.workspaceId);
-      }
+      workspaceId = payload.workspaceId ?? workspaceId;
     }
 
-    return { agentId, archivedAt };
+    if (workspaceId && options?.emitWorkspaceUpdate !== false) {
+      await this.emitWorkspaceUpdateForWorkspaceId(workspaceId);
+    }
+
+    return { agentId, archivedAt, workspaceId };
   }
 
   private async handleDetachAgentRequest(agentId: string, requestId: string): Promise<void> {
@@ -4623,19 +4597,32 @@ export class Session {
 
   private async handleCloseItemsRequest(msg: CloseItemsRequest): Promise<void> {
     const archiveResults = await Promise.allSettled(
-      msg.agentIds.map((agentId) => this.archiveAgentForClose(agentId)),
+      msg.agentIds.map((agentId) =>
+        this.archiveAgentForClose(agentId, { emitWorkspaceUpdate: false }),
+      ),
     );
     const agents = [];
+    const affectedWorkspaceIds = new Set<string>();
     for (let i = 0; i < archiveResults.length; i += 1) {
       const result = archiveResults[i];
       if (result.status === "fulfilled") {
-        agents.push(result.value);
+        agents.push({
+          agentId: result.value.agentId,
+          archivedAt: result.value.archivedAt,
+        });
+        if (result.value.workspaceId) {
+          affectedWorkspaceIds.add(result.value.workspaceId);
+        }
       } else {
         this.sessionLogger.warn(
           { err: result.reason, agentId: msg.agentIds[i], requestId: msg.requestId },
           "Failed to archive agent during close_items batch",
         );
       }
+    }
+
+    if (affectedWorkspaceIds.size > 0) {
+      await this.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
     }
 
     const terminals = [];
@@ -5799,10 +5786,9 @@ export class Session {
             firstAgentContext,
           },
           {
-            currentSelection:
-              createdSelection.provider
-                ? createdSelection
-                : this.getFocusedAgentSelectionForCwd(resolvedIntent.config.cwd),
+            currentSelection: createdSelection.provider
+              ? createdSelection
+              : this.getFocusedAgentSelectionForCwd(resolvedIntent.config.cwd),
           },
         );
       }
@@ -6237,6 +6223,9 @@ export class Session {
     initiatingSource?: object,
   ): Promise<void> {
     const { agentId, epoch, seq, retireFromSeq, retirementCount } = retirement;
+    for (const adapter of this.mobileAdapters.values()) {
+      adapter.onRewind(agentId);
+    }
     const agent = this.agentManager.getAgent(agentId);
     if (!agent) return;
     const rewind: SessionOutboundMessage = {
@@ -6390,6 +6379,7 @@ export class Session {
     const appVisibilityChangedAt = msg.appVisibilityChangedAt
       ? new Date(msg.appVisibilityChangedAt)
       : new Date(msg.lastActivityAt);
+    const source = this.delivery.currentSource;
     const metadata = this.currentClientMetadata();
     metadata.activity = {
       deviceType: msg.deviceType,
@@ -6399,6 +6389,9 @@ export class Session {
       appVisible: msg.appVisible,
       appVisibilityChangedAt,
     };
+    if (source && !this.isMobileSource(source)) {
+      this.disposeMobileAdapter(source);
+    }
     if (msg.appVisible && focusedTerminalId) {
       void this.clearFocusedTerminalAttention(focusedTerminalId);
     }
@@ -6606,113 +6599,6 @@ export class Session {
     } catch (error) {
       this.sessionLogger.error({ err: error, agentId, draftConfig }, "Failed to list commands");
       this.emitListCommandsResponse(agentId, requestId, [], getErrorMessage(error));
-    }
-  }
-
-  /**
-   * Handle list agent extensions (available MCP servers & skills) request
-   */
-  private async handleListAgentExtensionsRequest(
-    msg: Extract<SessionInboundMessage, { type: "list_agent_extensions_request" }>,
-  ): Promise<void> {
-    const { agentId, requestId } = msg;
-    this.sessionLogger.debug(
-      { agentId },
-      `Handling list agent extensions request for agent ${agentId}`,
-    );
-
-    try {
-      const liveAgent = this.agentManager.getAgent(agentId);
-      const storedRecord = liveAgent ? null : await this.agentStorage.get(agentId);
-      let config: {
-        provider: Parameters<AgentManager["getAgentRuntimeMcpInfo"]>[1]["provider"];
-        cwd: string;
-        mcpServers?: Parameters<AgentManager["getAgentRuntimeMcpInfo"]>[1]["mcpServers"];
-      } | null = null;
-      if (liveAgent) {
-        config = {
-          provider: liveAgent.config.provider,
-          cwd: liveAgent.config.cwd,
-          mcpServers: liveAgent.config.mcpServers,
-        };
-      } else if (storedRecord) {
-        config = {
-          provider: storedRecord.provider,
-          cwd: storedRecord.cwd,
-          mcpServers: storedRecord.config?.mcpServers,
-        };
-      }
-
-      if (!config) {
-        this.emit({
-          type: "list_agent_extensions_response",
-          payload: {
-            agentId,
-            mcpServers: [],
-            skills: [],
-            error: `Agent not found: ${agentId}`,
-            requestId,
-          },
-        });
-        return;
-      }
-
-      const runtimeMcp = this.agentManager.getAgentRuntimeMcpInfo(agentId, config);
-      const browserToolsEnabled = this.daemonConfigStore.get().browserTools.enabled === true;
-
-      let providerCommands: readonly import("./agent/agent-sdk-types.js").AgentSlashCommand[] = [];
-      if (liveAgent?.session?.listCommands) {
-        try {
-          const listPromise = liveAgent.session.listCommands();
-          const timeoutPromise = new Promise<null>((resolveTimeout) => {
-            const timer = setTimeout(() => resolveTimeout(null), 2000);
-            timer.unref?.();
-          });
-          const result = await Promise.race([listPromise, timeoutPromise]);
-          if (Array.isArray(result)) {
-            providerCommands = result;
-          }
-        } catch (error) {
-          this.sessionLogger.debug(
-            { err: error, agentId },
-            "Skipping provider listCommands while discovering agent extensions",
-          );
-        }
-      }
-
-      const discovered = await discoverAgentExtensions({
-        provider: config.provider,
-        adapterProvider: runtimeMcp.adapterProvider,
-        cwd: expandTilde(config.cwd),
-        paseoMcpEnabled: runtimeMcp.paseoMcpEnabled,
-        browserToolsEnabled,
-        pluginMcpServers: runtimeMcp.pluginMcpServers,
-        agentMcpServers: runtimeMcp.agentMcpServers,
-        providerCommands,
-      });
-
-      this.emit({
-        type: "list_agent_extensions_response",
-        payload: {
-          agentId,
-          mcpServers: discovered.mcpServers,
-          skills: discovered.skills,
-          error: null,
-          requestId,
-        },
-      });
-    } catch (error) {
-      this.sessionLogger.error({ err: error, agentId }, "Failed to list agent extensions");
-      this.emit({
-        type: "list_agent_extensions_response",
-        payload: {
-          agentId,
-          mcpServers: [],
-          skills: [],
-          error: getErrorMessage(error),
-          requestId,
-        },
-      });
     }
   }
 
@@ -7249,6 +7135,7 @@ export class Session {
             requiresAttention: agent.requiresAttention,
             attentionReason: agent.attentionReason ?? null,
             backgroundWork: agent.backgroundWork,
+            activity: agent.activity,
           });
         case "created_at":
           return Date.parse(agent.createdAt);
@@ -7488,25 +7375,30 @@ export class Session {
   private matchesWorkspaceFilter(input: {
     workspace: WorkspaceDescriptorPayload;
     filter: FetchWorkspacesRequestFilter | undefined;
+    excludeChildWorkspaces?: boolean;
   }): boolean {
     return this.workspaceDirectory.matchesFilter(input);
   }
 
   private async listFetchWorkspacesEntries(
     request: Extract<SessionInboundMessage, { type: "fetch_workspaces_request" }>,
+    options?: { excludeChildWorkspaces?: boolean },
   ): Promise<{
     entries: FetchWorkspacesResponseEntry[];
     emptyProjects: WorkspaceProjectDescriptorPayload[];
     pageInfo: FetchWorkspacesResponsePageInfo;
   }> {
     try {
-      return await this.workspaceDirectory.listFetchEntries({
-        ...request,
-        filter: {
-          ...request.filter,
-          ...(request.includeBackground ? { includeBackground: true } : {}),
+      return await this.workspaceDirectory.listFetchEntries(
+        {
+          ...request,
+          filter: {
+            ...request.filter,
+            ...(request.includeBackground ? { includeBackground: true } : {}),
+          },
         },
-      });
+        options,
+      );
     } catch (error) {
       if (error instanceof CursorError) {
         throw new SessionRequestError("invalid_cursor", error.message);
@@ -7982,7 +7874,12 @@ export class Session {
       }
       const workspace = descriptorsByWorkspaceId.get(workspaceId);
       const filteredWorkspace =
-        workspace && this.matchesWorkspaceFilter({ workspace, filter: subscription.filter })
+        workspace &&
+        this.matchesWorkspaceFilter({
+          workspace,
+          filter: subscription.filter,
+          excludeChildWorkspaces: subscription.hideChildWorkspaces,
+        })
           ? workspace
           : null;
       const nextWorkspace = this.applyOptimisticWorkspaceStatus(
@@ -7991,6 +7888,7 @@ export class Session {
       );
       const lastEmitted = subscription.lastEmittedByWorkspaceId.get(workspaceId);
       this.workspaceGitObserver.recordDescriptorState(workspaceId, nextWorkspace);
+      const syncScope = subscription.hideChildWorkspaces ? MOBILE_WORKSPACE_SYNC_SCOPE : undefined;
       if (!nextWorkspace) {
         if (this.shouldSkipWorkspaceRemoval(lastEmitted, options?.removedProjectId)) {
           continue;
@@ -8009,6 +7907,7 @@ export class Session {
           workspaceId,
           subscription.syncEnabled === true,
           subscription.filter?.includeBackground,
+          syncScope,
         );
         this.collectWorkspaceUpdatePayload(
           subscription,
@@ -8025,6 +7924,7 @@ export class Session {
         workspaceId,
         subscription.syncEnabled === true,
         subscription.filter?.includeBackground,
+        syncScope,
       );
 
       if (
@@ -8282,7 +8182,7 @@ export class Session {
       };
 
       // The wire protocol distinguishes message hits from session metadata only.
-      const wireSource = (source: string) => source === "timeline" ? "timeline" : "topic";
+      const wireSource = (source: string) => (source === "timeline" ? "timeline" : "topic");
       const hits: import("@getpaseo/protocol/messages").SessionRecallHit[] = [];
       for (const match of rawMatches) {
         const live = this.agentManager.getAgent(match.agentId);
@@ -8338,7 +8238,8 @@ export class Session {
         },
       });
     } catch (error) {
-      const code = error instanceof SessionRequestError ? error.code : "search_session_recall_failed";
+      const code =
+        error instanceof SessionRequestError ? error.code : "search_session_recall_failed";
       const message = error instanceof Error ? error.message : "Failed to search session recall";
       this.sessionLogger.error({ err: error }, "Failed to handle search_session_recall_request");
       this.emit({
@@ -8492,11 +8393,14 @@ export class Session {
         })
       : null;
     const subscriptionId = owner?.responseId;
+    const mobileAdapter = this.getMobileAdapter(this.delivery.currentSource);
+    const hideChildWorkspaces = mobileAdapter !== null;
     const subscription: WorkspaceUpdatesSubscriptionState | null = owner
       ? {
           subscriptionId: owner.id,
           owner,
           syncEnabled: Boolean(request.sync),
+          hideChildWorkspaces,
           filter: {
             ...request.filter,
             ...(request.includeBackground ? { includeBackground: true } : {}),
@@ -8527,8 +8431,10 @@ export class Session {
         "fetch_workspaces_request_received",
       );
       const { payload, clientWorkspaces } = request.sync
-        ? await this.readWorkspaceDirectorySync(request)
-        : await this.listFetchWorkspacesEntries(request).then((page) => ({
+        ? await this.readWorkspaceDirectorySync(request, mobileAdapter)
+        : await this.listFetchWorkspacesEntries(request, {
+            excludeChildWorkspaces: hideChildWorkspaces,
+          }).then((page) => ({
             payload: page,
             clientWorkspaces: page.entries,
           }));
@@ -8829,6 +8735,7 @@ export class Session {
   // client actually holds instead of re-emitting unchanged workspaces on the next Git snapshot.
   private async readWorkspaceDirectorySync(
     request: Extract<SessionInboundMessage, { type: "fetch_workspaces_request" }>,
+    mobileAdapter: MobileDeliveryAdapter | null,
   ) {
     if (request.filter)
       throw new SessionRequestError(
@@ -8840,9 +8747,11 @@ export class Session {
       allWorkspaces,
       request.sync ?? {},
       request.includeBackground,
+      mobileAdapter ? MOBILE_WORKSPACE_SYNC_SCOPE : undefined,
     );
     const matchesVisibility = (workspace: WorkspaceDescriptorPayload) =>
-      request.includeBackground || !workspace.background;
+      (request.includeBackground || !workspace.background) &&
+      (!mobileAdapter || mobileAdapter.isWorkspaceVisible(workspace));
     return {
       payload: {
         ...result,
@@ -10150,29 +10059,6 @@ export class Session {
       );
   }
 
-  private compactEntriesForMobileSource(
-    agentId: string,
-    direction: AgentTimelineFetchDirection,
-    supportedEntries: AgentTimelineFetchResult["rows"],
-    source?: object,
-  ): AgentTimelineFetchResult["rows"] {
-    if (!this.isMobileSource(source)) return supportedEntries;
-    const mobileCompactor = source ? this.getMobileCompactor(source) : null;
-    const tracksTail = direction === "tail" || direction === "after";
-    const previousGroup = tracksTail ? mobileCompactor?.activeGroup(agentId) : null;
-    const compacted = compactMobileTimelineEntriesWithState(supportedEntries);
-    const stitched = stitchMobileHistoryGroup(
-      compacted.entries,
-      compacted,
-      previousGroup ?? null,
-      direction === "tail",
-    );
-    if (source && tracksTail) {
-      mobileCompactor?.seedTailGroup(agentId, stitched.tailGroup);
-    }
-    return stitched.entries;
-  }
-
   private async handleFetchAgentTimelineRequest(
     msg: Extract<SessionInboundMessage, { type: "fetch_agent_timeline_request" }>,
     source?: object,
@@ -10183,13 +10069,17 @@ export class Session {
 
     try {
       const agentPayload = await this.loadAgentHistoryPayload(msg.agentId);
-
-      const fetchedControlTimeline = await this.agentManager.fetchTimeline(msg.agentId, {
+      const adapter = this.getMobileAdapter(source);
+      const baseFetchOptions: AgentTimelineFetchOptions = {
         direction,
         cursor,
         limit: msg.limit,
         wholeTurns: msg.wholeTurns,
-      });
+      };
+      const fetchedControlTimeline = await this.agentManager.fetchTimeline(
+        msg.agentId,
+        adapter ? adapter.decorateTimelineFetchOptions(msg, baseFetchOptions) : baseFetchOptions,
+      );
       const selectedTimeline = {
         timeline: fetchedControlTimeline,
         entries: fetchedControlTimeline.rows,
@@ -10210,12 +10100,15 @@ export class Session {
       const supportedEntries = selectedTimeline.entries.filter((entry) =>
         this.supportsTimelineItem(entry.item, source),
       );
-      const entries = this.compactEntriesForMobileSource(
-        msg.agentId,
-        direction,
-        supportedEntries,
-        source,
-      );
+      const entries = adapter
+        ? adapter.compactHistoryEntries(
+            msg.agentId,
+            direction,
+            supportedEntries,
+            agentPayload.status === "running",
+            fetchedControlTimeline.reset,
+          )
+        : supportedEntries;
 
       const filterCollapsed = this.createTimelineCollapsedFilter(source);
 
@@ -10503,6 +10396,41 @@ export class Session {
     });
   }
 
+  private async handleAgentActivityStopRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.activity.stop.request" }>,
+  ): Promise<void> {
+    let stoppedCount = 0;
+    let failedCount = 0;
+    let error: string | null = null;
+    try {
+      if (!this.stopCoordinator) {
+        throw new Error("Agent activity stop is not available on this host.");
+      }
+      const target = await this.resolveVisibleAgent(msg.agentId);
+      if ("error" in target) throw new Error(target.error);
+      const result = await this.stopCoordinator.stopActivity({
+        agentId: msg.agentId,
+        scope: msg.scope,
+        ...(msg.pluginId !== undefined ? { pluginId: msg.pluginId } : {}),
+        ...(msg.itemId !== undefined ? { itemId: msg.itemId } : {}),
+      });
+      stoppedCount = result.stoppedCount;
+      failedCount = result.failedCount;
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
+    }
+    this.emit({
+      type: "agent.activity.stop.response",
+      payload: {
+        requestId: msg.requestId,
+        agentId: msg.agentId,
+        stoppedCount,
+        failedCount,
+        error,
+      },
+    });
+  }
+
   private async handleAgentBackgroundWorkListRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.background_work.list.request" }>,
   ): Promise<void> {
@@ -10733,6 +10661,47 @@ export class Session {
           agentId: msg.agentId,
           messageId: msg.messageId,
           promoted: false,
+          reason: null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  }
+
+  private async handleAgentQueueReorderRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.queue.reorder.request" }>,
+  ): Promise<void> {
+    try {
+      const target = await this.resolveVisibleAgent(msg.agentId);
+      if ("error" in target) throw new Error(target.error);
+      const outcome = await this.agentMessages.reorder(msg.agentId, msg.orderedIds);
+      if (outcome === "reordered") await this.agentQueue.flush({ agentId: msg.agentId });
+      this.emit({
+        type: "agent.queue.reorder.response",
+        payload:
+          outcome === "reordered"
+            ? {
+                requestId: msg.requestId,
+                agentId: msg.agentId,
+                reordered: true,
+                reason: null,
+                error: null,
+              }
+            : {
+                requestId: msg.requestId,
+                agentId: msg.agentId,
+                reordered: false,
+                reason: outcome,
+                error: null,
+              },
+      });
+    } catch (error) {
+      this.emit({
+        type: "agent.queue.reorder.response",
+        payload: {
+          requestId: msg.requestId,
+          agentId: msg.agentId,
+          reordered: false,
           reason: null,
           error: error instanceof Error ? error.message : String(error),
         },
@@ -11729,6 +11698,10 @@ export class Session {
   public async cleanup(): Promise<void> {
     this.sessionLogger.trace({}, "agent.session.lifecycle.cleanup");
     this.isCleanedUp = true;
+    for (const adapter of this.mobileAdapters.values()) {
+      adapter.dispose();
+    }
+    this.mobileAdapters.clear();
     this.unsubscribeSetupObservation();
     await this.delivery.close();
 
@@ -11736,6 +11709,8 @@ export class Session {
       this.unsubscribeAgentEvents();
       this.unsubscribeAgentEvents = null;
     }
+    this.unsubscribeActivity?.();
+    this.unsubscribeActivity = null;
     this.unsubscribeFinishSubscriptions?.();
     this.unsubscribeFinishSubscriptions = null;
     this.lastEmittedFinishSubscriptions = null;

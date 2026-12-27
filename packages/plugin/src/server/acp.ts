@@ -56,6 +56,13 @@ export interface AcpOptions {
   interruptGraceMs?: number;
   /** How long forced process termination waits after SIGTERM before sending SIGKILL. Defaults to 2_000ms. */
   interruptKillGraceMs?: number;
+  /**
+   * How long normal session close waits after SIGTERM before escalating to SIGKILL. Defaults to
+   * 1_000ms. Keep `1_000 + closeKillGraceMs + 1_000` (session/close RPC + SIGTERM grace + SIGKILL
+   * wait) below the daemon's `AGENT_CLOSE_TIMEOUT_MS` (5_000ms) so hung processes still terminate
+   * within shutdown budget.
+   */
+  closeKillGraceMs?: number;
   /** Global discovery returns an empty catalog without spawning a process or opening a session. */
   workspaceOnlyCatalog?: boolean;
   /**

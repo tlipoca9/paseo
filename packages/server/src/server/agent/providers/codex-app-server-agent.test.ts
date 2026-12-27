@@ -88,7 +88,11 @@ describe("Codex executable discovery", () => {
   });
 });
 
-import { CodexAppServerClient } from "./codex/app-server-transport.js";
+import {
+  CodexAppServerClient,
+  CodexAppServerClosedError,
+  CodexAppServerRpcError,
+} from "./codex/app-server-transport.js";
 import {
   createCodexAppServerChildProcess,
   createFakeCodexAppServer,
@@ -3077,16 +3081,20 @@ describe("Codex app-server provider", () => {
       appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
     });
 
-    await provider.unarchiveNativeSession({
-      provider: "codex",
-      sessionId: "persisted-thread-id",
-      nativeHandle: "native-thread-id",
-    });
+    try {
+      await provider.unarchiveNativeSession({
+        provider: "codex",
+        sessionId: "persisted-thread-id",
+        nativeHandle: "native-thread-id",
+      });
 
-    expect(threadRequests).toEqual([
-      { method: "thread/unarchive", params: { threadId: "native-thread-id" } },
-    ]);
-    appServer.assertNoErrors();
+      expect(threadRequests).toEqual([
+        { method: "thread/unarchive", params: { threadId: "native-thread-id" } },
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
   });
 
   test("archives the persisted native thread without opening an interactive session", async () => {
@@ -3101,16 +3109,20 @@ describe("Codex app-server provider", () => {
       appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
     });
 
-    await provider.archiveNativeSession({
-      provider: "codex",
-      sessionId: "persisted-thread-id",
-      nativeHandle: "native-thread-id",
-    });
+    try {
+      await provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "persisted-thread-id",
+        nativeHandle: "native-thread-id",
+      });
 
-    expect(threadRequests).toEqual([
-      { method: "thread/archive", params: { threadId: "native-thread-id" } },
-    ]);
-    appServer.assertNoErrors();
+      expect(threadRequests).toEqual([
+        { method: "thread/archive", params: { threadId: "native-thread-id" } },
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
   });
 
   test("unarchives a persisted Codex thread using sessionId when nativeHandle is absent", async () => {
@@ -3125,15 +3137,19 @@ describe("Codex app-server provider", () => {
       appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
     });
 
-    await provider.unarchiveNativeSession({
-      provider: "codex",
-      sessionId: "persisted-thread-id",
-    });
+    try {
+      await provider.unarchiveNativeSession({
+        provider: "codex",
+        sessionId: "persisted-thread-id",
+      });
 
-    expect(threadRequests).toEqual([
-      { method: "thread/unarchive", params: { threadId: "persisted-thread-id" } },
-    ]);
-    appServer.assertNoErrors();
+      expect(threadRequests).toEqual([
+        { method: "thread/unarchive", params: { threadId: "persisted-thread-id" } },
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
   });
 
   test("treats a readable Codex thread as already unarchived", async () => {
@@ -3156,16 +3172,20 @@ describe("Codex app-server provider", () => {
       appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
     });
 
-    await provider.unarchiveNativeSession({
-      provider: "codex",
-      sessionId: "active-thread-id",
-    });
+    try {
+      await provider.unarchiveNativeSession({
+        provider: "codex",
+        sessionId: "active-thread-id",
+      });
 
-    expect(threadRequests).toEqual([
-      { method: "thread/unarchive", params: { threadId: "active-thread-id" } },
-      { method: "thread/read", params: { threadId: "active-thread-id" } },
-    ]);
-    appServer.assertNoErrors();
+      expect(threadRequests).toEqual([
+        { method: "thread/unarchive", params: { threadId: "active-thread-id" } },
+        { method: "thread/read", params: { threadId: "active-thread-id" } },
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
   });
 
   test("propagates Codex unarchive failure when the thread cannot be read", async () => {
@@ -3188,17 +3208,244 @@ describe("Codex app-server provider", () => {
       appServerProcess: createFakeCodexAppServerProcess(() => appServer.child),
     });
 
-    await expect(
-      provider.unarchiveNativeSession({
-        provider: "codex",
-        sessionId: "missing-thread-id",
-      }),
-    ).rejects.toThrow("no archived rollout found for thread id missing-thread-id");
+    try {
+      await expect(
+        provider.unarchiveNativeSession({
+          provider: "codex",
+          sessionId: "missing-thread-id",
+        }),
+      ).rejects.toThrow("no archived rollout found for thread id missing-thread-id");
 
-    expect(threadRequests).toEqual([
-      { method: "thread/unarchive", params: { threadId: "missing-thread-id" } },
-      { method: "thread/read", params: { threadId: "missing-thread-id" } },
-    ]);
+      expect(threadRequests).toEqual([
+        { method: "thread/unarchive", params: { threadId: "missing-thread-id" } },
+        { method: "thread/read", params: { threadId: "missing-thread-id" } },
+      ]);
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
+  });
+
+  test("multiplexes concurrent and subsequent archive/unarchive calls over one control app-server until shutdown", async () => {
+    const threadRequests: Array<{ method: string; params: unknown }> = [];
+    const releaseArchive = deferred<void>();
+    const releaseUnarchive = deferred<void>();
+    const archiveEntered = deferred<void>();
+    const unarchiveEntered = deferred<void>();
+    let spawnCount = 0;
+    const appServer = createFakeCodexAppServer({
+      "thread/archive": async (params) => {
+        threadRequests.push({ method: "thread/archive", params });
+        if ((params as { threadId?: string }).threadId === "thread-a") {
+          archiveEntered.resolve();
+          await releaseArchive.promise;
+        }
+        return { thread: { id: (params as { threadId?: string }).threadId } };
+      },
+      "thread/unarchive": async (params) => {
+        threadRequests.push({ method: "thread/unarchive", params });
+        unarchiveEntered.resolve();
+        await releaseUnarchive.promise;
+        return { thread: { id: (params as { threadId?: string }).threadId } };
+      },
+    });
+    const killSpy = vi.spyOn(appServer.child, "kill");
+    const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+      appServerProcess: createFakeCodexAppServerProcess(() => {
+        spawnCount += 1;
+        return appServer.child;
+      }),
+    });
+
+    try {
+      const archivePromise = provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-a",
+      });
+      const unarchivePromise = provider.unarchiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-b",
+      });
+
+      await Promise.all([archiveEntered.promise, unarchiveEntered.promise]);
+      expect(spawnCount).toBe(1);
+
+      releaseArchive.resolve();
+      releaseUnarchive.resolve();
+      await Promise.all([archivePromise, unarchivePromise]);
+
+      await provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-c",
+      });
+
+      expect(spawnCount).toBe(1);
+      expect(threadRequests).toEqual([
+        { method: "thread/archive", params: { threadId: "thread-a" } },
+        { method: "thread/unarchive", params: { threadId: "thread-b" } },
+        { method: "thread/archive", params: { threadId: "thread-c" } },
+      ]);
+      expect(killSpy).not.toHaveBeenCalled();
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
+
+    expect(killSpy).toHaveBeenCalledWith("SIGTERM");
+  });
+
+  test("evicts a dead cached control app-server and retries archiveNativeSession once", async () => {
+    let spawnCount = 0;
+    let firstServerArchiveCalls = 0;
+    const secondServerRequests: Array<{ method: string; params: unknown }> = [];
+
+    const firstServer = createFakeCodexAppServer({
+      "thread/archive": (params) => {
+        firstServerArchiveCalls += 1;
+        if (firstServerArchiveCalls === 1) {
+          return { thread: { id: (params as { threadId?: string }).threadId } };
+        }
+        queueMicrotask(() => firstServer.child.emit("exit", 1, null));
+        return new Promise(() => undefined);
+      },
+    });
+    const secondServer = createFakeCodexAppServer({
+      "thread/archive": (params) => {
+        secondServerRequests.push({ method: "thread/archive", params });
+        return { thread: { id: (params as { threadId?: string }).threadId } };
+      },
+    });
+
+    const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+      appServerProcess: createFakeCodexAppServerProcess(() => {
+        spawnCount += 1;
+        return spawnCount === 1 ? firstServer.child : secondServer.child;
+      }),
+    });
+
+    try {
+      await provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-warmup",
+      });
+      expect(spawnCount).toBe(1);
+
+      await provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-retry",
+      });
+
+      expect(spawnCount).toBe(2);
+      expect(secondServerRequests).toEqual([
+        { method: "thread/archive", params: { threadId: "thread-retry" } },
+      ]);
+      firstServer.assertNoErrors();
+      secondServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
+  });
+
+  test("does not retry thread/archive on CodexAppServerRpcError", async () => {
+    let spawnCount = 0;
+    const appServer = createFakeCodexAppServer({
+      "thread/archive": () => ({
+        __jsonRpcError: { code: -32600, message: "archive rejected" },
+      }),
+    });
+    const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+      appServerProcess: createFakeCodexAppServerProcess(() => {
+        spawnCount += 1;
+        return appServer.child;
+      }),
+    });
+
+    try {
+      const error = await provider
+        .archiveNativeSession({
+          provider: "codex",
+          sessionId: "thread-rpc-error",
+        })
+        .catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(CodexAppServerRpcError);
+      expect((error as CodexAppServerRpcError).message).toBe("archive rejected");
+      expect(spawnCount).toBe(1);
+      appServer.assertNoErrors();
+    } finally {
+      await provider.shutdown();
+    }
+  });
+
+  test("shutdown is idempotent, disposes cached control app-server, and rejects subsequent archive calls", async () => {
+    let spawnCount = 0;
+    const appServer = createFakeCodexAppServer({
+      "thread/archive": (params) => ({
+        thread: { id: (params as { threadId?: string }).threadId },
+      }),
+    });
+    const killSpy = vi.spyOn(appServer.child, "kill");
+    const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+      appServerProcess: createFakeCodexAppServerProcess(() => {
+        spawnCount += 1;
+        return appServer.child;
+      }),
+    });
+
+    await provider.archiveNativeSession({
+      provider: "codex",
+      sessionId: "thread-before-shutdown",
+    });
+    expect(spawnCount).toBe(1);
+
+    await provider.shutdown();
+    await provider.shutdown();
+
+    expect(killSpy).toHaveBeenCalledTimes(1);
+    expect(killSpy).toHaveBeenCalledWith("SIGTERM");
+    await expect(
+      provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-after-shutdown",
+      }),
+    ).rejects.toBeInstanceOf(CodexAppServerClosedError);
+    expect(spawnCount).toBe(1);
+    appServer.assertNoErrors();
+  });
+
+  test("shutdown aborts an in-flight control app-server startup and rejects subsequent archive calls", async () => {
+    let spawnCount = 0;
+    const appServer = createFakeCodexAppServer({
+      initialize: () => new Promise(() => undefined),
+    });
+    const killSpy = vi.spyOn(appServer.child, "kill");
+    const provider = new CodexAppServerAgentClient(createTestLogger(), undefined, {
+      appServerProcess: createFakeCodexAppServerProcess(() => {
+        spawnCount += 1;
+        return appServer.child;
+      }),
+    });
+
+    const pendingArchive = provider.archiveNativeSession({
+      provider: "codex",
+      sessionId: "thread-during-startup",
+    });
+
+    await appServer.waitForRequest("initialize");
+    expect(spawnCount).toBe(1);
+
+    await provider.shutdown();
+    await provider.shutdown();
+
+    await expect(pendingArchive).rejects.toThrow();
+    expect(killSpy).toHaveBeenCalledWith("SIGTERM");
+    await expect(
+      provider.archiveNativeSession({
+        provider: "codex",
+        sessionId: "thread-after-aborted-startup",
+      }),
+    ).rejects.toBeInstanceOf(CodexAppServerClosedError);
+    expect(spawnCount).toBe(1);
     appServer.assertNoErrors();
   });
 

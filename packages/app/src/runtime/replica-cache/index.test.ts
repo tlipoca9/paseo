@@ -1585,3 +1585,63 @@ it("discards the agent cursor when a pre-metadata agent row is restored", async 
   expect(restored.checkpoint).toEqual({ projects: baseline.checkpoint.projects });
   expect(restored.agents.size).toBe(0);
 });
+
+it("persists, restores, tolerates legacy absence, and clears agent activity across cache reopen", async () => {
+  const storage = new MemoryStorage();
+  const writer = createCache(storage);
+  const checkpoint: DirectoryCheckpoint = {
+    agents: { generation: "g", afterSeq: 12 },
+    projects: { generation: "g", afterSeq: 4 },
+  };
+  const activity = {
+    delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+    plugins: { running: 1, needsInput: 0 },
+    stoppableCount: 2,
+  };
+  const baseline = directory(checkpoint);
+  baseline.agents.set("agent-1", { ...agent(), activity });
+  commitDirectory(writer, SERVER_ID, baseline);
+  await writer.flush();
+
+  const restoredDirectory = await createCache(storage).readDirectory(SERVER_ID);
+  expect(restoredDirectory.agents.get("agent-1")?.activity).toEqual(activity);
+  expect(restoredDirectory.checkpoint).toEqual(checkpoint);
+  expect((await createCache(storage).readAgent(SERVER_ID, "agent-1"))?.activity).toEqual(activity);
+
+  // Legacy cached row without `activity` must load cleanly without invalidating the agent cursor.
+  const key = `${SERVER_ID}:agent:agent-1`;
+  const row = storage.rows.get(key)!;
+  const legacyPayload = JSON.parse(row.payload) as { snapshot: Record<string, unknown> };
+  delete legacyPayload.snapshot.activity;
+  storage.rows.set(key, { ...row, payload: JSON.stringify(legacyPayload) });
+
+  const restoredLegacy = await createCache(storage).readDirectory(SERVER_ID);
+  expect(restoredLegacy.checkpoint).toEqual(checkpoint);
+  expect(restoredLegacy.agents.get("agent-1")).toBeDefined();
+  expect(restoredLegacy.agents.get("agent-1")?.activity).toBeUndefined();
+
+  // Re-write with activity, then clear activity to undefined and verify reload clears it cleanly.
+  const updater = createCache(storage);
+  updater.commitDirectoryMutations(
+    SERVER_ID,
+    [{ kind: "agent", type: "upsert", id: "agent-1", value: { ...agent(), activity } }],
+    checkpoint,
+  );
+  await updater.flush();
+  expect((await createCache(storage).readAgent(SERVER_ID, "agent-1"))?.activity).toEqual(activity);
+
+  updater.commitDirectoryMutations(
+    SERVER_ID,
+    [{ kind: "agent", type: "upsert", id: "agent-1", value: { ...agent(), activity: undefined } }],
+    checkpoint,
+  );
+  await updater.flush();
+
+  const clearedRow = storage.rows.get(key)!;
+  const clearedPayload = JSON.parse(clearedRow.payload) as { snapshot: Record<string, unknown> };
+  expect("activity" in clearedPayload.snapshot).toBe(false);
+
+  const restoredCleared = await createCache(storage).readDirectory(SERVER_ID);
+  expect(restoredCleared.checkpoint).toEqual(checkpoint);
+  expect(restoredCleared.agents.get("agent-1")?.activity).toBeUndefined();
+});

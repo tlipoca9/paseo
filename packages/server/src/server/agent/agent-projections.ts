@@ -276,11 +276,19 @@ function visibleStoredBackgroundWork(
   return record.internal || record.archivedAt ? undefined : summary;
 }
 
+function visibleStoredActivity(
+  record: StoredAgentRecord,
+  activity: AgentSnapshotPayload["activity"],
+): AgentSnapshotPayload["activity"] {
+  return record.internal || record.background || record.archivedAt ? undefined : activity;
+}
+
 export function buildStoredAgentPayload(
   record: StoredAgentRecord,
   validProviders: Iterable<AgentProvider>,
   effectiveOptionsFor: EffectiveOptionsResolver,
   backgroundWork?: AgentSnapshotPayload["backgroundWork"],
+  activity?: AgentSnapshotPayload["activity"],
 ): AgentSnapshotPayload {
   const defaultCapabilities = {
     supportsStreaming: false,
@@ -305,6 +313,8 @@ export function buildStoredAgentPayload(
     buildStoredPersistenceHandle(record, validProviders),
   );
 
+  const resolvedActivity = visibleStoredActivity(record, activity);
+
   return {
     id: record.id,
     provider: record.provider,
@@ -322,6 +332,7 @@ export function buildStoredAgentPayload(
     lastUserMessageAt: lastUserMessageAt ? lastUserMessageAt.toISOString() : null,
     status: record.lastStatus,
     backgroundWork: visibleStoredBackgroundWork(record, backgroundWork),
+    ...(resolvedActivity ? { activity: resolvedActivity } : {}),
     capabilities: defaultCapabilities,
     currentModeId: record.lastModeId ?? null,
     availableModes: [],

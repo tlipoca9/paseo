@@ -262,6 +262,10 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
       options.expandedSeqStarts && options.expandedSeqStarts.length > 0
         ? new Set(options.expandedSeqStarts)
         : undefined;
+    const hydrateToolNames =
+      options.hydrateToolNames && options.hydrateToolNames.size > 0
+        ? options.hydrateToolNames
+        : undefined;
     return fetchTimelinePage({
       history: {
         epoch: state.epoch,
@@ -285,6 +289,9 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
             seqStart: row.seqStart,
             mode,
             hasBlob,
+            toolStatus: row.item.type === "tool_call" ? row.item.status : undefined,
+            toolName: row.item.type === "tool_call" ? row.item.name : undefined,
+            hydrateToolNames,
             expandedSeqStarts,
           });
           if (hydrate) return row;

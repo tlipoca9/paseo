@@ -34,6 +34,7 @@ import type {
   McpToolsListPayload,
   QueuedAgentMessagePayload,
 } from "@getpaseo/protocol/messages";
+import { assertValidOrderedQueueIds } from "@getpaseo/protocol/agent-queue-reorder";
 import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
 import {
   type CollectionState,
@@ -68,6 +69,7 @@ import type { AgentAttentionNotificationPayload } from "@getpaseo/protocol/agent
 import type { NotificationPreferences } from "@getpaseo/protocol/notification-preferences";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
 import type {
+  AgentActivityStopScope,
   AgentRefreshedStatusPayloadSchema,
   CheckoutRenameBranchResponseSchema,
   RenameTerminalResponseSchema,
@@ -145,7 +147,6 @@ import type {
   ArchiveWorkspaceResponseMessage,
   WorkspaceSetupStatusResponseMessage,
   ListCommandsResponse,
-  ListAgentExtensionsResponse,
   ListProviderFeaturesResponseMessage,
   ProviderControlsListResponseMessage,
   ListProviderModelsResponseMessage,
@@ -948,7 +949,6 @@ type WriteProjectConfigPayload = Extract<
 >["payload"];
 
 type ListCommandsPayload = ListCommandsResponse["payload"];
-export type ListAgentExtensionsPayload = ListAgentExtensionsResponse["payload"];
 type ListCommandsDraftConfig = Pick<
   AgentSessionConfig,
   "provider" | "cwd" | "modeId" | "model" | "thinkingOptionId" | "featureValues" | "providerOptions"
@@ -1159,10 +1159,7 @@ type SearchSessionRecallRequest = Extract<
   SessionInboundMessage,
   { type: "search_session_recall_request" }
 >;
-export type SearchSessionRecallOptions = Omit<
-  SearchSessionRecallRequest,
-  "type" | "requestId"
-> & {
+export type SearchSessionRecallOptions = Omit<SearchSessionRecallRequest, "type" | "requestId"> & {
   requestId?: string;
   signal?: AbortSignal;
   timeout?: number;
@@ -1171,10 +1168,7 @@ export type GetSessionRecapPayload = Extract<
   SessionOutboundMessage,
   { type: "get_session_recap_response" }
 >["payload"];
-type GetSessionRecapRequest = Extract<
-  SessionInboundMessage,
-  { type: "get_session_recap_request" }
->;
+type GetSessionRecapRequest = Extract<SessionInboundMessage, { type: "get_session_recap_request" }>;
 export type GetSessionRecapOptions = Omit<GetSessionRecapRequest, "type" | "requestId"> & {
   requestId?: string;
   signal?: AbortSignal;
@@ -1404,6 +1398,20 @@ type CorrelatedResponsePayload<TType extends CorrelatedResponseType> =
 export type AgentBackgroundWorkListPayload =
   CorrelatedResponsePayload<"agent.background_work.list.response">;
 export type AgentBackgroundWorkItem = AgentBackgroundWorkListPayload["items"][number];
+export type { AgentActivityStopScope };
+export interface StopAgentActivityInput {
+  agentId: string;
+  scope: AgentActivityStopScope;
+  pluginId?: string;
+  itemId?: string;
+  requestId?: string;
+  timeout?: number;
+}
+export interface StopAgentActivityResult {
+  agentId: string;
+  stoppedCount: number;
+  failedCount: number;
+}
 export type AgentFinishSubscriptionsListPayload =
   CorrelatedResponsePayload<"agent.finish_subscriptions.list.response">;
 export type AgentFinishSubscriptionItem = AgentFinishSubscriptionsListPayload["items"][number];
@@ -1421,6 +1429,10 @@ export type AgentQueuePromotePayload = CorrelatedResponsePayload<"agent.queue.pr
 export type AgentQueuePromoteResult =
   | { promoted: true }
   | { promoted: false; reason: "not_found" | "already_dispatching" };
+export type AgentQueueReorderPayload = CorrelatedResponsePayload<"agent.queue.reorder.response">;
+export type AgentQueueReorderResult =
+  | { reordered: true }
+  | { reordered: false; reason: "not_found" | "already_dispatching" };
 
 type PluginCatalogResponseEntry =
   CorrelatedResponsePayload<"plugin.catalog.get.response">["plugins"][number];
@@ -4719,6 +4731,31 @@ export class DaemonClientCore {
     if (payload.error) throw new Error(payload.error);
   }
 
+  async stopAgentActivity(input: StopAgentActivityInput): Promise<StopAgentActivityResult> {
+    // COMPAT(agentActivityStop): added after v0.19.2; remove gate once daemon floor includes agentActivityStop.
+    if (this.lastServerInfoMessage?.features?.agentActivityStop !== true) {
+      throw new Error("Update the host to stop agent activity.");
+    }
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.activity.stop.response">({
+        requestId: input.requestId,
+        timeout: input.timeout ?? 30000,
+        message: {
+          type: "agent.activity.stop.request",
+          agentId: input.agentId,
+          scope: input.scope,
+          ...(input.pluginId !== undefined ? { pluginId: input.pluginId } : {}),
+          ...(input.itemId !== undefined ? { itemId: input.itemId } : {}),
+        },
+      });
+    if (payload.error) throw new Error(payload.error);
+    return {
+      agentId: payload.agentId,
+      stoppedCount: payload.stoppedCount,
+      failedCount: payload.failedCount,
+    };
+  }
+
   observeAgentBackgroundWork(
     options: { signal?: AbortSignal } = {},
   ): OwnedSubscription<CorrelatedResponsePayload<"session.events.set_subscription.response">> {
@@ -4854,10 +4891,40 @@ export class DaemonClientCore {
     return { promoted: false, reason: payload.reason };
   }
 
+  async reorderAgentQueue(
+    agentId: string,
+    orderedIds: readonly string[],
+    options: { requestId?: string; timeout?: number } = {},
+  ): Promise<AgentQueueReorderResult> {
+    this.assertAgentMessageQueueReorderSupported();
+    assertValidOrderedQueueIds(orderedIds);
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.queue.reorder.response">({
+        requestId: options.requestId,
+        timeout: options.timeout,
+        message: {
+          type: "agent.queue.reorder.request",
+          agentId,
+          orderedIds: [...orderedIds],
+        },
+      });
+    if (payload.error) throw new Error(payload.error);
+    if (payload.reordered) return { reordered: true };
+    if (!payload.reason) throw new Error("Missing queue reorder failure reason.");
+    return { reordered: false, reason: payload.reason };
+  }
+
   private assertAgentMessageQueueSupported(): void {
     // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
     if (this.lastServerInfoMessage?.features?.agentMessageQueue !== true) {
       throw new Error("Update the host to view or manage an agent's message queue.");
+    }
+  }
+
+  private assertAgentMessageQueueReorderSupported(): void {
+    this.assertAgentMessageQueueSupported();
+    if (this.lastServerInfoMessage?.features?.agentMessageQueueReorder !== true) {
+      throw new Error("Update the host to reorder an agent's message queue.");
     }
   }
 
@@ -7441,20 +7508,6 @@ export class DaemonClientCore {
         ...(options.draftConfig ? { draftConfig: options.draftConfig } : {}),
       },
       responseType: "list_commands_response",
-    });
-  }
-
-  async listAgentExtensions(
-    agentId: string,
-    requestId?: string,
-  ): Promise<ListAgentExtensionsPayload> {
-    return this.sendCorrelatedSessionRequest({
-      requestId,
-      message: {
-        type: "list_agent_extensions_request",
-        agentId,
-      },
-      responseType: "list_agent_extensions_response",
     });
   }
 

@@ -190,6 +190,11 @@ export const fr: TranslationResources = {
     queue: {
       title: "Messages en attente",
       edit: "Modifier le message en attente",
+      reorder: "Réorganiser le message en attente",
+      dragPickedUp: "Message en attente saisi à la position {{position}} sur {{total}}",
+      dragMoved: "Déplacé à la position {{position}} sur {{total}}",
+      dragDropped: "Message en attente déposé à la position {{position}} sur {{total}}",
+      dragCancelled: "Réorganisation annulée",
       sendNow: "Envoyer maintenant le message en attente",
       cancel: "Annuler le message en attente",
       paused: "File en pause jusqu'à l'envoi d'un message",
@@ -468,6 +473,29 @@ export const fr: TranslationResources = {
       shell: "Shell",
       monitor: "Surveillance",
       other: "Autre travail",
+    },
+    agentActivity: {
+      delegatedRunningOne: "1 sous-agent en cours",
+      delegatedRunningMany: "{{count}} sous-agents en cours",
+      delegatedNeedsInputOne: "1 sous-agent attend une confirmation",
+      delegatedNeedsInputMany: "{{count}} sous-agents attendent une confirmation",
+      waitingCallbacksOne: "En attente de 1 sous-agent",
+      waitingCallbacksMany: "En attente de {{count}} sous-agents",
+      pluginRunningOne: "1 tâche en arrière-plan en cours",
+      pluginRunningMany: "{{count}} tâches en arrière-plan en cours",
+      pluginNeedsInputOne: "1 tâche en arrière-plan attend une confirmation",
+      pluginNeedsInputMany: "{{count}} tâches en arrière-plan attendent une confirmation",
+      permissionPendingOne: "En attente d’autorisation",
+      permissionPendingMany: "En attente de {{count}} autorisations",
+      stop: "Arrêter",
+      stopping: "Arrêt…",
+      stopAccessibilityOne: "Arrêter 1 tâche active",
+      stopAccessibilityMany: "Arrêter {{count}} tâches actives",
+      stopPartialFailure: "{{stopped}} arrêtées, mais {{failed}} n’ont pas pu être arrêtées.",
+      stopFailedOne: "Impossible d’arrêter 1 tâche active.",
+      stopFailedMany: "Impossible d’arrêter {{failed}} tâches actives.",
+      stopError: "Impossible d’arrêter les tâches actives.",
+      stopErrorWithReason: "Impossible d’arrêter les tâches actives : {{message}}",
     },
     todo: {
       title: "Tâches",
@@ -886,6 +914,28 @@ export const fr: TranslationResources = {
         archiveRunningAgentTitle: "Archiver l’agent en cours ?",
         archiveRunningAgentMessage:
           "Cet agent est toujours en cours d’exécution. L’archiver arrêtera l’agent et fermera l’onglet.",
+        archiveActiveAgentTitle: "Archiver l’agent actif ?",
+        archiveActiveAgentMessage:
+          "Cet agent a encore des tâches actives ({{details}}). L’archiver arrêtera ces tâches et fermera l’onglet.",
+        bulkActiveAgentsOne:
+          "1 onglet d’agent a encore des tâches actives ({{details}}) et celles-ci seront arrêtées.",
+        bulkActiveAgentsMany:
+          "{{count}} onglets d’agent ont encore des tâches actives ({{details}}) et celles-ci seront arrêtées.",
+        closeGuard: {
+          ownTurnRunning: "Tour propre en cours",
+          passiveBackgroundWork: "Tâche en arrière-plan",
+          archiveSubagentTitle: "Archiver le sous-agent ?",
+          archiveRunningSubagentTitle: "Archiver le sous-agent en cours ?",
+          archiveActiveSubagentTitle: "Archiver le sous-agent actif ?",
+          archiveSubagentIdleMessage: "Retirer {{label}} de la piste. Le sous-agent sera archivé.",
+          archiveSubagentRunningMessage:
+            "{{label}} est toujours en cours d’exécution. L’archiver arrêtera le sous-agent et le retirera de la piste.",
+          archiveSubagentPassiveBackgroundMessage:
+            "L’archivage de {{label}} arrêtera ses tâches en arrière-plan et le retirera de la piste.",
+          archiveSubagentActiveMessage:
+            "{{label}} a encore des tâches actives ({{details}}). L’archiver arrêtera ces tâches et le retirera de la piste.",
+          fallbackSubagentLabel: "ce sous-agent",
+        },
         closeTabsLeftTitle: "Fermer les onglets à gauche ?",
         closeTabsRightTitle: "Fermer les onglets à droite ?",
         closeOtherTabsTitle: "Fermer les autres onglets ?",
@@ -3265,7 +3315,8 @@ export const fr: TranslationResources = {
         contentWidthFull: "Pleine largeur",
         contentWidthCustom: "Largeur personnalisée · {{width}} px",
         desktopSidebarMode: "Style de barre latérale",
-        desktopSidebarModeHint: "La barre d’icônes garde les actions principales accessibles et ouvre la liste à la demande",
+        desktopSidebarModeHint:
+          "La barre d’icônes garde les actions principales accessibles et ouvre la liste à la demande",
         desktopSidebarModeRail: "Barre d’icônes",
         desktopSidebarModeDock: "Barre complète",
         startupHome: "Page de démarrage",

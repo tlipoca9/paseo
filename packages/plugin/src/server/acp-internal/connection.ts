@@ -614,6 +614,7 @@ interface ActivePrompt {
 const DEFAULT_DEFERRED_SETTLE_DELAY_MS = 500;
 const DEFAULT_INTERRUPT_GRACE_MS = 10_000;
 const DEFAULT_INTERRUPT_KILL_GRACE_MS = 2_000;
+const DEFAULT_CLOSE_KILL_GRACE_MS = 1_000;
 const SESSION_SCAN_LIMIT = 500;
 const EXTRA_SESSION_SCAN_BUDGET_MS = 2_000;
 // COMPAT(acpAutoAccept): added in v0.17.4, remove after 2027-05-23. The generic ACP adapter saves
@@ -1402,7 +1403,10 @@ class AcpRuntime {
     if (!child || this.processFailed) return;
     if (child.exitCode !== null || child.signalCode !== null) return;
     const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-    const killGraceMs = options?.killGraceMs ?? 1_000;
+    const killGraceMs =
+      options?.killGraceMs ??
+      this.options.options.acpOptions?.closeKillGraceMs ??
+      DEFAULT_CLOSE_KILL_GRACE_MS;
     await terminateProcess(child, "SIGTERM");
     if (await settlesWithin(closed, killGraceMs)) return;
     await terminateProcess(child);

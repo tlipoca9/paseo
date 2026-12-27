@@ -189,6 +189,11 @@ export const ja: TranslationResources = {
     queue: {
       title: "キュー内のメッセージ",
       edit: "キュー内のメッセージを編集",
+      reorder: "キュー内のメッセージの順序を変更",
+      dragPickedUp: "{{total}} 件中 {{position}} 番目のキュー内メッセージをつかみました",
+      dragMoved: "{{total}} 件中 {{position}} 番目に移動しました",
+      dragDropped: "{{total}} 件中 {{position}} 番目に配置しました",
+      dragCancelled: "並べ替えをキャンセルしました",
       sendNow: "キュー内のメッセージを今すぐ送信",
       cancel: "キュー内のメッセージを取り消す",
       paused: "メッセージを送信するまでキューは一時停止します",
@@ -468,6 +473,29 @@ export const ja: TranslationResources = {
       shell: "シェル",
       monitor: "監視",
       other: "その他の作業",
+    },
+    agentActivity: {
+      delegatedRunningOne: "サブエージェント1件実行中",
+      delegatedRunningMany: "サブエージェント{{count}}件実行中",
+      delegatedNeedsInputOne: "サブエージェント1件が入力待ち",
+      delegatedNeedsInputMany: "サブエージェント{{count}}件が入力待ち",
+      waitingCallbacksOne: "サブエージェント1件の完了待ち",
+      waitingCallbacksMany: "サブエージェント{{count}}件の完了待ち",
+      pluginRunningOne: "バックグラウンドタスク1件実行中",
+      pluginRunningMany: "バックグラウンドタスク{{count}}件実行中",
+      pluginNeedsInputOne: "バックグラウンドタスク1件が入力待ち",
+      pluginNeedsInputMany: "バックグラウンドタスク{{count}}件が入力待ち",
+      permissionPendingOne: "許可待ち",
+      permissionPendingMany: "許可待ち（{{count}}件）",
+      stop: "停止",
+      stopping: "停止中…",
+      stopAccessibilityOne: "実行中のタスク1件を停止",
+      stopAccessibilityMany: "実行中のタスク{{count}}件を停止",
+      stopPartialFailure: "{{stopped}}件を停止しましたが、{{failed}}件は停止できませんでした。",
+      stopFailedOne: "実行中のタスク1件を停止できませんでした。",
+      stopFailedMany: "実行中のタスク{{failed}}件を停止できませんでした。",
+      stopError: "実行中の作業を停止できませんでした。",
+      stopErrorWithReason: "実行中の作業を停止できませんでした：{{message}}",
     },
     todo: {
       title: "タスク",
@@ -884,6 +912,29 @@ export const ja: TranslationResources = {
         archiveRunningAgentTitle: "実行中のエージェントをアーカイブしますか？",
         archiveRunningAgentMessage:
           "このエージェントはまだ実行中です。アーカイブするとエージェントが停止してタブが閉じられます。",
+        archiveActiveAgentTitle: "アクティブなエージェントをアーカイブしますか？",
+        archiveActiveAgentMessage:
+          "このエージェントにはまだアクティブな作業（{{details}}）があります。アーカイブするとこれらの作業が停止され、タブが閉じられます。",
+        bulkActiveAgentsOne:
+          "1 件のエージェントタブにアクティブな作業（{{details}}）があり、停止されます。",
+        bulkActiveAgentsMany:
+          "{{count}} 件のエージェントタブにアクティブな作業（{{details}}）があり、停止されます。",
+        closeGuard: {
+          ownTurnRunning: "自身のターンを実行中",
+          passiveBackgroundWork: "バックグラウンド作業",
+          archiveSubagentTitle: "サブエージェントをアーカイブしますか？",
+          archiveRunningSubagentTitle: "実行中のサブエージェントをアーカイブしますか？",
+          archiveActiveSubagentTitle: "アクティブなサブエージェントをアーカイブしますか？",
+          archiveSubagentIdleMessage:
+            "{{label}} をトラックから削除します。このサブエージェントはアーカイブされます。",
+          archiveSubagentRunningMessage:
+            "{{label}} はまだ実行中です。アーカイブするとサブエージェントが停止され、トラックから削除されます。",
+          archiveSubagentPassiveBackgroundMessage:
+            "{{label}} をアーカイブするとバックグラウンド作業が停止され、トラックから削除されます。",
+          archiveSubagentActiveMessage:
+            "{{label}} にはまだアクティブな作業（{{details}}）があります。アーカイブするとこれらの作業が停止され、トラックから削除されます。",
+          fallbackSubagentLabel: "このサブエージェント",
+        },
         closeTabsLeftTitle: "左のタブを閉じますか？",
         closeTabsRightTitle: "右のタブを閉じますか？",
         closeOtherTabsTitle: "他のタブを閉じますか？",

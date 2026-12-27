@@ -60,8 +60,7 @@ function toStoredRecord(
     identity: projectionItemIdentity(row.item),
     turn_id: row.turnId ?? null,
     item_type: row.item.type,
-    client_message_id:
-      row.item.type === "user_message" ? (row.item.clientMessageId ?? null) : null,
+    client_message_id: row.item.type === "user_message" ? (row.item.clientMessageId ?? null) : null,
     row: encoded.skeletonJson,
     timestamp: encoded.timestamp,
     summary: encoded.summary,
@@ -123,6 +122,32 @@ describe("timeline v3 row codec", () => {
         },
         customExtra: "kept",
       }),
+    },
+    {
+      name: "user_message with uploaded image attachments",
+      externalize: false,
+      row: makeProjectedRow(
+        {
+          type: "user_message",
+          text: "Inspect this screenshot",
+          messageId: "msg-img-1",
+          clientMessageId: "client-img-1",
+          images: [
+            {
+              id: "upload_abc",
+              fileName: "board.png",
+              mimeType: "image/png",
+              size: 42_000,
+              path: "/tmp/uploads/upload_abc/board.png",
+            },
+          ],
+        },
+        {
+          provider: "antigravity",
+          turnId: "acp:client-img-1",
+          providerMessageId: "client-img-1",
+        },
+      ),
     },
     {
       name: "large user_message with providerPromptText and NUL/surrogates",
@@ -451,6 +476,143 @@ describe("timeline v3 row codec", () => {
         seqStart: 42,
         mode: "skeleton",
         hasBlob: true,
+        expandedSeqStarts: expandedSet,
+      }),
+    ).toBe(true);
+  });
+
+  it("decides hydration cleanly in mobile_digest mode", () => {
+    const hydrateToolNames = new Set(["codex_retry", "antigravity_quota_wait"]);
+    const expandedSet = new Set([99]);
+
+    // Spilled envelopes always hydrate metadata/payload (including tool_call and reasoning).
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 1,
+        mode: "mobile_digest",
+        hasBlob: true,
+        hasSpilledEnvelope: true,
+        toolStatus: "completed",
+        toolName: "shell",
+        hydrateToolNames,
+      }),
+    ).toBe(true);
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "reasoning",
+        seqStart: 2,
+        mode: "mobile_digest",
+        hasBlob: false,
+        hasSpilledEnvelope: true,
+      }),
+    ).toBe(true);
+
+    // Non-spilled reasoning never hydrates (0 text chunks, 0 blobs).
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "reasoning",
+        seqStart: 3,
+        mode: "mobile_digest",
+        hasBlob: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "reasoning",
+        seqStart: 4,
+        mode: "mobile_digest",
+        hasBlob: true,
+      }),
+    ).toBe(false);
+
+    // Non-spilled tool_call hydrates ONLY on failed or running+hydrateToolNames.
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 5,
+        mode: "mobile_digest",
+        hasBlob: true,
+        toolStatus: "failed",
+        toolName: "shell",
+        hydrateToolNames,
+      }),
+    ).toBe(true);
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 6,
+        mode: "mobile_digest",
+        hasBlob: true,
+        toolStatus: "running",
+        toolName: "codex_retry",
+        hydrateToolNames,
+      }),
+    ).toBe(true);
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 7,
+        mode: "mobile_digest",
+        hasBlob: true,
+        toolStatus: "completed",
+        toolName: "codex_retry",
+        hydrateToolNames,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 8,
+        mode: "mobile_digest",
+        hasBlob: false,
+        toolStatus: "running",
+        toolName: "shell",
+        hydrateToolNames,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 9,
+        mode: "mobile_digest",
+        hasBlob: false,
+        toolStatus: "canceled",
+        toolName: "codex_retry",
+        hydrateToolNames,
+      }),
+    ).toBe(false);
+
+    // All user-visible / non-process item types hydrate in full.
+    for (const itemType of [
+      "user_message",
+      "assistant_message",
+      "notification",
+      "error",
+      "todo",
+      "compaction",
+      "provider_switch",
+      "plugin",
+    ]) {
+      expect(
+        shouldHydrateStoredRow({
+          itemType,
+          seqStart: 10,
+          mode: "mobile_digest",
+          hasBlob: true,
+        }),
+      ).toBe(true);
+    }
+
+    // Explicit expandedSeqStarts override still applies.
+    expect(
+      shouldHydrateStoredRow({
+        itemType: "tool_call",
+        seqStart: 99,
+        mode: "mobile_digest",
+        hasBlob: true,
+        toolStatus: "completed",
+        toolName: "shell",
         expandedSeqStarts: expandedSet,
       }),
     ).toBe(true);

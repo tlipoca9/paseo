@@ -77,6 +77,19 @@ export interface PluginTheme {
 
 export type WorkspaceIndicator = "needs_input" | "failed" | "running" | "attention" | "done";
 
+export interface PluginAgentActivitySnapshot {
+  readonly effectiveBucket: WorkspaceIndicator;
+  readonly delegated: {
+    readonly running: number;
+    readonly needsInput: number;
+    readonly waitingCallbacks: number;
+  };
+  readonly plugins: {
+    readonly running: number;
+    readonly needsInput: number;
+  };
+}
+
 export interface PluginWorkspaceSnapshot {
   readonly ref: WorkspaceRef;
   readonly hostId: string;
@@ -141,6 +154,7 @@ export interface PluginAgentSnapshot {
   readonly labels: Readonly<Record<string, string>>;
   /** Structured data plugins store on the agent. */
   readonly metadata: Readonly<Record<string, JsonValue>>;
+  readonly activity?: PluginAgentActivitySnapshot;
 }
 
 export interface PluginThemeColors {

@@ -21,10 +21,36 @@ import { ChevronRight } from "lucide-react-native";
 import { useProviderIcon } from "@/components/provider-icons";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { useArchiveAgent } from "@/hooks/use-archive-agent";
+import {
+  inspectAgentCloseGuard,
+  resolveCloseAgentConfirmation,
+  type CloseGuardAgentInput,
+} from "@/agent-activity";
 import { HighlightedText } from "@/components/ui/highlighted-text";
 import { ArchivedBadge } from "@/components/archived-badge";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 import { findHighlightRanges } from "@/components/ui/highlighted-text-segments";
+
+function toAgentListCloseGuardInput(agent: AggregatedAgent): CloseGuardAgentInput {
+  const session = useSessionStore.getState().sessions[agent.serverId];
+  const liveAgent = session?.agents?.get(agent.id) ?? session?.agentDetails?.get(agent.id);
+  if (liveAgent) {
+    return {
+      status: liveAgent.status,
+      isTurnActive: liveAgent.turn.phase === "open",
+      backgroundWork: liveAgent.backgroundWork,
+      pendingPermissionCount: liveAgent.pendingPermissions.length,
+      activity: liveAgent.activity,
+    };
+  }
+  return {
+    status: agent.status,
+    isTurnActive: agent.turn.phase === "open",
+    backgroundWork: agent.backgroundWork,
+    pendingPermissionCount: agent.pendingPermissionCount,
+    activity: agent.activity,
+  };
+}
 
 interface AgentListProps {
   agents: AggregatedAgent[];
@@ -376,8 +402,8 @@ export function AgentList({
 
   const handleAgentLongPress = useCallback(
     (agent: AggregatedAgent) => {
-      const isRunning = agent.status === "running";
-      if (isRunning) {
+      const guard = inspectAgentCloseGuard(toAgentListCloseGuardInput(agent));
+      if (guard.needsConfirmation) {
         setActionAgent(agent);
         return;
       }
@@ -517,7 +543,18 @@ export function AgentList({
             <Text style={styles.sheetTitle}>
               {isActionDaemonUnavailable
                 ? t("agentList.archiveSheet.hostOffline")
-                : t("agentList.archiveSheet.runningAgent")}
+                : (() => {
+                    if (!actionAgent) return t("agentList.archiveSheet.runningAgent");
+                    const input = toAgentListCloseGuardInput(actionAgent);
+                    const guard = inspectAgentCloseGuard(input);
+                    if (!guard.ownTurnRunning) {
+                      return (
+                        resolveCloseAgentConfirmation(input, t)?.message ??
+                        t("agentList.archiveSheet.runningAgent")
+                      );
+                    }
+                    return t("agentList.archiveSheet.runningAgent");
+                  })()}
             </Text>
             <View style={styles.sheetButtonRow}>
               <Pressable

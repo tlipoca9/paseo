@@ -252,6 +252,9 @@ export function createAntigravityProvider(): ProviderRegistration {
       perModelThinkingOptions: true,
       waitForInitialCommands: true,
       loadReplayQuietPeriodMs: 200,
+      // Settled `agy acp` exits cleanly in ~0.6-1.3s while shutting down its MCP children;
+      // 2.5s avoids SIGKILL while keeping worst-case close (1s + 2.5s + 1s = 4.5s) under 5s.
+      closeKillGraceMs: 2_500,
       includeToolCall: (toolCall) => !relayedSubagentToolCallId.test(toolCall.id),
       // agy 1.5+ supports steering an active turn via a concurrent session/prompt RPC without session/cancel.
       steerActivePrompt: true,

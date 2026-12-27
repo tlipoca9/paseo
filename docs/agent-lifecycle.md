@@ -156,7 +156,7 @@ Agent-originated messages and automatic notifications share a recipient-daemon d
 
 Any sender picks `queue`, `steer`, or `interrupt` with `activeTurnBehavior`. Agent senders and finish notifications default to `steer` (falling back to `queue` on providers without `steerActiveTurn`); non-agent senders (app, CLI, plugins, Hub, top-level MCP) default to `interrupt` (or `steer` in composer settings). Each kind of prompt is released this way:
 
-- **`queue`** waits for any running or starting turn (including compaction) to end on its own or fail, then delivers the queued prompts together. The daemon releases it when it observes the recipient settle; a two-second timer also retries. On an idle recipient, agent messages wait two quiet seconds (steady arrivals cannot hold that window open past ten seconds); a non-agent queued message skips that quiet window and starts a turn at once. A non-agent queued message is sent unwrapped when dispatched alone, and in a `kind="user-message"` envelope when it shares a prompt with other messages.
+- **`queue`** waits for any running or starting turn (including compaction) to end on its own or fail. Queued human prompts dispatch one turn at a time in queue order (unwrapped, unless carrying reserved marker syntax); queued agent messages and finish notifications coalesce into a shared batch when adjacent and mode-compatible. The daemon releases the next ready boundary group when it observes the recipient settle; a two-second timer also retries. On an idle recipient, agent messages wait two quiet seconds (steady arrivals cannot hold that window open past ten seconds); a non-agent queued message skips that quiet window and starts a turn at once.
 - **`steer`** from an agent sender enters the running turn without cutting it, carrying earlier agent-queued messages ahead of it while leaving human-queued items untouched in the queue. Finish notifications batch across the two-second quiet window before steering so parallel completions arrive together. If the provider cannot steer (`canSteer` is false, e.g., ACP agents) or rejects steering mid-turn without ending the turn, the daemon keeps the message queued until the turn ends rather than interrupting it.
 - **`interrupt`** is dispatched at admission the same way, replacing the running turn and carrying earlier non-human-queued messages ahead of it.
 - **A person's direct prompt** (`steer` or `interrupt` from app, CLI, plugins, Hub, or top-level MCP) runs immediately by itself and does **not** sweep queued messages. Queued messages stay intact in the queue track and dispatch once the turn settles, unless the queue is behind a staged provider switch (where the switch queues behind items meant for the current provider). When a non-command, non-resume direct human prompt succeeds on a held queue (after Stop or a refused start), it reopens the held queue so remaining queued items resume after the turn ends.
@@ -322,15 +322,66 @@ provider; deleting the agent removes them.
 
 `create_agent_request` can opt an agent into `autoArchive`. In that mode the daemon archives the agent after the first terminal turn event (`turn_completed`, `turn_failed`, or `turn_canceled`). When the agent owns an isolated workspace, auto-archive archives that workspace too; the managed worktree is removed when its final workspace reference is gone.
 
-Archiving runs through `AgentManager.archiveAgent` (`packages/server/src/server/agent/agent-manager.ts`):
+Archiving runs through `AgentManager` (`packages/server/src/server/agent/agent-manager.ts`) inside
+each agent's per-agent `lifecycleMutationTails` lane as two sequential phases within one lane entry,
+so subsequent `unarchiveSnapshot`, `ensureAgentLoaded`, `closeAgent`, or `reloadSession` calls
+serialize behind physical teardown:
 
-1. Snapshot the current session into the registry
-2. Set `archivedAt` and normalize `lastStatus` away from `running`/`initializing`
-3. Notify subscribers
-4. Close the runtime (kills the process if still running)
-5. **Resolve children** — detach cross-workspace and open-tab children; cascade-archive the rest recursively
+1. **Plane 1 (Durable Lifecycle Commit)** — When `cancelRunning` is set and the live agent has an
+   in-flight run, archiving attempts `cancelAgentRun` before committing. If cancellation returns
+   `"refused"`, commit does not resolve early and instead awaits `closeAgentRuntime` (rejecting if
+   close fails) so no split-brain turn survives. Otherwise, Plane 1 drains pending attention
+   mutations, snapshots a live session into storage, persists `archivedAt` with normalized
+   `lastStatus` and cleared attention, emits `agent.archive.after`, records live non-internal agents
+   in `archivedLiveRuntimes`, emits state updates, runs `onAgentArchived` (clearing message queues
+   and finish subscriptions), and commits cascaded children. Stored-only agents persist `archivedAt`,
+   detach plugin tools, release the active timeline buffer, dispatch stored state, run
+   `onAgentArchived`, and commit cascaded children.
+2. **Plane 2 (Physical Teardown / Reap)** — Still inside the same `lifecycleMutationTails` entry,
+   live agents run `closeAgentRuntime` (terminating the provider process, persisting the final
+   `closed` snapshot, emitting `agent.close.after`, and removing the agent from `agents` and
+   `archivedLiveRuntimes` only after closure succeeds), followed strictly afterward by best-effort
+   `syncNativeArchiveState(..., "archive")` and run-history cleanup. Stored-only agents run the
+   best-effort `syncNativeArchiveState(..., "archive")` mirror.
 
-Cascade is what keeps subagent fleets from outliving their orchestrator.
+Parent archive resolves managed children via `cascadeArchiveChildren` with bounded concurrency
+(`ARCHIVE_CASCADE_CONCURRENCY = 8`) so subagent fleets do not outlive their orchestrator. Each child
+enters its own `lifecycleMutationTails` lane once: cross-workspace and open-tab children detach
+without entering `archivedLiveRuntimes`; remaining children cancel any running turn when
+`cancelRunning` is enabled (falling back to awaiting `closeAgentRuntime` before commit on
+`"refused"`), commit Plane 1 and recurse into grandchildren, and finish Plane 2 teardown tracked in
+`archiveReapTasks`. Worker slots await only each child's Plane 1 commit so parent commit is not
+head-of-line blocked by child teardown, while Plane 2 settlement waits for every child's teardown.
+
+Between Plane 1 and Plane 2, `archivedLiveRuntimes` acts as an orthogonal dispatch and attention
+barrier that is not cleared when later mutations enqueue on `lifecycleMutationTails`:
+
+- `streamAgent` and `findOutOfBandRecipient` check `isRuntimeClosingForDispatch` and wait on
+  `waitForAgentClose`; if the durable record is still archived afterward, `streamAgent` rejects with
+  `Agent is archived` without respawning a runtime and `findOutOfBandRecipient` returns `null`.
+- `markAgentUnreadInLane`, `clearAgentAttentionInLane`, `checkAndSetAttention`,
+  `raiseErrorAttention`, and `onStreamPermissionRequested` ignore or reject agents in
+  `archivedLiveRuntimes`, preventing concurrent unread requests or stray stream events from
+  resurrecting attention during teardown.
+- If Plane 2 `closeAgentRuntime` fails, the runtime remains in both `agents` and
+  `archivedLiveRuntimes`, retaining cleanup ownership while staying undispatchable until a later
+  close, unarchive, or daemon shutdown succeeds.
+
+Callers choose their wait boundary explicitly via `waitFor`:
+
+- `archiveAgentForClient` runs with `cancelRunning: true` and `waitFor: "commit"`, returning once
+  Plane 1 commits (unless a `"refused"` cancel requires awaiting `closeAgentRuntime`).
+- `archiveAgent` (default `waitFor: "settled"`), `archiveSnapshot`, and workspace archive callers
+  await Plane 2 settlement when physical process and handle release is required (for example, before
+  removing a worktree directory). Overlapping calls with the same `requestedArchivedAt` and
+  compatible `cancelRunning` coalesce onto the in-flight `committed` or `settled` promise; calls
+  with a different `requestedArchivedAt` queue behind the active lane's `settled` teardown.
+
+Background Plane 2 reaps are tracked in `archiveReapTasks`. `AgentManager.flush()` drains only fast
+persistence and attention work (`backgroundTasks` and `attentionMutationTails`), so unrelated
+persistence or delete callers are never blocked by another agent's teardown.
+`AgentManager.flushForShutdown()` drains `archiveReapTasks` (alongside `agentRegistrationTasks`)
+during daemon shutdown before provider runtimes shut down.
 
 Workspace archive is a separate lifecycle. Archiving or removing a worktree can close a surviving
 agent record without setting the agent's `archivedAt`, while its `workspaceId` still points at the
@@ -410,9 +461,11 @@ The asymmetry is intentional: a subagent's persistent relationship lives in the 
 
 Agent lifecycle status stays literal: a parent agent is `idle` when its own turn is idle, even if a child is running.
 
-Workspace status is an aggregate activity signal computed **per `workspaceId`**. Ownership is never derived from `cwd` — many workspaces may share one directory, and same-`cwd` siblings do not clump under one status. Root agents and cross-workspace subagents contribute their normal state bucket to their own workspace. Same-workspace descendants contribute `running` to the nearest ancestor in that workspace; their non-running attention, permission, and error states stay in the parent's subagents track. This makes a cross-workspace subagent behave like a detached agent for workspace visibility and status without removing its parent relationship.
+Workspace status is an aggregate activity signal computed **per `workspaceId`**. Ownership is never derived from `cwd` — many workspaces may share one directory, and same-`cwd` siblings do not clump under one status. Root agents and cross-workspace subagents contribute their normal state bucket to their own workspace, incorporating their `AgentActivitySummary` (`activity`). Same-workspace descendants contribute both `running` and active `needs_input` (pending permission prompts) transitively to their ancestor and workspace bucket, while their non-running attention and historical `error` states stay in the parent's subagents track. Cross-workspace subagents stand as roots in their own workspace and propagate to their parent only while the parent holds an active undelivered finish subscription awaiting them. This makes a cross-workspace subagent behave like a detached agent for workspace visibility and status without removing its parent relationship.
 
-Running provider-native subagents contribute `running` to the workspace owned by their parent agent. Their completed, failed, and canceled states stay in the parent's subagents track.
+Running provider-native subagents and active server-registered plugin tasks contribute to their parent agent's `activity` summary and owning workspace bucket (`running` or `needs_input`). Their completed, failed, and canceled states stay outside active activity.
+
+When a parent agent finishes its own turn while waking work is still active (undelivered finish subscriptions, running provider subagents, pending provider wake-ups, or waking plugin tasks), parent `finished` attention is deferred until that waking work settles or is explicitly stopped, preventing premature unread-finish notifications.
 
 Only the parent's current runtime makes a provider child running. A child's stored status is the last report about it, and that report can come from provider history or from a runtime an earlier daemon ran, so a stored `running` child does not make the workspace running or keep the parent's runtime alive. It counts again once the live session reports it running. Closing a runtime cancels the children that runtime reported running; children it never reported keep their stored status.
 

@@ -142,7 +142,7 @@ const styles = StyleSheet.create((theme) => {
       borderColor: theme.colors.border,
     },
     secondaryHovered: {
-      backgroundColor: theme.colors.surfaceHover,
+      backgroundColor: theme.colors.surface3,
       borderColor: theme.colors.borderAccent,
     },
     outline: {

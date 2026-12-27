@@ -69,6 +69,11 @@ export type ProviderSubagentWorkspaceActivity = Pick<
   "parentAgentId" | "status" | "updatedAt"
 >;
 
+export interface WorkspaceActivityTimestampEntry {
+  readonly bucket: "needs_input" | "running";
+  readonly changedAtIso: string;
+}
+
 export interface WorkspaceDirectoryDeps {
   logger: pino.Logger;
   projectRegistry: {
@@ -88,6 +93,9 @@ export interface WorkspaceDirectoryDeps {
   listTerminalActivityContributions(): Promise<
     Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
   >;
+  getWorkspaceActivityTimestamps?: (
+    workspaceId: string,
+  ) => readonly WorkspaceActivityTimestampEntry[];
   isProviderVisibleToClient(provider: string): boolean;
   resolveWorkspaceName(
     workspace: PersistedWorkspaceRecord,
@@ -176,15 +184,34 @@ function activeWorkspaceRecords(
   );
 }
 
+function isWorkspaceHiddenByVisibility(input: {
+  id: string;
+  background: boolean;
+  parentWorkspaceId?: string | null;
+  excludeChildWorkspaces?: boolean;
+  filter: FetchWorkspacesRequestFilter | undefined;
+}): boolean {
+  const { id, background, parentWorkspaceId, excludeChildWorkspaces, filter } = input;
+  if (filter?.query === id) {
+    return false;
+  }
+  if (background && filter?.includeBackground !== true) {
+    return true;
+  }
+  return Boolean(excludeChildWorkspaces && parentWorkspaceId);
+}
+
 function matchesWorkspaceFilterFields(input: {
   id: string;
   projectId: string;
   background: boolean;
+  parentWorkspaceId?: string | null;
+  excludeChildWorkspaces?: boolean;
   getName: () => string;
   filter: FetchWorkspacesRequestFilter | undefined;
 }): boolean {
-  const { id, projectId, background, getName, filter } = input;
-  if (background && filter?.includeBackground !== true && filter?.query !== id) {
+  const { id, projectId, getName, filter } = input;
+  if (isWorkspaceHiddenByVisibility(input)) {
     return false;
   }
   if (!filter) {
@@ -349,6 +376,17 @@ export class WorkspaceDirectory {
       descriptorsByWorkspaceId,
       activityEntriesByWorkspaceId,
     });
+    if (this.deps.getWorkspaceActivityTimestamps) {
+      for (const workspaceId of descriptorsByWorkspaceId.keys()) {
+        const activityTimestamps = this.deps.getWorkspaceActivityTimestamps(workspaceId);
+        if (activityTimestamps.length === 0) {
+          continue;
+        }
+        const entries = activityEntriesByWorkspaceId.get(workspaceId) ?? [];
+        entries.push(...activityTimestamps);
+        activityEntriesByWorkspaceId.set(workspaceId, entries);
+      }
+    }
 
     const contributingAgentsByWorkspaceId = groupAgentsByWorkspaceId(
       activeAgents,
@@ -413,8 +451,9 @@ export class WorkspaceDirectory {
         continue;
       }
       if (
+        workspaceAgent.activity === undefined &&
         getWorkspaceStateBucketPriority("running") <
-        getWorkspaceStateBucketPriority(descriptor.status)
+          getWorkspaceStateBucketPriority(descriptor.status)
       ) {
         descriptor.status = "running";
       }
@@ -442,8 +481,10 @@ export class WorkspaceDirectory {
         continue;
       }
       const isWorkspaceRoot = workspaceAgent.id === agent.id;
-      if (!isWorkspaceRoot && !isAgentRunning(agent)) {
-        continue;
+      if (!isWorkspaceRoot) {
+        if (workspaceAgent.activity !== undefined || !isAgentRunning(agent)) {
+          continue;
+        }
       }
       const bucket = isWorkspaceRoot
         ? deriveAgentStateBucket({
@@ -452,6 +493,7 @@ export class WorkspaceDirectory {
             requiresAttention: agent.requiresAttention,
             attentionReason: agent.attentionReason ?? null,
             backgroundWork: agent.backgroundWork,
+            activity: agent.activity,
           })
         : "running";
 
@@ -602,6 +644,7 @@ export class WorkspaceDirectory {
           requiresAttention: agent.requiresAttention,
           attentionReason: agent.attentionReason ?? null,
           backgroundWork: agent.backgroundWork,
+          activity: agent.activity,
         });
         return derived === winningBucket;
       })
@@ -640,7 +683,7 @@ export class WorkspaceDirectory {
   private emptyProjectsFromRecords(
     persistedWorkspaces: PersistedWorkspaceRecord[],
     persistedProjects: PersistedProjectRecord[],
-    options?: { includeBackground?: boolean },
+    options?: { includeBackground?: boolean; excludeChildWorkspaces?: boolean },
   ): WorkspaceProjectDescriptor[] {
     // A project whose only workspaces are hidden reads as empty to that caller.
     const projectIdsWithActiveWorkspaces = new Set(
@@ -649,7 +692,8 @@ export class WorkspaceDirectory {
           (workspace) =>
             !workspace.archivedAt &&
             !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId) &&
-            (options?.includeBackground === true || !workspace.background),
+            (options?.includeBackground === true || !workspace.background) &&
+            (!options?.excludeChildWorkspaces || !workspace.parentWorkspaceId),
         )
         .map((workspace) => workspace.projectId),
     );
@@ -701,12 +745,15 @@ export class WorkspaceDirectory {
   private matchesRecordFilter(input: {
     workspace: PersistedWorkspaceRecord;
     filter: FetchWorkspacesRequestFilter | undefined;
+    excludeChildWorkspaces?: boolean;
   }): boolean {
-    const { workspace, filter } = input;
+    const { workspace, filter, excludeChildWorkspaces } = input;
     return matchesWorkspaceFilterFields({
       id: workspace.workspaceId,
       projectId: workspace.projectId,
       background: workspace.background === true,
+      parentWorkspaceId: workspace.parentWorkspaceId,
+      excludeChildWorkspaces,
       getName: () => this.deps.resolveWorkspaceName(workspace, { includeGitData: true }),
       filter,
     });
@@ -715,12 +762,15 @@ export class WorkspaceDirectory {
   matchesFilter(input: {
     workspace: WorkspaceDescriptorPayload;
     filter: FetchWorkspacesRequestFilter | undefined;
+    excludeChildWorkspaces?: boolean;
   }): boolean {
-    const { workspace, filter } = input;
+    const { workspace, filter, excludeChildWorkspaces } = input;
     return matchesWorkspaceFilterFields({
       id: workspace.id,
       projectId: workspace.projectId,
       background: workspace.background === true,
+      parentWorkspaceId: workspace.parentWorkspaceId,
+      excludeChildWorkspaces,
       getName: () => workspace.name,
       filter,
     });
@@ -730,10 +780,11 @@ export class WorkspaceDirectory {
     activeRecords: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
     filter: FetchWorkspacesRequestFilter | undefined;
+    excludeChildWorkspaces?: boolean;
   }): Promise<WorkspaceDescriptorPayload[]> {
-    const { activeRecords, persistedProjects, filter } = input;
+    const { activeRecords, persistedProjects, filter, excludeChildWorkspaces } = input;
     const candidateRecords = activeRecords.filter((workspace) =>
-      this.matchesRecordFilter({ workspace, filter }),
+      this.matchesRecordFilter({ workspace, filter, excludeChildWorkspaces }),
     );
     if (candidateRecords.length === 0) {
       return [];
@@ -757,12 +808,16 @@ export class WorkspaceDirectory {
     );
   }
 
-  async listFetchEntries(request: FetchWorkspacesRequestMessage): Promise<{
+  async listFetchEntries(
+    request: FetchWorkspacesRequestMessage,
+    options?: { excludeChildWorkspaces?: boolean },
+  ): Promise<{
     entries: FetchWorkspacesResponseEntry[];
     emptyProjects: WorkspaceProjectDescriptor[];
     pageInfo: FetchWorkspacesResponsePageInfo;
   }> {
     const filter = request.filter;
+    const excludeChildWorkspaces = options?.excludeChildWorkspaces === true;
     const sort = this.pager.normalizeSort(request.sort);
     const [persistedWorkspaces, persistedProjects] = await Promise.all([
       this.deps.workspaceRegistry.listActive(),
@@ -776,8 +831,11 @@ export class WorkspaceDirectory {
       activeRecords,
       persistedProjects,
       filter,
+      excludeChildWorkspaces,
     });
-    entries = entries.filter((workspace) => this.matchesFilter({ workspace, filter }));
+    entries = entries.filter((workspace) =>
+      this.matchesFilter({ workspace, filter, excludeChildWorkspaces }),
+    );
     const filteredCount = entries.length;
     entries.sort((left, right) => this.pager.compare(left, right, sort));
 
@@ -804,6 +862,7 @@ export class WorkspaceDirectory {
       ? []
       : this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, {
           includeBackground: filter?.includeBackground,
+          excludeChildWorkspaces,
         }).filter((project) => !projectIdFilter || project.projectId === projectIdFilter);
 
     this.deps.logger.debug(

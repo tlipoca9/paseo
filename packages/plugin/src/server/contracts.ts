@@ -5,6 +5,7 @@ import type { PluginCleanup } from "../contracts.js";
 import type { ProviderRegistration } from "./provider.js";
 import type { UsageSourceRegistration } from "./usage.js";
 import type { PluginLifecycleRegistration } from "./lifecycle.js";
+import type { PluginAgentActivities } from "./activity.js";
 import type { PluginNotifications } from "./notifications.js";
 import type { TunnelProviderRegistration } from "./tunnel.js";
 import type { WorktreeManagerRegistration } from "./worktree.js";
@@ -93,6 +94,7 @@ export interface PluginServerContext extends PluginLifecycleRegistration {
   registerWorktreeManager(manager: WorktreeManagerRegistration): () => void;
   registerTunnelProvider(provider: TunnelProviderRegistration): () => void;
   notifications: PluginNotifications;
+  readonly activities: PluginAgentActivities;
 }
 
 export type PluginServerContribution = (server: PluginServerContext) => PluginCleanup;

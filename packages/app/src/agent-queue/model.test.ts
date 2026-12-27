@@ -31,7 +31,12 @@ async function observeQueue(
 test("shows the queue the host holds and follows its changes", async () => {
   const held = { held: true, items: [queuedItem("a", { held: true })] };
   const { daemon, model, rowIds } = await observeQueue(held);
-  expect(model.getSnapshot()).toEqual({ status: "ready", ...held, busy: new Set() });
+  expect(model.getSnapshot()).toEqual({
+    status: "ready",
+    ...held,
+    busy: new Set(),
+    canReorder: true,
+  });
   expect(model.getSnapshot()).toBe(model.getSnapshot());
 
   await daemon.publish("agent", queueOf("b"));
@@ -193,6 +198,97 @@ test("rejects a command and releases the row while the host is disconnected", as
 test("has no queue and asks nothing of a host without the feature", async () => {
   const { daemon, model } = await observeQueue(queueOf("a"), { features: {} });
 
-  expect(model.getSnapshot()).toMatchObject({ status: "ready", items: [] });
+  expect(model.getSnapshot()).toMatchObject({ status: "ready", items: [], canReorder: false });
   expect(daemon.requestCount()).toBe(0);
+});
+
+test("reorders optimistically and rolls back cleanly when the host refuses", async () => {
+  const { daemon, model, rowIds } = await observeQueue(queueOf("a", "b", "c"));
+
+  daemon.holdCommands();
+  const pending = model.reorder(["c", "a", "b"]);
+  expect(rowIds()).toEqual(["c", "a", "b"]);
+
+  daemon.refuseReorders("already_dispatching");
+  daemon.releaseCommands();
+  expect(await pending).toEqual({ reordered: false, reason: "already_dispatching" });
+  expect(rowIds()).toEqual(["a", "b", "c"]);
+
+  daemon.refuseReorders(null);
+  expect(await model.reorder(["c", "a", "b"])).toEqual({ reordered: true });
+  await daemon.settle();
+  expect(rowIds()).toEqual(["c", "a", "b"]);
+});
+
+test("serializes rapid consecutive reorders including A->B->A and continues after a first refusal", async () => {
+  const { daemon, model, rowIds } = await observeQueue(queueOf("a", "b", "c"));
+
+  // Rapid A->B->A while the first command is still in flight stays visually on the latest drop.
+  daemon.holdCommands();
+  const first = model.reorder(["b", "a", "c"]);
+  expect(rowIds()).toEqual(["b", "a", "c"]);
+  const second = model.reorder(["a", "b", "c"]);
+  expect(rowIds()).toEqual(["a", "b", "c"]);
+
+  daemon.releaseCommands();
+  expect(await Promise.all([first, second])).toEqual([{ reordered: true }, { reordered: true }]);
+  await daemon.settle();
+  expect(rowIds()).toEqual(["a", "b", "c"]);
+  expect(daemon.commands().map((command) => command.orderedIds)).toEqual([
+    ["b", "a", "c"],
+    ["a", "b", "c"],
+  ]);
+
+  // If the first queued reorder is refused, its overlay rolls back while the second still runs.
+  daemon.holdCommands();
+  daemon.refuseNextReorder("already_dispatching");
+  const rejected = model.reorder(["b", "a", "c"]);
+  const followUp = model.reorder(["c", "b", "a"]);
+  expect(rowIds()).toEqual(["c", "b", "a"]);
+
+  daemon.releaseCommands();
+  expect(await rejected).toEqual({ reordered: false, reason: "already_dispatching" });
+  expect(await followUp).toEqual({ reordered: true });
+  await daemon.settle();
+  expect(rowIds()).toEqual(["c", "b", "a"]);
+});
+
+test("updates canReorder reactively when host capabilities change across reconnect", async () => {
+  const withoutReorder = await startAgentQueueDaemon({
+    features: { agentMessageQueue: true },
+  });
+  daemons.push(withoutReorder);
+  await withoutReorder.publish("agent", queueOf("a", "b"));
+
+  const withReorder = await startAgentQueueDaemon({
+    features: { agentMessageQueue: true, agentMessageQueueReorder: true },
+  });
+  daemons.push(withReorder);
+  await withReorder.publish("agent", queueOf("a", "b"));
+
+  let activeClient = withoutReorder.client;
+  const hostListeners = new Set<() => void>();
+  const model = createAgentQueueModel({
+    serverId: "host",
+    agentId: "agent",
+    host: {
+      getClient: () => activeClient,
+      subscribe: (listener) => {
+        hostListeners.add(listener);
+        return () => hostListeners.delete(listener);
+      },
+    },
+  });
+  const notifications: boolean[] = [];
+  model.subscribe(() => notifications.push(model.getSnapshot().canReorder));
+  await withoutReorder.settle();
+  expect(model.getSnapshot().canReorder).toBe(false);
+  expect(await model.reorder(["b", "a"])).toBeNull();
+
+  // Host upgrades / reconnects with agentMessageQueueReorder enabled.
+  activeClient = withReorder.client;
+  for (const listener of hostListeners) listener();
+  await withReorder.settle();
+  expect(model.getSnapshot().canReorder).toBe(true);
+  expect(notifications).toContain(true);
 });

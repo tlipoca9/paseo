@@ -1,6 +1,12 @@
 import { describe, expect, test } from "vitest";
 
 import {
+  assertValidOrderedQueueIds,
+  computeAnchoredDropOrder,
+  isQueueReorderSettled,
+  planQueueReorder,
+} from "./agent-queue-reorder.js";
+import {
   AgentQueueCollection,
   QueuedAgentMessagePayloadSchema,
   QueuedMessageSenderSchema,
@@ -198,6 +204,52 @@ describe("agent message queue protocol", () => {
         },
       }),
     ).toMatchObject({ payload: { promoted: true } });
+
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "agent.queue.reorder.request",
+        agentId: "agent-1",
+        orderedIds: ["msg-2", "msg-1"],
+        requestId: "req-reorder",
+      }),
+    ).toMatchObject({ agentId: "agent-1", orderedIds: ["msg-2", "msg-1"] });
+
+    expect(
+      SessionInboundMessageSchema.safeParse({
+        type: "agent.queue.reorder.request",
+        agentId: "agent-1",
+        orderedIds: [],
+        requestId: "req-reorder-empty",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "agent.queue.reorder.response",
+        payload: {
+          requestId: "req-reorder",
+          agentId: "agent-1",
+          reordered: true,
+          reason: null,
+          error: null,
+        },
+      }),
+    ).toMatchObject({ payload: { reordered: true } });
+
+    for (const reason of ["not_found", "already_dispatching"] as const) {
+      expect(
+        SessionOutboundMessageSchema.parse({
+          type: "agent.queue.reorder.response",
+          payload: {
+            requestId: "req-reorder",
+            agentId: "agent-1",
+            reordered: false,
+            reason,
+            error: null,
+          },
+        }),
+      ).toMatchObject({ payload: { reordered: false, reason } });
+    }
   });
 
   test("accepts synced queue updates and excludes agent.queue.update from session events", () => {
@@ -262,12 +314,72 @@ describe("agent message queue protocol", () => {
       }).payload.messageId,
     ).toBeUndefined();
 
+    const emptyFeatures = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "server-1",
+      features: {},
+    }).features;
+    expect(emptyFeatures?.agentMessageQueue).toBeUndefined();
+    expect(emptyFeatures?.agentMessageQueueReorder).toBeUndefined();
+  });
+
+  test("plans anchored-segment queue reorders and rejects invalid moves", () => {
+    expect(() => assertValidOrderedQueueIds([])).toThrow("non-empty");
+    expect(() => assertValidOrderedQueueIds([""])).toThrow("non-empty");
+    expect(() => assertValidOrderedQueueIds(["a", "a"])).toThrow("Duplicate");
+
+    const mixed = [
+      { id: "h1", seq: 1, state: "queued" as const },
+      { id: "d1", seq: 2, state: "dispatching" as const },
+      { id: "h2", seq: 4, state: "queued" as const },
+      { id: "h3", seq: 7, state: "queued" as const },
+    ];
+
+    // Valid reorder within the trailing queued segment behind a mid-queue dispatching anchor.
+    expect(planQueueReorder(mixed, ["h1", "d1", "h3", "h2"])).toEqual({
+      status: "reordered",
+      changed: true,
+      items: [
+        { id: "h1", seq: 1, state: "queued" },
+        { id: "d1", seq: 2, state: "dispatching" },
+        { id: "h3", seq: 4, state: "queued" },
+        { id: "h2", seq: 7, state: "queued" },
+      ],
+    });
+
+    // Rejects moving a queued item across a dispatching anchor in either direction or permuting anchors.
+    expect(planQueueReorder(mixed, ["d1", "h1", "h2", "h3"])).toEqual({
+      status: "already_dispatching",
+    });
+    expect(planQueueReorder(mixed, ["h2", "h1"])).toEqual({ status: "already_dispatching" });
     expect(
-      ServerInfoStatusPayloadSchema.parse({
-        status: "server_info",
-        serverId: "server-1",
-        features: {},
-      }).features?.agentMessageQueue,
-    ).toBeUndefined();
+      planQueueReorder(
+        [
+          { id: "d1", seq: 1, state: "dispatching" },
+          { id: "d2", seq: 2, state: "dispatching" },
+        ],
+        ["d2", "d1"],
+      ),
+    ).toEqual({ status: "already_dispatching" });
+    expect(planQueueReorder(mixed, ["missing"])).toEqual({ status: "not_found" });
+
+    // Settlement & anchored drop helpers match the exact same segment boundaries.
+    expect(
+      isQueueReorderSettled(
+        [
+          { id: "h1", seq: 1, state: "queued" },
+          { id: "d1", seq: 2, state: "dispatching" },
+          { id: "h3", seq: 4, state: "queued" },
+          { id: "h2", seq: 7, state: "queued" },
+          { id: "h4", seq: 9, state: "queued" },
+        ],
+        ["h1", "d1", "h3", "h2"],
+      ),
+    ).toBe(true);
+    expect(isQueueReorderSettled(mixed, ["h1", "d1", "h3", "h2"])).toBe(false);
+    expect(computeAnchoredDropOrder(mixed, "h3", "h2")).toEqual(["h1", "d1", "h3", "h2"]);
+    expect(computeAnchoredDropOrder(mixed, "h3", "h1")).toBeNull();
+    expect(computeAnchoredDropOrder(mixed, "h3", "d1")).toBeNull();
+    expect(computeAnchoredDropOrder(mixed, "d1", "h2")).toBeNull();
   });
 });

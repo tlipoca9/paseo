@@ -8,7 +8,10 @@ import type {
 } from "../../agent-timeline-store-types.js";
 import {
   coalesceTimelineRetirements,
+  isAdaptiveVisibleTimelineRow,
+  resolveAdaptiveWindowConfig,
   selectProjectedEntriesAfter,
+  type AdaptiveWindowConfig,
   type ProjectedTimelinePageOptions,
   type ProjectedTimelineRow,
   type TimelineRetirement,
@@ -20,10 +23,11 @@ import type { TimelineBlobStore } from "./blob-store.js";
 import { fetchTimelinePage, type TimelinePageSelectionResult } from "./fetch-page.js";
 import {
   decodeStoredRow,
-  hasV3TextChunks,
   isTextTimelineItemType,
+  parseV3Skeleton,
   shouldHydrateStoredRow,
   type StoredRowRecord,
+  type V3RowSkeleton,
 } from "./timeline-v3-codec.js";
 
 export const MAX_IN_CLAUSE_PARAMS = 500;
@@ -35,6 +39,7 @@ export const ROW_COLUMNS =
   "seq_start, seq_end, identity, turn_id, item_type, client_message_id, row, " +
   "timestamp, summary, payload_raw_bytes, payload_blob_hash, inline_payload";
 export const SHAPE_COLUMNS = "seq_start, turn_id, turn_trigger, item_type";
+export const ADAPTIVE_SCAN_COLUMNS = "seq_start, item_type, summary";
 export const ACTIVE_ROW_FILTER = "scope_id = ? AND retired_by IS NULL";
 
 export interface ScopeRecord {
@@ -75,9 +80,16 @@ export interface TextChunkRow {
   text_json: string;
 }
 
+export interface AdaptiveScanRow {
+  seq_start: number;
+  item_type: string;
+  summary: string | null;
+}
+
 export interface DecodeBatchOptions {
   mode: TimelinePayloadMode;
   expandedSeqStarts?: ReadonlySet<number>;
+  hydrateToolNames?: ReadonlySet<string>;
 }
 
 export interface DecodedRowBatch {
@@ -89,9 +101,13 @@ export interface RowBatchDecodePlan {
   hydrateFlags: boolean[];
   neededHashes: string[];
   neededTextSeqStarts: number[];
+  skeletons: V3RowSkeleton[];
 }
 
-export function chunkNumbers(values: readonly number[], chunkSize = MAX_IN_CLAUSE_PARAMS): number[][] {
+export function chunkNumbers(
+  values: readonly number[],
+  chunkSize = MAX_IN_CLAUSE_PARAMS,
+): number[][] {
   const chunks: number[][] = [];
   for (let offset = 0; offset < values.length; offset += chunkSize) {
     chunks.push(values.slice(offset, offset + chunkSize));
@@ -128,6 +144,10 @@ export function resolveDecodeBatchOptions(options: AgentTimelineFetchOptions): D
       options.expandedSeqStarts && options.expandedSeqStarts.length > 0
         ? new Set(options.expandedSeqStarts)
         : undefined,
+    hydrateToolNames:
+      options.hydrateToolNames && options.hydrateToolNames.size > 0
+        ? options.hydrateToolNames
+        : undefined,
   };
 }
 
@@ -138,22 +158,34 @@ export function planRowBatchDecode(
   const hydrateFlags: boolean[] = [];
   const neededHashes: string[] = [];
   const neededTextSeqStarts: number[] = [];
+  const skeletons: V3RowSkeleton[] = [];
   for (const record of records) {
+    const skeleton = parseV3Skeleton(record);
+    skeletons.push(skeleton);
+    const isToolCall = record.item_type === "tool_call";
     const hydrate = shouldHydrateStoredRow({
       itemType: record.item_type,
       seqStart: record.seq_start,
       mode: options.mode,
       hasBlob: record.payload_blob_hash !== null,
+      hasSpilledEnvelope: skeleton.sp === 1,
+      toolStatus: isToolCall ? skeleton.s : undefined,
+      toolName: isToolCall ? skeleton.n : undefined,
+      hydrateToolNames: options.hydrateToolNames,
       expandedSeqStarts: options.expandedSeqStarts,
     });
     hydrateFlags.push(hydrate);
     if (!hydrate) continue;
     if (record.payload_blob_hash !== null) neededHashes.push(record.payload_blob_hash);
-    if (isTextTimelineItemType(record.item_type) && hasV3TextChunks(record.row)) {
+    if (
+      isTextTimelineItemType(record.item_type) &&
+      !(options.mode === "mobile_digest" && record.item_type === "reasoning") &&
+      skeleton.hc === 1
+    ) {
       neededTextSeqStarts.push(record.seq_start);
     }
   }
-  return { hydrateFlags, neededHashes, neededTextSeqStarts };
+  return { hydrateFlags, neededHashes, neededTextSeqStarts, skeletons };
 }
 
 /** Pure synchronous batch decoder shared by sync and async SQLite runners. */
@@ -164,7 +196,8 @@ export function decodeRowBatch(
   optionsOrPlan: DecodeBatchOptions | RowBatchDecodePlan,
 ): DecodedRowBatch {
   if (records.length === 0) return { rows: [], deferredPayloads: [] };
-  const plan = "hydrateFlags" in optionsOrPlan ? optionsOrPlan : planRowBatchDecode(records, optionsOrPlan);
+  const plan =
+    "hydrateFlags" in optionsOrPlan ? optionsOrPlan : planRowBatchDecode(records, optionsOrPlan);
   const rows: ProjectedTimelineRow[] = [];
   const deferredPayloads: TimelineDeferredPayloadMeta[] = [];
   for (let i = 0; i < records.length; i += 1) {
@@ -173,11 +206,44 @@ export function decodeRowBatch(
       blobs,
       textChunks: textChunksBySeq?.get(record.seq_start),
       hydrate: plan.hydrateFlags[i]!,
+      skeleton: plan.skeletons[i],
     });
     rows.push(decoded.row);
     if (decoded.deferred !== undefined) deferredPayloads.push(decoded.deferred);
   }
   return { rows, deferredPayloads };
+}
+
+export function buildAdaptiveScanQuery(
+  scopeId: number,
+  scanCap: number,
+  atOrBefore = Number.MAX_SAFE_INTEGER,
+): AsyncReadQuery {
+  return {
+    sql:
+      `SELECT ${ADAPTIVE_SCAN_COLUMNS} FROM timeline_rows ` +
+      `WHERE ${ACTIVE_ROW_FILTER} AND seq_start <= ? ORDER BY seq_start DESC LIMIT ?`,
+    params: [scopeId, atOrBefore, scanCap],
+  };
+}
+
+export function selectAdaptiveStartSeq(
+  newestFirstRows: readonly AdaptiveScanRow[],
+  config: Pick<AdaptiveWindowConfig, "baseLimit" | "targetVisible">,
+): number | undefined {
+  if (newestFirstRows.length === 0) return undefined;
+  const baseStop = Math.min(config.baseLimit - 1, newestFirstRows.length - 1);
+  let visibleCount = 0;
+  for (let i = 0; i < newestFirstRows.length; i += 1) {
+    const row = newestFirstRows[i]!;
+    if (isAdaptiveVisibleTimelineRow(row.item_type, row.summary)) {
+      visibleCount += 1;
+    }
+    if (i >= baseStop && visibleCount >= config.targetVisible) {
+      return row.seq_start;
+    }
+  }
+  return newestFirstRows[newestFirstRows.length - 1]!.seq_start;
 }
 
 export function groupTextChunkRows(rows: readonly TextChunkRow[]): Map<number, string[]> {
@@ -195,8 +261,14 @@ export function groupTextChunkRows(rows: readonly TextChunkRow[]): Map<number, s
 
 export function buildScopeQuery(scope: TimelineScope): AsyncReadQuery {
   return scope.subagentId === undefined
-    ? { sql: `SELECT ${SCOPE_COLUMNS} FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL`, params: [scope.agentId] }
-    : { sql: `SELECT ${SCOPE_COLUMNS} FROM timeline_scopes WHERE agent_id = ? AND subagent_id = ?`, params: [scope.agentId, scope.subagentId] };
+    ? {
+        sql: `SELECT ${SCOPE_COLUMNS} FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL`,
+        params: [scope.agentId],
+      }
+    : {
+        sql: `SELECT ${SCOPE_COLUMNS} FROM timeline_scopes WHERE agent_id = ? AND subagent_id = ?`,
+        params: [scope.agentId, scope.subagentId],
+      };
 }
 
 export function buildSelectRowsByAnchorsQueries(
@@ -213,7 +285,10 @@ export function buildSelectRowsByAnchorsQueries(
   }));
 }
 
-export function buildSelectTextChunksQueries(scopeId: number, seqStarts: readonly number[]): AsyncReadQuery[] {
+export function buildSelectTextChunksQueries(
+  scopeId: number,
+  seqStarts: readonly number[],
+): AsyncReadQuery[] {
   if (seqStarts.length === 0) return [];
   return chunkNumbers(seqStarts).map((chunk) => ({
     sql: `SELECT seq_start, text_json FROM timeline_text WHERE scope_id = ? AND seq_start IN (${placeholders(chunk.length)}) ORDER BY seq_start, seq`,
@@ -221,7 +296,10 @@ export function buildSelectTextChunksQueries(scopeId: number, seqStarts: readonl
   }));
 }
 
-export function buildSelectRetirementsBySeqQueries(scopeId: number, seqs: readonly number[]): AsyncReadQuery[] {
+export function buildSelectRetirementsBySeqQueries(
+  scopeId: number,
+  seqs: readonly number[],
+): AsyncReadQuery[] {
   if (seqs.length === 0) return [];
   return chunkNumbers([...new Set(seqs)]).map((chunk) => ({
     sql: `SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq IN (${placeholders(chunk.length)})`,
@@ -244,13 +322,25 @@ export function buildFastTailBatchQueries(
       "(SELECT seq_start FROM target)) AS start_seq) ";
     const cteParams = [scopeId, limit - 1, scopeId, scopeId];
     return [
-      { sql: `${cte}SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start >= (SELECT start_seq FROM win) ORDER BY seq_start`, params: [...cteParams, scopeId] },
-      { sql: `${cte}SELECT 1 AS hit FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start < (SELECT start_seq FROM win) LIMIT 1`, params: [...cteParams, scopeId] },
-      { sql: `${cte}SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq >= (SELECT start_seq FROM win) AND seq <= ? ORDER BY seq`, params: [...cteParams, scopeId, maxSeq] },
+      {
+        sql: `${cte}SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start >= (SELECT start_seq FROM win) ORDER BY seq_start`,
+        params: [...cteParams, scopeId],
+      },
+      {
+        sql: `${cte}SELECT 1 AS hit FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start < (SELECT start_seq FROM win) LIMIT 1`,
+        params: [...cteParams, scopeId],
+      },
+      {
+        sql: `${cte}SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq >= (SELECT start_seq FROM win) AND seq <= ? ORDER BY seq`,
+        params: [...cteParams, scopeId, maxSeq],
+      },
     ];
   }
   return [
-    { sql: `SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} ORDER BY seq_start`, params: [scopeId] },
+    {
+      sql: `SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} ORDER BY seq_start`,
+      params: [scopeId],
+    },
     { sql: "SELECT 1 AS hit WHERE 0", params: [] },
     {
       sql:
@@ -270,13 +360,24 @@ export function buildRangePageBatchQueries(
   endSeq: number,
 ): [AsyncReadQuery, AsyncReadQuery, AsyncReadQuery] {
   return [
-    { sql: `SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start >= ? AND seq_start < ? ORDER BY seq_start`, params: [scopeId, fromSeq, beforeSeq ?? Number.MAX_SAFE_INTEGER] },
-    { sql: `SELECT 1 AS hit FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start >= ? AND seq_start < ? LIMIT 1`, params: [scopeId, Number.MIN_SAFE_INTEGER, startSeq] },
-    { sql: "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq >= ? AND seq <= ? ORDER BY seq", params: [scopeId, startSeq, endSeq] },
+    {
+      sql: `SELECT ${ROW_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start >= ? AND seq_start < ? ORDER BY seq_start`,
+      params: [scopeId, fromSeq, beforeSeq ?? Number.MAX_SAFE_INTEGER],
+    },
+    {
+      sql: `SELECT 1 AS hit FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start >= ? AND seq_start < ? LIMIT 1`,
+      params: [scopeId, Number.MIN_SAFE_INTEGER, startSeq],
+    },
+    {
+      sql: "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq >= ? AND seq <= ? ORDER BY seq",
+      params: [scopeId, startSeq, endSeq],
+    },
   ];
 }
 
-export function buildEmptyPageSelection(input: ProjectedTimelinePageOptions): TimelinePageSelectionResult {
+export function buildEmptyPageSelection(
+  input: ProjectedTimelinePageOptions,
+): TimelinePageSelectionResult {
   const cursor =
     input.cursorSeq ??
     (input.direction === "before" ? input.bounds.maxSeq + 1 : input.bounds.minSeq - 1);
@@ -318,7 +419,9 @@ export function selectAfterEntriesAndDeferred(input: {
   const selectedSeqStarts = new Set(entries.map((entry) => entry.seqStart));
   return {
     entries,
-    deferredPayloads: input.decoded.deferredPayloads.filter((meta) => selectedSeqStarts.has(meta.seqStart)),
+    deferredPayloads: input.decoded.deferredPayloads.filter((meta) =>
+      selectedSeqStarts.has(meta.seqStart),
+    ),
     endSeq: selected.endSeq,
   };
 }
@@ -333,7 +436,8 @@ export function decodeRowBatchSync(
 ): DecodedRowBatch {
   if (records.length === 0) return { rows: [], deferredPayloads: [] };
   const plan = planRowBatchDecode(records, options);
-  const blobs = plan.neededHashes.length > 0 ? blobStore.readMany(sql, plan.neededHashes) : undefined;
+  const blobs =
+    plan.neededHashes.length > 0 ? blobStore.readMany(sql, plan.neededHashes) : undefined;
   let textChunksBySeq: Map<number, string[]> | undefined;
   if (plan.neededTextSeqStarts.length > 0) {
     const chunkRows: TextChunkRow[] = [];
@@ -564,7 +668,10 @@ export function selectTimelinePageSync(
     return coalesceTimelineRetirements(raw, hasAnchorIn);
   };
   const firstActive = () =>
-    sql.get<{ seq_start: number }>(`SELECT seq_start FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} ORDER BY seq_start LIMIT 1`, scopeId)!.seq_start;
+    sql.get<{ seq_start: number }>(
+      `SELECT seq_start FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} ORDER BY seq_start LIMIT 1`,
+      scopeId,
+    )!.seq_start;
   const nthActiveFromEnd = (n: number, atOrBefore = Number.MAX_SAFE_INTEGER) =>
     sql.get<{ seq_start: number }>(
       `SELECT seq_start FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start <= ? ORDER BY seq_start DESC LIMIT 1 OFFSET ?`,
@@ -572,6 +679,14 @@ export function selectTimelinePageSync(
       atOrBefore,
       n - 1,
     )?.seq_start;
+  const adaptiveActiveStartSeq = (
+    config: AdaptiveWindowConfig,
+    atOrBefore = Number.MAX_SAFE_INTEGER,
+  ) => {
+    const query = buildAdaptiveScanQuery(scopeId, config.scanCap, atOrBefore);
+    const scanned = sql.all<AdaptiveScanRow>(query.sql, ...(query.params ?? []));
+    return selectAdaptiveStartSeq(scanned, config);
+  };
   const spanStartAtOrBefore = (seqStart: number) =>
     sql.get<{ seq_start: number }>(
       `SELECT seq_start FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND span_start = 1 AND seq_start <= ? ORDER BY seq_start DESC LIMIT 1`,
@@ -581,8 +696,16 @@ export function selectTimelinePageSync(
   const wholeTurnStart = (requested: number) => {
     let start = requested;
     for (;;) {
-      let next = sql.get<RowShape>(`SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ? AND seq_start = ?`, scopeId, start)!;
-      for (const row of sql.iterate<RowShape>(`SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start < ? ORDER BY seq_start DESC`, scopeId, start)) {
+      let next = sql.get<RowShape>(
+        `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ? AND seq_start = ?`,
+        scopeId,
+        start,
+      )!;
+      for (const row of sql.iterate<RowShape>(
+        `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start < ? ORDER BY seq_start DESC`,
+        scopeId,
+        start,
+      )) {
         if (!continuesShape(row, next)) break;
         start = row.seq_start;
         next = row;
@@ -593,7 +716,10 @@ export function selectTimelinePageSync(
     }
   };
   const selectAfter = (): TimelinePageSelectionResult => {
-    const startSeq = Math.max(input.bounds.minSeq, (input.cursorSeq ?? input.bounds.minSeq - 1) + 1);
+    const startSeq = Math.max(
+      input.bounds.minSeq,
+      (input.cursorSeq ?? input.bounds.minSeq - 1) + 1,
+    );
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
     const anchors = new Set<number>();
     const covered: TimelineSeqRange[] = [];
@@ -615,13 +741,23 @@ export function selectTimelinePageSync(
         anchors.add(range.row_seq_start);
       } else {
         covered.push({ startSeq: Math.max(range.start_seq, startSeq), endSeq: range.end_seq });
-        const r = sql.get<RetirementRecord>("SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq = ?", scopeId, range.start_seq);
+        const r = sql.get<RetirementRecord>(
+          "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ? AND seq = ?",
+          scopeId,
+          range.start_seq,
+        );
         if (r) retirements.push({ seq: r.seq, retireFromSeq: r.retire_from_seq });
       }
       if (limit > 0 && anchors.size + retirements.length >= limit) break;
     }
     const decoded = readRowsByAnchorsSync(sql, blobStore, scopeId, [...anchors], decodeOptions);
-    const selected = selectAfterEntriesAndDeferred({ decoded, covered, startSeq, maxSeq: input.bounds.maxSeq, limit });
+    const selected = selectAfterEntriesAndDeferred({
+      decoded,
+      covered,
+      startSeq,
+      maxSeq: input.bounds.maxSeq,
+      limit,
+    });
     return {
       entries: selected.entries,
       deferredPayloads: selected.deferredPayloads,
@@ -632,12 +768,104 @@ export function selectTimelinePageSync(
       retirements:
         selected.endSeq === null
           ? []
-          : coalesceTimelineRetirements(retirements.filter((r) => r.seq <= selected.endSeq!), hasAnchorIn),
+          : coalesceTimelineRetirements(
+              retirements.filter((r) => r.seq <= selected.endSeq!),
+              hasAnchorIn,
+            ),
+    };
+  };
+
+  const selectTail = (): TimelinePageSelectionResult => {
+    const limit = Math.max(0, Math.floor(input.limit ?? 0));
+    const adaptive = resolveAdaptiveWindowConfig(input);
+    const requested =
+      adaptive !== null
+        ? (adaptiveActiveStartSeq(adaptive) ?? firstActive())
+        : (limit > 0 && nthActiveFromEnd(limit)) || firstActive();
+    const covered = spanStartAtOrBefore(requested);
+    const start = input.wholeTurns ? wholeTurnStart(covered) : covered;
+    const decoded = readActiveRowsSync(sql, blobStore, scopeId, { fromSeq: start }, decodeOptions);
+    return {
+      entries: decoded.rows,
+      deferredPayloads: decoded.deferredPayloads,
+      startSeq: start,
+      endSeq: input.bounds.maxSeq,
+      hasOlder: hasAnchorIn(Number.MIN_SAFE_INTEGER, start),
+      hasNewer: false,
+      retirements: retirementsInSpan(start, input.bounds.maxSeq),
+    };
+  };
+
+  const selectBefore = (): TimelinePageSelectionResult => {
+    const endSeq = Math.min(input.bounds.maxSeq, (input.cursorSeq ?? input.bounds.maxSeq + 1) - 1);
+    const lastInPage = sql.get<RowShape>(
+      `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start <= ? ORDER BY seq_start DESC LIMIT 1`,
+      scopeId,
+      endSeq,
+    );
+    if (endSeq < input.bounds.minSeq || !lastInPage) {
+      return {
+        entries: [],
+        startSeq: null,
+        endSeq: null,
+        hasOlder: false,
+        hasNewer: true,
+        retirements: [],
+      };
+    }
+    const limit = Math.max(0, Math.floor(input.limit ?? 0));
+    const adaptive = resolveAdaptiveWindowConfig(input);
+    const requested =
+      adaptive !== null
+        ? (adaptiveActiveStartSeq(adaptive, endSeq) ?? firstActive())
+        : (limit > 0 && nthActiveFromEnd(limit, endSeq)) || firstActive();
+    const start = input.wholeTurns ? wholeTurnStart(requested) : requested;
+    let after = sql.get<RowShape>(
+      `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start > ? ORDER BY seq_start LIMIT 1`,
+      scopeId,
+      endSeq,
+    );
+    if (input.wholeTurns && after) {
+      let previous = lastInPage;
+      after = undefined;
+      for (const row of sql.iterate<RowShape>(
+        `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start > ? ORDER BY seq_start`,
+        scopeId,
+        endSeq,
+      )) {
+        if (!continuesShape(previous, row)) {
+          after = row;
+          break;
+        }
+        previous = row;
+      }
+    }
+    let selectedEnd = endSeq;
+    if (input.wholeTurns) {
+      selectedEnd = after ? after.seq_start - 1 : input.bounds.maxSeq;
+    }
+    const decoded = readActiveRowsSync(
+      sql,
+      blobStore,
+      scopeId,
+      { fromSeq: start, beforeSeq: after?.seq_start },
+      decodeOptions,
+    );
+    return {
+      entries: decoded.rows,
+      deferredPayloads: decoded.deferredPayloads,
+      startSeq: start,
+      endSeq: selectedEnd,
+      hasOlder: hasAnchorIn(Number.MIN_SAFE_INTEGER, start),
+      hasNewer: selectedEnd < input.bounds.maxSeq,
+      retirements: retirementsInSpan(start, selectedEnd),
     };
   };
 
   if (record.active_count === 0) {
-    const hasRange = sql.get("SELECT 1 FROM timeline_source_ranges WHERE scope_id = ? LIMIT 1", scopeId) !== undefined;
+    const hasRange =
+      sql.get("SELECT 1 FROM timeline_source_ranges WHERE scope_id = ? LIMIT 1", scopeId) !==
+      undefined;
     if (hasRange) {
       if (input.direction === "after") return selectAfter();
       if (input.direction === "tail") {
@@ -654,49 +882,8 @@ export function selectTimelinePageSync(
     return buildEmptyPageSelection(input);
   }
   if (input.direction === "after") return selectAfter();
-  if (input.direction === "tail") {
-    const limit = Math.max(0, Math.floor(input.limit ?? 0));
-    const covered = spanStartAtOrBefore((limit > 0 && nthActiveFromEnd(limit)) || firstActive());
-    const start = input.wholeTurns ? wholeTurnStart(covered) : covered;
-    const decoded = readActiveRowsSync(sql, blobStore, scopeId, { fromSeq: start }, decodeOptions);
-    return {
-      entries: decoded.rows,
-      deferredPayloads: decoded.deferredPayloads,
-      startSeq: start,
-      endSeq: input.bounds.maxSeq,
-      hasOlder: hasAnchorIn(Number.MIN_SAFE_INTEGER, start),
-      hasNewer: false,
-      retirements: retirementsInSpan(start, input.bounds.maxSeq),
-    };
-  }
-  const endSeq = Math.min(input.bounds.maxSeq, (input.cursorSeq ?? input.bounds.maxSeq + 1) - 1);
-  const lastInPage = sql.get<RowShape>(`SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start <= ? ORDER BY seq_start DESC LIMIT 1`, scopeId, endSeq);
-  if (endSeq < input.bounds.minSeq || !lastInPage) {
-    return { entries: [], startSeq: null, endSeq: null, hasOlder: false, hasNewer: true, retirements: [] };
-  }
-  const limit = Math.max(0, Math.floor(input.limit ?? 0));
-  const requested = (limit > 0 && nthActiveFromEnd(limit, endSeq)) || firstActive();
-  const start = input.wholeTurns ? wholeTurnStart(requested) : requested;
-  let after = sql.get<RowShape>(`SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start > ? ORDER BY seq_start LIMIT 1`, scopeId, endSeq);
-  if (input.wholeTurns && after) {
-    let previous = lastInPage;
-    after = undefined;
-    for (const row of sql.iterate<RowShape>(`SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start > ? ORDER BY seq_start`, scopeId, endSeq)) {
-      if (!continuesShape(previous, row)) { after = row; break; }
-      previous = row;
-    }
-  }
-  const selectedEnd = input.wholeTurns ? (after ? after.seq_start - 1 : input.bounds.maxSeq) : endSeq;
-  const decoded = readActiveRowsSync(sql, blobStore, scopeId, { fromSeq: start, beforeSeq: after?.seq_start }, decodeOptions);
-  return {
-    entries: decoded.rows,
-    deferredPayloads: decoded.deferredPayloads,
-    startSeq: start,
-    endSeq: selectedEnd,
-    hasOlder: hasAnchorIn(Number.MIN_SAFE_INTEGER, start),
-    hasNewer: selectedEnd < input.bounds.maxSeq,
-    retirements: retirementsInSpan(start, selectedEnd),
-  };
+  if (input.direction === "tail") return selectTail();
+  return selectBefore();
 }
 
 function placeholders(count: number): string {

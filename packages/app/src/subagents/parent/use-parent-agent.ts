@@ -9,6 +9,7 @@ import { navigateToAgent } from "@/utils/navigate-to-agent";
 export interface ParentAgent {
   /** The parent's title, or null while it has none — callers fall back to a generic name. */
   label: string | null;
+  tooltip: string;
   icon: PanelDescriptor["icon"];
   statusBucket: SidebarStateBucket | null;
   open: () => void;
@@ -36,6 +37,7 @@ export function useParentAgent(serverId: string, parentAgentId: string): ParentA
   }, [leaveSheet, parentAgentId, serverId]);
   return {
     label: descriptor.label || null,
+    tooltip: descriptor.tooltip,
     icon: descriptor.icon,
     statusBucket: descriptor.statusBucket,
     open,

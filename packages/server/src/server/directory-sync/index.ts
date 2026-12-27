@@ -71,14 +71,15 @@ export class DirectorySyncService {
     snapshot: Iterable<WorkspaceDescriptorPayload>,
     cursor: DirectorySyncCursor,
     includeBackground: BackgroundVisibility = false,
+    scopeSuffix?: string,
   ): Pick<FetchWorkspacesResponse, "entries" | "emptyProjects" | "pageInfo" | "sync"> {
     this.workspaces.replaceAll(snapshot);
-    const read = this.read(this.workspaces, cursor, includeBackground);
+    const read = this.read(this.workspaces, cursor, includeBackground, scopeSuffix);
     return {
       entries: read.values.map(({ seq, value }) => ({ ...value, syncSeq: seq })),
       emptyProjects: [],
       pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
-      sync: this.metadata(read, includeBackground),
+      sync: this.metadata(read, includeBackground, scopeSuffix),
     };
   }
 
@@ -115,6 +116,7 @@ export class DirectorySyncService {
     id: string,
     includeSequence: boolean,
     includeBackground: BackgroundVisibility = false,
+    scopeSuffix?: string,
   ): T & Partial<DirectoryVersion> {
     if (value) {
       this.workspaces.replace(value);
@@ -126,6 +128,7 @@ export class DirectorySyncService {
       includeSequence,
       this.version(this.workspaces, id),
       includeBackground,
+      scopeSuffix,
     );
   }
 
@@ -152,9 +155,10 @@ export class DirectorySyncService {
   private metadata(
     read: CollectionRead<unknown, "generation_changed">,
     includeBackground: BackgroundVisibility = false,
+    scopeSuffix?: string,
   ) {
     return {
-      generation: this.generationFor(includeBackground),
+      generation: this.generationFor(includeBackground, scopeSuffix),
       headSeq: read.headSeq,
       mode: read.mode,
       ...(read.reason ? { reason: read.reason } : {}),
@@ -167,9 +171,10 @@ export class DirectorySyncService {
     includeSequence: boolean,
     version: DirectoryVersion | null,
     includeBackground: BackgroundVisibility = false,
+    scopeSuffix?: string,
   ): T & Partial<DirectoryVersion> {
     return version && includeSequence
-      ? { ...payload, ...version, generation: this.generationFor(includeBackground) }
+      ? { ...payload, ...version, generation: this.generationFor(includeBackground, scopeSuffix) }
       : payload;
   }
 
@@ -177,8 +182,9 @@ export class DirectorySyncService {
     collection: VersionedCollection<T>,
     cursor: DirectorySyncCursor,
     includeBackground: BackgroundVisibility = false,
+    scopeSuffix?: string,
   ): CollectionRead<T, "generation_changed"> {
-    if (cursor.generation !== this.generationFor(includeBackground)) {
+    if (cursor.generation !== this.generationFor(includeBackground, scopeSuffix)) {
       return collection.readSnapshot(
         cursor.generation === undefined ? "no_cursor" : "generation_changed",
       );
@@ -190,9 +196,14 @@ export class DirectorySyncService {
   }
 
   // Each visibility scope admits a different subset, so cursors never cross scopes.
-  private generationFor(includeBackground: BackgroundVisibility): string {
-    if (includeBackground === "workspaces") return `${this.generation}:background-workspaces`;
-    return includeBackground ? `${this.generation}:background` : this.generation;
+  private generationFor(includeBackground: BackgroundVisibility, scopeSuffix?: string): string {
+    let base = this.generation;
+    if (includeBackground === "workspaces") {
+      base = `${this.generation}:background-workspaces`;
+    } else if (includeBackground) {
+      base = `${this.generation}:background`;
+    }
+    return scopeSuffix ? `${base}:${scopeSuffix}` : base;
   }
 
   private version<T>(collection: VersionedCollection<T>, id: string): DirectoryVersion | null {

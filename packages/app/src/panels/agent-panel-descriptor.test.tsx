@@ -129,9 +129,58 @@ describe("shared agent descriptor", () => {
   });
 
   it("surfaces pending permissions even while the turn is running", () => {
-    expect(describeAgent({ isTurnActive: true, pendingPermissionCount: 1 }).statusBucket).toBe(
-      "needs_input",
-    );
+    expect(describeAgent({ isTurnActive: true, pendingPermissionCount: 1 })).toMatchObject({
+      statusBucket: "needs_input",
+      subtitle: "Waiting for permission",
+      tooltip: "Review checkout retries · Waiting for permission",
+    });
+  });
+
+  it("shows delegated and plugin activity with unified status buckets and localized tooltips", async () => {
+    const delegatedRunning = {
+      delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+      plugins: { running: 0, needsInput: 0 },
+      stoppableCount: 1,
+    };
+    const delegatedNeedsInput = {
+      delegated: { running: 1, needsInput: 1, waitingCallbacks: 1 },
+      plugins: { running: 0, needsInput: 0 },
+      stoppableCount: 1,
+    };
+    const pluginRunning = {
+      delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+      plugins: { running: 2, needsInput: 0 },
+      stoppableCount: 2,
+    };
+
+    expect(describeAgent({ activity: delegatedRunning })).toMatchObject({
+      statusBucket: "running",
+      subtitle: "1 subagent running",
+      tooltip: "Review checkout retries · 1 subagent running",
+    });
+    expect(describeAgent({ activity: delegatedNeedsInput })).toMatchObject({
+      statusBucket: "needs_input",
+      subtitle: "1 subagent needs input",
+      tooltip: "Review checkout retries · 1 subagent needs input",
+    });
+    expect(describeAgent({ activity: pluginRunning })).toMatchObject({
+      statusBucket: "running",
+      subtitle: "2 background tasks running",
+      tooltip: "Review checkout retries · 2 background tasks running",
+    });
+
+    await i18n.changeLanguage("zh-CN");
+    expect(describeAgent({ activity: delegatedRunning })).toMatchObject({
+      statusBucket: "running",
+      subtitle: "1 个子代理运行中",
+      tooltip: "Review checkout retries · 1 个子代理运行中",
+    });
+    expect(describeAgent({ activity: delegatedNeedsInput })).toMatchObject({
+      statusBucket: "needs_input",
+      subtitle: "1 个子代理待确认",
+      tooltip: "Review checkout retries · 1 个子代理待确认",
+    });
+    await i18n.changeLanguage("en");
   });
 
   it.each([

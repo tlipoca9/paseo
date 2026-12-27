@@ -113,7 +113,9 @@ export function SidebarModelProvider({
       projectFilters: resolvedProjectFilters,
     });
     const filtered = filterWorkspacesByLabels({
-      workspaces: byProject.filter((workspace) => showBackground || !workspace.background),
+      workspaces: byProject.filter(
+        (workspace) => !workspace.parentWorkspaceId && (showBackground || !workspace.background),
+      ),
       ...labelFilter,
     });
     return new Map(filtered.map((workspace) => [workspace.workspaceKey, workspace]));
@@ -132,7 +134,8 @@ export function SidebarModelProvider({
       const included = new Set(resolvedProjectFilters);
       projects = projects.filter((project) => included.has(project.viewKey));
     }
-    if (hasActiveLabelFilter || !showBackground) {
+    const hasHiddenEntries = filteredWorkspaceEntriesByKey.size !== workspaceEntriesByKey.size;
+    if (hasActiveLabelFilter || !showBackground || hasHiddenEntries) {
       projects = projects.flatMap((project) => {
         const workspaces = project.workspaces.filter((workspace) =>
           visibleWorkspaceKeys.has(workspace.workspaceKey),
@@ -150,6 +153,8 @@ export function SidebarModelProvider({
     resolvedProjectFilters,
     list.projects,
     visibleWorkspaceKeys,
+    filteredWorkspaceEntriesByKey.size,
+    workspaceEntriesByKey.size,
   ]);
   const pinnedKeys = usePinnedSidebarKeys(filteredProjects);
   const projectionInput = useMemo(

@@ -189,6 +189,11 @@ export const es: TranslationResources = {
     queue: {
       title: "Mensajes en cola",
       edit: "Editar mensaje en cola",
+      reorder: "Reordenar mensaje en cola",
+      dragPickedUp: "Mensaje en cola tomado en la posición {{position}} de {{total}}",
+      dragMoved: "Movido a la posición {{position}} de {{total}}",
+      dragDropped: "Mensaje en cola soltado en la posición {{position}} de {{total}}",
+      dragCancelled: "Reordenamiento cancelado",
       sendNow: "Enviar ahora el mensaje en cola",
       cancel: "Cancelar mensaje en cola",
       paused: "Cola en pausa hasta que envíes un mensaje",
@@ -468,6 +473,29 @@ export const es: TranslationResources = {
       shell: "Consola",
       monitor: "Monitor",
       other: "Otro trabajo",
+    },
+    agentActivity: {
+      delegatedRunningOne: "1 subagente en ejecución",
+      delegatedRunningMany: "{{count}} subagentes en ejecución",
+      delegatedNeedsInputOne: "1 subagente requiere confirmación",
+      delegatedNeedsInputMany: "{{count}} subagentes requieren confirmación",
+      waitingCallbacksOne: "Esperando a 1 subagente",
+      waitingCallbacksMany: "Esperando a {{count}} subagentes",
+      pluginRunningOne: "1 tarea en segundo plano en ejecución",
+      pluginRunningMany: "{{count}} tareas en segundo plano en ejecución",
+      pluginNeedsInputOne: "1 tarea en segundo plano requiere confirmación",
+      pluginNeedsInputMany: "{{count}} tareas en segundo plano requieren confirmación",
+      permissionPendingOne: "Esperando permiso",
+      permissionPendingMany: "Esperando {{count}} permisos",
+      stop: "Detener",
+      stopping: "Deteniendo…",
+      stopAccessibilityOne: "Detener 1 tarea activa",
+      stopAccessibilityMany: "Detener {{count}} tareas activas",
+      stopPartialFailure: "Se detuvieron {{stopped}}, pero {{failed}} no se pudieron detener.",
+      stopFailedOne: "No se pudo detener 1 tarea activa.",
+      stopFailedMany: "No se pudieron detener {{failed}} tareas activas.",
+      stopError: "No se pudo detener el trabajo activo.",
+      stopErrorWithReason: "No se pudo detener el trabajo activo: {{message}}",
     },
     todo: {
       title: "Tareas",
@@ -887,6 +915,28 @@ export const es: TranslationResources = {
         archiveRunningAgentTitle: "¿Agente de ejecución de archivos?",
         archiveRunningAgentMessage:
           "Este agente todavía está ejecutándose. Archivarlo detendrá al agente y cerrará la pestaña.",
+        archiveActiveAgentTitle: "¿Archivar agente activo?",
+        archiveActiveAgentMessage:
+          "Este agente todavía tiene trabajo activo ({{details}}). Archivarlo detendrá este trabajo y cerrará la pestaña.",
+        bulkActiveAgentsOne:
+          "1 pestaña de agente todavía tiene trabajo activo ({{details}}) y se detendrá.",
+        bulkActiveAgentsMany:
+          "{{count}} pestañas de agente todavía tienen trabajo activo ({{details}}) y se detendrán.",
+        closeGuard: {
+          ownTurnRunning: "Turno propio en ejecución",
+          passiveBackgroundWork: "Trabajo en segundo plano",
+          archiveSubagentTitle: "¿Archivar subagente?",
+          archiveRunningSubagentTitle: "¿Archivar subagente en ejecución?",
+          archiveActiveSubagentTitle: "¿Archivar subagente activo?",
+          archiveSubagentIdleMessage: "Quitar {{label}} de la lista. El subagente se archivará.",
+          archiveSubagentRunningMessage:
+            "{{label}} todavía está en ejecución. Archivarlo detendrá al subagente y lo quitará de la lista.",
+          archiveSubagentPassiveBackgroundMessage:
+            "Archivar {{label}} detendrá su trabajo en segundo plano y lo quitará de la lista.",
+          archiveSubagentActiveMessage:
+            "{{label}} todavía tiene trabajo activo ({{details}}). Archivarlo detendrá este trabajo y lo quitará de la lista.",
+          fallbackSubagentLabel: "este subagente",
+        },
         closeTabsLeftTitle: "¿Cerrar pestañas a la izquierda?",
         closeTabsRightTitle: "¿Cerrar pestañas a la derecha?",
         closeOtherTabsTitle: "¿Cerrar otras pestañas?",
@@ -3263,7 +3313,8 @@ export const es: TranslationResources = {
         contentWidthFull: "Completo",
         contentWidthCustom: "Ancho personalizado · {{width}} px",
         desktopSidebarMode: "Estilo de barra lateral",
-        desktopSidebarModeHint: "La barra de iconos deja las acciones clave a un clic y abre la lista bajo demanda",
+        desktopSidebarModeHint:
+          "La barra de iconos deja las acciones clave a un clic y abre la lista bajo demanda",
         desktopSidebarModeRail: "Barra de iconos",
         desktopSidebarModeDock: "Barra completa",
         startupHome: "Inicio al abrir",

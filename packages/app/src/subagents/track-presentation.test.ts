@@ -27,6 +27,8 @@ function row(
         : { phase: "idle", cancellationRequestId: null }),
     requiresAttention: overrides.requiresAttention ?? false,
     backgroundWork: overrides.backgroundWork,
+    activity: overrides.activity,
+    pendingPermissionCount: overrides.pendingPermissionCount ?? 0,
     createdAt: overrides.createdAt ?? new Date("2026-04-20T00:00:00.000Z"),
   };
 }
@@ -96,6 +98,21 @@ describe("buildSubagentPillPresentation", () => {
     expect(pill([])).toEqual({
       segments: [{ bucket: null, text: "0 subagents" }],
       accessibilityLabel: "0 subagents",
+    });
+  });
+
+  it("shows a needs_input segment when a child has pending permissions", () => {
+    expect(
+      pill([
+        row({ id: "a", status: "running" }),
+        row({ id: "b", status: "idle", pendingPermissionCount: 1 }),
+      ]),
+    ).toEqual({
+      segments: [
+        { bucket: "needs_input", text: "1 needs input" },
+        { bucket: "running", text: "1 working" },
+      ],
+      accessibilityLabel: "1 needs input, 1 working",
     });
   });
 });
@@ -229,6 +246,89 @@ describe("buildSubagentRowPresentationData", () => {
       buildSubagentRowPresentationData(row({ id: "a", status: "idle", requiresAttention: true }))
         .statusBucket,
     ).toBe("done");
+  });
+
+  it("maps a child with pendingPermissionCount > 0 to needs_input", () => {
+    expect(
+      buildSubagentRowPresentationData(row({ id: "a", status: "idle", pendingPermissionCount: 1 }))
+        .statusBucket,
+    ).toBe("needs_input");
+  });
+
+  it("maps an idle child with delegated or plugin needsInput to needs_input, outranking error and running", () => {
+    const delegatedNeedsInput = {
+      delegated: { running: 0, needsInput: 1, waitingCallbacks: 0 },
+      plugins: { running: 0, needsInput: 0 },
+      stoppableCount: 0,
+    };
+    const pluginNeedsInput = {
+      delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+      plugins: { running: 0, needsInput: 1 },
+      stoppableCount: 0,
+    };
+
+    expect(
+      buildSubagentRowPresentationData(
+        row({ id: "a", status: "idle", activity: delegatedNeedsInput }),
+      ).statusBucket,
+    ).toBe("needs_input");
+    expect(
+      buildSubagentRowPresentationData(
+        row({ id: "b", status: "error", activity: delegatedNeedsInput }),
+      ).statusBucket,
+    ).toBe("needs_input");
+    expect(
+      buildSubagentRowPresentationData(
+        row({ id: "c", status: "running", activity: pluginNeedsInput }),
+      ).statusBucket,
+    ).toBe("needs_input");
+    expect(
+      buildSubagentRowPresentationData(
+        row({ id: "d", status: "error", activity: pluginNeedsInput }),
+      ).statusBucket,
+    ).toBe("needs_input");
+  });
+
+  it("maps an idle child with running delegated work, waiting callbacks, or running plugin work to running", () => {
+    expect(
+      buildSubagentRowPresentationData(
+        row({
+          id: "a",
+          status: "idle",
+          activity: {
+            delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+            plugins: { running: 0, needsInput: 0 },
+            stoppableCount: 1,
+          },
+        }),
+      ).statusBucket,
+    ).toBe("running");
+    expect(
+      buildSubagentRowPresentationData(
+        row({
+          id: "b",
+          status: "idle",
+          activity: {
+            delegated: { running: 0, needsInput: 0, waitingCallbacks: 1 },
+            plugins: { running: 0, needsInput: 0 },
+            stoppableCount: 1,
+          },
+        }),
+      ).statusBucket,
+    ).toBe("running");
+    expect(
+      buildSubagentRowPresentationData(
+        row({
+          id: "c",
+          status: "idle",
+          activity: {
+            delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+            plugins: { running: 1, needsInput: 0 },
+            stoppableCount: 1,
+          },
+        }),
+      ).statusBucket,
+    ).toBe("running");
   });
 });
 

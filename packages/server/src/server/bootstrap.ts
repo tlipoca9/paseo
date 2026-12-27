@@ -24,6 +24,11 @@ import {
   createJsonFinishSubscriptionStore,
 } from "./agent/finish-subscriptions/index.js";
 import {
+  createAgentActivityCoordinator,
+  createStopCoordinator,
+  PluginActivityRegistry,
+} from "./agent-activity/index.js";
+import {
   agentMessageQueueSchema,
   createSqliteAgentMessageQueueStore,
   type AgentMessageDelivery,
@@ -770,7 +775,10 @@ async function assemblePaseoDaemon({
     tunnelManager,
     searchSessions: async (input) => {
       if (input.query?.trim()) {
-        await sessionRecallIndex.backfillBatch({ limit: 15, resolveContext: resolveRecallAgentContext });
+        await sessionRecallIndex.backfillBatch({
+          limit: 15,
+          resolveContext: resolveRecallAgentContext,
+        });
       }
       return sessionRecallIndex.searchSessions(input);
     },
@@ -1775,6 +1783,8 @@ async function assemblePaseoDaemon({
   );
   logger.info({ elapsed: elapsed() }, "Preparing voice and MCP runtime");
 
+  const pluginActivityRegistry = new PluginActivityRegistry({ logger });
+
   const finishSubscriptions = createFinishSubscriptions({
     store: createJsonFinishSubscriptionStore(config.paseoHome),
     serverId,
@@ -1791,6 +1801,13 @@ async function assemblePaseoDaemon({
       agentManager,
       agentStorage,
       waitForResume: restartRecovery.waitForResume,
+      hasPluginWakingWork: (agentId) => pluginActivityRegistry.hasWakingWork(agentId),
+      subscribePluginWakingWork: (listener) =>
+        pluginActivityRegistry.onChange((event) => {
+          if (event.affectedAgentIds.length > 0) {
+            listener(event.affectedAgentIds);
+          }
+        }),
       serverId,
       logger,
       messages: () => {
@@ -1802,6 +1819,32 @@ async function assemblePaseoDaemon({
         return wsServer.toolHosts();
       },
     }),
+  });
+
+  const activityCoordinator = createAgentActivityCoordinator({
+    agentManager,
+    finishSubscriptions,
+    agentMessages: () => wsServer?.agentMessages,
+    pluginRegistry: pluginActivityRegistry,
+    localServerId: serverId,
+    logger,
+  });
+  agentManager.setAgentActivityHooks(activityCoordinator.hooks);
+  pluginRuntime.bindActivityRegistry(activityCoordinator.pluginRegistry);
+  activityCoordinator.start(persistedRecords);
+
+  const stopCoordinator = createStopCoordinator({
+    getSameWorkspaceDescendantIds: (agentId) =>
+      activityCoordinator.getSameWorkspaceDescendantIds(agentId),
+    clearDeferredFinish: (agentId) => activityCoordinator.clearDeferredFinish(agentId),
+    listPluginEntriesForAgent: (agentId) =>
+      activityCoordinator.pluginRegistry.listEntriesForAgent(agentId),
+    agentManager,
+    agentMessages: () => wsServer?.agentMessages,
+    stopPluginActivity: (pluginId, agentId, itemId, options) =>
+      pluginRuntime.stopPluginActivity(pluginId, agentId, itemId, options),
+    localServerId: serverId,
+    logger: logger.child({ module: "stop-coordinator" }),
   });
 
   /** A deleted agent's queue goes with it, and a withdrawn message has no completion to report. */
@@ -1822,6 +1865,9 @@ async function assemblePaseoDaemon({
       { replayState: false, includeInternal: true },
     );
     agentMessages.onWithdrawn(({ id }) => finishSubscriptions.withdraw(id));
+    agentMessages.onChange((recipientId) => {
+      activityCoordinator.notifyAgentMessagesChanged(recipientId);
+    });
   }
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
@@ -1856,6 +1902,7 @@ async function assemblePaseoDaemon({
   ): PaseoToolHostDependencies => ({
     changeRequestWatches,
     finishSubscriptions: () => finishSubscriptions,
+    activityCoordinator,
     agentMessages: () => {
       if (!wsServer) throw new Error("Daemon is not accepting agent messages");
       return wsServer.agentMessages;
@@ -2269,6 +2316,8 @@ async function assemblePaseoDaemon({
               agentMessageQueueStore,
               finishSubscriptions,
               sessionRecallIndex,
+              activityCoordinator,
+              stopCoordinator,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
@@ -2350,6 +2399,7 @@ async function assemblePaseoDaemon({
       await tunnelManager.closeAll().catch(() => undefined);
       unsubscribeObservedUsage();
       await pluginRuntime.stopAllPlugins().catch(() => undefined);
+      activityCoordinator.close();
       unsubscribeWarmPoolConfig();
       await agentProviderRuntime.shutdown().catch(() => undefined);
       await listeners.stop();
@@ -2439,6 +2489,7 @@ async function assemblePaseoDaemon({
         label: "close active tunnels",
       }).catch((error) => logger.warn({ err: error }, "Failed to close active tunnels"));
       await pluginRuntime.stopAllPlugins();
+      activityCoordinator.close();
       try {
         if (keepTerminals) {
           await terminalManager.detach();

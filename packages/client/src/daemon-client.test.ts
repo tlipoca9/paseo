@@ -11813,14 +11813,27 @@ describe("agent queue RPCs and observation", () => {
     await expect(client.promoteAgentQueueItem("agent-a", "msg-1", "steer")).rejects.toThrow(
       "Update the host",
     );
+    await expect(client.reorderAgentQueue("agent-a", ["msg-1"])).rejects.toThrow("Update the host");
     expect(() => client.agentQueue("agent-a")).toThrow("Update the host");
     expect(transport.sent).toHaveLength(0);
   });
 
-  test("lists, withdraws, promotes, and syncs the agent queue", async () => {
+  test("gates reorderAgentQueue when host supports agentMessageQueue but lacks agentMessageQueueReorder", async () => {
     const { client, transport } = await connectQueueClient({
       ownedSubscriptions: true,
       agentMessageQueue: true,
+    });
+    await expect(client.reorderAgentQueue("agent-a", ["msg-2", "msg-1"])).rejects.toThrow(
+      "Update the host",
+    );
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  test("lists, withdraws, promotes, reorders, and syncs the agent queue", async () => {
+    const { client, transport } = await connectQueueClient({
+      ownedSubscriptions: true,
+      agentMessageQueue: true,
+      agentMessageQueueReorder: true,
     });
 
     const listPromise = client.listAgentQueue("agent-a");
@@ -11930,6 +11943,43 @@ describe("agent queue RPCs and observation", () => {
     );
     await expect(promoteMiss).resolves.toEqual({ promoted: false, reason: "not_found" });
 
+    const reorderOk = client.reorderAgentQueue("agent-a", ["msg-2", "msg-1"]);
+    const reorderReq1 = parseSentFrame(transport.sent.at(-1));
+    expect(reorderReq1).toMatchObject({
+      type: "agent.queue.reorder.request",
+      agentId: "agent-a",
+      orderedIds: ["msg-2", "msg-1"],
+    });
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.queue.reorder.response",
+        payload: {
+          requestId: reorderReq1.requestId,
+          agentId: "agent-a",
+          reordered: true,
+          reason: null,
+          error: null,
+        },
+      }),
+    );
+    await expect(reorderOk).resolves.toEqual({ reordered: true });
+
+    const reorderBusy = client.reorderAgentQueue("agent-a", ["msg-1", "msg-2"]);
+    const reorderReq2 = parseSentFrame(transport.sent.at(-1));
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.queue.reorder.response",
+        payload: {
+          requestId: reorderReq2.requestId,
+          agentId: "agent-a",
+          reordered: false,
+          reason: "already_dispatching",
+          error: null,
+        },
+      }),
+    );
+    await expect(reorderBusy).resolves.toEqual({ reordered: false, reason: "already_dispatching" });
+
     // The store starts from what the list cached and asks only for what changed since.
     const store = client.agentQueue("agent-a");
     const unsubscribe = store.subscribe(() => {});
@@ -11996,5 +12046,142 @@ describe("agent queue RPCs and observation", () => {
         subscriptionId: "sub-q",
       }),
     );
+  });
+});
+
+describe("agent activity stop RPC", () => {
+  test("stopAgentActivity refuses without sending when host lacks agentActivityStop feature", async () => {
+    const logger = createMockLogger();
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger,
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    mock.triggerOpen({ features: { agentActivity: true } });
+    await connectPromise;
+
+    await expect(client.stopAgentActivity({ agentId: "agent-a", scope: "all" })).rejects.toThrow(
+      "Update the host to stop agent activity.",
+    );
+    expect(mock.sent).toHaveLength(0);
+  });
+
+  test("stopAgentActivity correlates requestId, forwards optional fields, handles errors and timeouts", async () => {
+    const logger = createMockLogger();
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger,
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    mock.triggerOpen({ features: { agentActivity: true, agentActivityStop: true } });
+    await connectPromise;
+
+    const stopAll = client.stopAgentActivity({ agentId: "agent-a", scope: "all" });
+    const req1 = parseSentFrame(mock.sent.at(-1));
+    expect(req1).toEqual({
+      type: "agent.activity.stop.request",
+      requestId: expect.any(String),
+      agentId: "agent-a",
+      scope: "all",
+    });
+
+    // Unrelated response for another requestId must be ignored.
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.activity.stop.response",
+        payload: {
+          requestId: "other-request-id",
+          agentId: "agent-a",
+          stoppedCount: 99,
+          failedCount: 0,
+          error: null,
+        },
+      }),
+    );
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.activity.stop.response",
+        payload: {
+          requestId: req1.requestId,
+          agentId: "agent-a",
+          stoppedCount: 2,
+          failedCount: 0,
+          error: null,
+        },
+      }),
+    );
+    await expect(stopAll).resolves.toEqual({
+      agentId: "agent-a",
+      stoppedCount: 2,
+      failedCount: 0,
+    });
+
+    const stopPlugin = client.stopAgentActivity({
+      agentId: "agent-a",
+      scope: "plugins",
+      pluginId: "paseo-bg-shell",
+      itemId: "task-1",
+      requestId: "stop-plugin-req",
+    });
+    expect(parseSentFrame(mock.sent.at(-1))).toEqual({
+      type: "agent.activity.stop.request",
+      requestId: "stop-plugin-req",
+      agentId: "agent-a",
+      scope: "plugins",
+      pluginId: "paseo-bg-shell",
+      itemId: "task-1",
+    });
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.activity.stop.response",
+        payload: {
+          requestId: "stop-plugin-req",
+          agentId: "agent-a",
+          stoppedCount: 1,
+          failedCount: 1,
+          error: null,
+        },
+      }),
+    );
+    await expect(stopPlugin).resolves.toEqual({
+      agentId: "agent-a",
+      stoppedCount: 1,
+      failedCount: 1,
+    });
+
+    const stopError = client.stopAgentActivity({ agentId: "agent-a", scope: "delegated" });
+    const req3 = parseSentFrame(mock.sent.at(-1));
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.activity.stop.response",
+        payload: {
+          requestId: req3.requestId,
+          agentId: "agent-a",
+          stoppedCount: 0,
+          failedCount: 1,
+          error: "cancel failed",
+        },
+      }),
+    );
+    await expect(stopError).rejects.toThrow("cancel failed");
+
+    await expect(
+      client.stopAgentActivity({ agentId: "agent-a", scope: "all", timeout: 25 }),
+    ).rejects.toMatchObject({
+      code: "DAEMON_REQUEST_TIMEOUT",
+      message: "No response to agent.activity.stop.request after 25ms",
+    });
   });
 });

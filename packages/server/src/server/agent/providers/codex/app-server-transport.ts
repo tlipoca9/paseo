@@ -54,6 +54,13 @@ export class CodexAppServerResponseTooLargeError extends Error {
 // Codex serializes a response with `id` first, so its head names the request.
 const OVERSIZED_RESPONSE_HEAD = /^\{"id":(\d+),"result":/;
 
+export class CodexAppServerClosedError extends Error {
+  constructor(message = "Codex app-server client is closed") {
+    super(message);
+    this.name = "CodexAppServerClosedError";
+  }
+}
+
 export class CodexAppServerRpcError extends Error {
   constructor(
     message: string,
@@ -328,7 +335,7 @@ export class CodexAppServerClient {
 
   request(method: string, params?: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<unknown> {
     if (this.disposed) {
-      return Promise.reject(new Error("Codex app-server client is closed"));
+      return Promise.reject(new CodexAppServerClosedError());
     }
     const id = this.nextId++;
     const payload: JsonRpcRequest = { id, method, params };
@@ -363,7 +370,7 @@ export class CodexAppServerClient {
     this.disposed = true;
     this.unexpectedTerminationHandler = null;
     this.stdoutLineReader.close();
-    this.rejectPending(new Error("Codex app-server client is closed"));
+    this.rejectPending(new CodexAppServerClosedError());
     try {
       this.child.stdin.end();
     } catch {

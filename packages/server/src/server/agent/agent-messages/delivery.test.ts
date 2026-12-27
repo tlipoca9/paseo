@@ -2194,11 +2194,11 @@ test("a non-agent queued message waits behind a running turn and delivers unwrap
   await delivery.close();
 });
 
-test("multiple queued non-agent and agent messages preserve FIFO order and user provenance", async () => {
+test("multiple queued non-agent messages dispatch one turn at a time in FIFO order while agent messages still coalesce", async () => {
   const clock = createClock();
   let running = true;
   const listeners = new Set<(id: string) => void>();
-  const sent: AgentPromptInput[] = [];
+  const sent: Array<{ ids: readonly string[]; prompt: AgentPromptInput }> = [];
   const delivery = createAgentMessageDelivery({
     store: createMemoryAgentMessageQueueStore(),
     schedule: clock.schedule,
@@ -2208,7 +2208,8 @@ test("multiple queued non-agent and agent messages preserve FIFO order and user 
       return () => listeners.delete(listener);
     },
     dispatch: async (request) => {
-      sent.push(request.prompt);
+      running = true;
+      sent.push({ ids: request.messageIds, prompt: request.prompt });
       return "turn_started";
     },
     onError: (error) => {
@@ -2240,16 +2241,91 @@ test("multiple queued non-agent and agent messages preserve FIFO order and user 
   expect(delivery.withdrawPending("agent-1", () => true)).toBe(1);
   await expect(second.dispatched).rejects.toMatchObject({ name: "AbortError" });
 
+  // Turn 1 ends -> only user-1 dispatches unwrapped; user-2 remains queued.
   running = false;
   for (const listener of listeners) listener("agent-1");
-  await Promise.all([first.dispatched, third.dispatched]);
+  await expect(first.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([{ ids: ["user-1"], prompt: "First user decision" }]);
+  expect((await delivery.list("agent-1")).items.map((item) => item.id)).toEqual(["user-2"]);
 
-  expect(sent).toHaveLength(1);
-  expect(String(sent[0])).not.toContain('kind="agent-message"');
-  expect(parseAgentMessages(String(sent[0]))).toEqual([
-    { id: "user-1", source: null, text: "First user decision" },
-    { id: "user-2", source: null, text: "Second user decision" },
+  // Turn 2 ends -> user-2 dispatches unwrapped in its own turn.
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await expect(third.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([
+    { ids: ["user-1"], prompt: "First user decision" },
+    { ids: ["user-2"], prompt: "Second user decision" },
   ]);
+  await delivery.close();
+});
+
+test("mixed human and agent queued messages preserve FIFO boundaries and keep agent notifications coalesced", async () => {
+  const clock = createClock();
+  let running = true;
+  const listeners = new Set<(id: string) => void>();
+  const sent: Array<readonly string[]> = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      running = true;
+      sent.push(request.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  const h1 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "h1",
+    text: "Human first",
+    activeTurnBehavior: "queue",
+  });
+  const a1 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "a1",
+    source: { kind: "agent-message", agentId: "worker-1" },
+    text: "Worker 1 report",
+    activeTurnBehavior: "queue",
+  });
+  const a2 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "a2",
+    source: { kind: "agent-notification", agentId: "worker-1", event: "finished" },
+    text: "Worker 1 finished",
+    activeTurnBehavior: "queue",
+  });
+  const h2 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "h2",
+    text: "Human second",
+    activeTurnBehavior: "queue",
+  });
+
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await expect(h1.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["h1"]]);
+
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await Promise.all([
+    expect(a1.dispatched).resolves.toBe("turn_started"),
+    expect(a2.dispatched).resolves.toBe("turn_started"),
+  ]);
+  expect(sent).toEqual([["h1"], ["a1", "a2"]]);
+
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await expect(h2.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["h1"], ["a1", "a2"], ["h2"]]);
   await delivery.close();
 });
 
@@ -3304,15 +3380,29 @@ test.each(["steer", "interrupt"] as const)(
       ],
     });
 
-    // After the turn settles, the queued items dispatch normally in FIFO order.
+    // After the turn settles, the queued items dispatch in FIFO order across their own boundaries
+    // (finish notice first, then the queued human prompt on the next turn end).
     await recipient.endTurn();
-    await expect(Promise.all([finishNotice.dispatched, userQueued.dispatched])).resolves.toEqual([
-      "turn_started",
-      "turn_started",
-    ]);
+    await expect(finishNotice.dispatched).resolves.toBe("turn_started");
     expect(recipient.sent).toEqual([
       {
-        ids: ["notif-1", "user-q1"],
+        ids: ["notif-1"],
+        behavior: "steer",
+        idleOnly: true,
+        mode: undefined,
+      },
+    ]);
+    await recipient.endTurn();
+    await expect(userQueued.dispatched).resolves.toBe("turn_started");
+    expect(recipient.sent).toEqual([
+      {
+        ids: ["notif-1"],
+        behavior: "steer",
+        idleOnly: true,
+        mode: undefined,
+      },
+      {
+        ids: ["user-q1"],
         behavior: "steer",
         idleOnly: true,
         mode: undefined,
@@ -3883,4 +3973,167 @@ test("hasPending excludes agent-notification items only when includeNotification
   expect(recipient.delivery.hasPending("recipient", { includeNotifications: false })).toBe(true);
 
   await recipient.delivery.close();
+});
+
+test("isHeld reflects idle, queued, Stop/failure hold, and reopen/promote/clearRecipient recovery", async () => {
+  const clock = createClock();
+  let running = true;
+  let shouldFail = false;
+  let stopListener: ((recipientId: string) => void) | undefined;
+  const errors: unknown[] = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    onStop: (listener) => {
+      stopListener = listener;
+      return () => {};
+    },
+    dispatch: async () => {
+      if (shouldFail) throw new Error("provider rejected");
+      return "turn_started";
+    },
+    onError: (error) => {
+      errors.push(error);
+    },
+  });
+
+  // Idle and normal queued states are not held.
+  expect(delivery.isHeld("parent")).toBe(false);
+  await delivery.enqueue({
+    recipientId: "parent",
+    messageId: "m1",
+    text: "queued message",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  expect(delivery.isHeld("parent")).toBe(false);
+
+  // Stop holds the queue; a direct prompt reopens it.
+  stopListener?.("parent");
+  expect(delivery.isHeld("parent")).toBe(true);
+  await delivery.sendDirect({ recipientId: "parent", prompt: "resume" }, async () => ({
+    disposition: "turn_started" as const,
+    started: Promise.resolve(),
+  }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(delivery.isHeld("parent")).toBe(false);
+
+  // Stop holds the queue; promote releases it.
+  stopListener?.("parent");
+  expect(delivery.isHeld("parent")).toBe(true);
+  expect(await delivery.promote("parent", "m1", "interrupt")).toBe("promoted");
+  expect(delivery.isHeld("parent")).toBe(false);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // Dispatch failure holds the queue; clearRecipient clears it.
+  running = false;
+  shouldFail = true;
+  await delivery.enqueue({
+    recipientId: "parent",
+    messageId: "m2",
+    text: "will fail",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  clock.advance(2000);
+  await delivery.waitForDispatch("parent", new AbortController().signal);
+  expect(errors).toHaveLength(1);
+  expect(delivery.isHeld("parent")).toBe(true);
+
+  await delivery.clearRecipient("parent");
+  expect(delivery.isHeld("parent")).toBe(false);
+
+  await delivery.close();
+});
+
+test("reorder updates dispatch order, ignores no-op notifications, rejects closed delivery, and honors items moved ahead of a lined-up step", async () => {
+  const clock = createClock();
+  let running = true;
+  const listeners = new Set<(id: string) => void>();
+  const sent: Array<readonly string[]> = [];
+  let changeEvents = 0;
+
+  let releaseDirect!: () => void;
+  const directBlock = new Promise<void>((resolve) => {
+    releaseDirect = resolve;
+  });
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      running = true;
+      sent.push(request.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  delivery.onChange(() => {
+    changeEvents += 1;
+  });
+
+  const h1 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "h1",
+    text: "first",
+    activeTurnBehavior: "queue",
+  });
+  const h2 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "h2",
+    text: "second",
+    activeTurnBehavior: "queue",
+  });
+
+  // Block the recipient's releasing lane with a direct send, then line up an idle advance step
+  // that snapshots ahead = [h1, h2].
+  const directPromise = delivery.sendDirect(
+    { recipientId: "agent-1", prompt: "direct" },
+    async () => {
+      await directBlock;
+      return { disposition: "steered" as const };
+    },
+  );
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+
+  // While the lined-up advance is waiting behind sendDirect, enqueue h3 and move it to the front.
+  const h3 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "h3",
+    text: "third promoted to front",
+    activeTurnBehavior: "queue",
+  });
+  const eventsBeforeReorder = changeEvents;
+  await expect(delivery.reorder("agent-1", ["h3", "h1", "h2"])).resolves.toBe("reordered");
+  expect(changeEvents).toBe(eventsBeforeReorder + 1);
+
+  // No-op reorder must not emit a spurious change event.
+  await expect(delivery.reorder("agent-1", ["h3", "h1", "h2"])).resolves.toBe("reordered");
+  expect(changeEvents).toBe(eventsBeforeReorder + 1);
+
+  // Unblock the releasing lane: the lined-up advance must dispatch h3 first (never skipping it).
+  releaseDirect();
+  await directPromise;
+  await expect(h3.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["h3"]]);
+
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await expect(h1.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["h3"], ["h1"]]);
+
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await expect(h2.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["h3"], ["h1"], ["h2"]]);
+
+  await delivery.close();
+  await expect(delivery.reorder("agent-1", ["h1"])).rejects.toThrow("closed");
 });

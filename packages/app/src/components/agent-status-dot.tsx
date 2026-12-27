@@ -1,22 +1,28 @@
 import { useMemo } from "react";
 import { View } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
+import type { AgentActivitySummary } from "@getpaseo/protocol/agent-activity";
 import {
   AGENT_LIFECYCLE_STATUSES,
   type AgentLifecycleStatus,
 } from "@getpaseo/protocol/agent-lifecycle";
+import type { AgentBackgroundWorkSummary } from "@getpaseo/protocol/messages";
 import { deriveSidebarStateBucket } from "@/utils/sidebar-agent-state";
 import { getStatusDotColor } from "@/utils/status-dot-color";
 import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 
 export function AgentStatusDot({
   status,
+  backgroundWork,
+  activity,
   requiresAttention,
   attentionReason,
   pendingPermissionCount,
   showInactive = false,
 }: {
   status: string | null | undefined;
+  backgroundWork?: AgentBackgroundWorkSummary | null;
+  activity?: AgentActivitySummary | null;
   requiresAttention: boolean | null | undefined;
   attentionReason?: "finished" | "error" | "permission" | null;
   pendingPermissionCount?: number;
@@ -33,6 +39,8 @@ export function AgentStatusDot({
 
   const bucket = deriveSidebarStateBucket({
     status,
+    backgroundWork,
+    activity,
     requiresAttention: Boolean(requiresAttention),
     attentionReason: attentionReason ?? null,
     pendingPermissionCount: pendingPermissionCount ?? 0,

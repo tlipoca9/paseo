@@ -368,6 +368,48 @@ function mergeAssistantChunks(entries: readonly WorkingEntry[]): WorkingEntry[] 
   return output;
 }
 
+export const DEFAULT_ADAPTIVE_MAX_RAW_ROWS = 400;
+
+export interface AdaptiveWindowConfig {
+  baseLimit: number;
+  targetVisible: number;
+  scanCap: number;
+}
+
+/**
+ * Whether a projected row counts as a visible message for adaptive window expansion.
+ * Process rows (`tool_call`, `reasoning`) and empty/whitespace-only `assistant_message` rows are excluded.
+ */
+export function isAdaptiveVisibleTimelineRow(
+  itemType: string,
+  textOrSummary: string | null | undefined,
+): boolean {
+  if (itemType === "tool_call" || itemType === "reasoning") return false;
+  if (itemType === "assistant_message") {
+    return (textOrSummary ?? "").trim().length > 0;
+  }
+  return true;
+}
+
+export function resolveAdaptiveWindowConfig(input: {
+  limit?: number;
+  targetVisibleMessages?: number;
+  maxRawRows?: number;
+}): AdaptiveWindowConfig | null {
+  const baseLimit = Math.max(0, Math.floor(input.limit ?? 0));
+  const targetVisible = Math.max(0, Math.floor(input.targetVisibleMessages ?? 0));
+  if (baseLimit <= 0 || targetVisible <= 0) return null;
+  const maxRaw =
+    input.maxRawRows !== undefined
+      ? Math.max(0, Math.floor(input.maxRawRows))
+      : DEFAULT_ADAPTIVE_MAX_RAW_ROWS;
+  return {
+    baseLimit,
+    targetVisible,
+    scanCap: Math.max(baseLimit, maxRaw),
+  };
+}
+
 /** A retained item. `seq` is its latest source event, not its display anchor. */
 export type ProjectedTimelineRow = AgentTimelineRow & TimelineProjectionEntry;
 
@@ -377,6 +419,8 @@ export interface ProjectedTimelinePageOptions {
   direction: TimelineLimitDirection;
   cursorSeq?: number;
   limit?: number;
+  targetVisibleMessages?: number;
+  maxRawRows?: number;
 }
 
 /**
@@ -701,9 +745,44 @@ export class TimelineProjection {
     }
   }
 
+  private adaptiveWindowStartIndex(
+    endIndexExclusive: number,
+    config: AdaptiveWindowConfig,
+  ): number {
+    const available = Math.min(endIndexExclusive, config.scanCap);
+    const baseStop = Math.min(config.baseLimit - 1, available - 1);
+    let visibleCount = 0;
+    let stopOffset = available - 1;
+    for (let offset = 0; offset < available; offset += 1) {
+      const row = this.rows[endIndexExclusive - 1 - offset]!;
+      const text = row.item.type === "assistant_message" ? row.item.text : undefined;
+      if (isAdaptiveVisibleTimelineRow(row.item.type, text)) {
+        visibleCount += 1;
+      }
+      if (offset >= baseStop && visibleCount >= config.targetVisible) {
+        stopOffset = offset;
+        break;
+      }
+    }
+    return endIndexExclusive - 1 - stopOffset;
+  }
+
+  private resolveWindowStartIndex(
+    endIndexExclusive: number,
+    limit: number,
+    adaptive: AdaptiveWindowConfig | null,
+  ): number {
+    if (adaptive !== null) {
+      return this.adaptiveWindowStartIndex(endIndexExclusive, adaptive);
+    }
+    if (limit === 0) return 0;
+    return Math.max(0, endIndexExclusive - limit);
+  }
+
   private selectTail(input: ProjectedTimelinePageOptions): ProjectedTimelinePageSelection {
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
-    const requestedStart = limit === 0 ? 0 : Math.max(0, this.rows.length - limit);
+    const adaptive = resolveAdaptiveWindowConfig(input);
+    const requestedStart = this.resolveWindowStartIndex(this.rows.length, limit, adaptive);
     const coveredStart = this.spans[this.spanIndex(requestedStart)].start;
     const start = input.wholeTurns ? this.wholeTurnWindowStart(coveredStart) : coveredStart;
     return {
@@ -805,7 +884,8 @@ export class TimelineProjection {
     // No active row starts by `endSeq`, as when a rewind retired everything before the cursor.
     if (endSeq >= input.bounds.minSeq && low > 0) {
       const limit = Math.max(0, Math.floor(input.limit ?? 0));
-      const requestedStart = limit === 0 ? 0 : Math.max(0, low - limit);
+      const adaptive = resolveAdaptiveWindowConfig(input);
+      const requestedStart = this.resolveWindowStartIndex(low, limit, adaptive);
       const start = input.wholeTurns ? this.wholeTurnWindowStart(requestedStart) : requestedStart;
       // Choose the window before extending the right edge, so a prompt jump
       // cannot lose its target when the next turn is arbitrarily large.

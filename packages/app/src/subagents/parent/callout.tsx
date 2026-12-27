@@ -6,6 +6,7 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { CHAT_COLUMN_RAIL_DATASET } from "@/chat-rail";
 import { StatusIcon } from "@/components/status-icon";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FOOTER_HEIGHT } from "@/constants/layout";
 import type { Theme } from "@/styles/theme";
 import { useParentAgent, type ParentAgent } from "./use-parent-agent";
@@ -36,16 +37,42 @@ export function ParentAgentCallout({
 }): ReactElement {
   const { t } = useTranslation();
   const parent = useParentAgent(serverId, parentAgentId);
+  const label = parent.label ?? t("subagents.parent.parentAgent");
+  const tooltipText = parent.tooltip.trim();
 
   return (
     <View style={styles.rail} dataSet={CHAT_COLUMN_RAIL_DATASET}>
       <View style={styles.callout} testID="parent-agent-callout">
-        <StatusIcon statusBucket={parent.statusBucket} size={ICON_SIZE} backdrop="surface1">
-          <ThemedParentIcon icon={parent.icon} size={ICON_SIZE} uniProps={foregroundColorMapping} />
-        </StatusIcon>
-        <Text style={styles.title} numberOfLines={1}>
-          {parent.label ?? t("subagents.parent.parentAgent")}
-        </Text>
+        <Tooltip
+          delayDuration={400}
+          enabledOnDesktop={Boolean(tooltipText)}
+          enabledOnMobile={false}
+        >
+          <TooltipTrigger asChild>
+            <View style={styles.identity} accessibilityLabel={tooltipText || label}>
+              <StatusIcon statusBucket={parent.statusBucket} size={ICON_SIZE} backdrop="surface1">
+                <ThemedParentIcon
+                  icon={parent.icon}
+                  size={ICON_SIZE}
+                  uniProps={foregroundColorMapping}
+                />
+              </StatusIcon>
+              <Text style={styles.title} numberOfLines={1}>
+                {label}
+              </Text>
+            </View>
+          </TooltipTrigger>
+          {tooltipText ? (
+            <TooltipContent
+              side="top"
+              align="start"
+              offset={8}
+              testID="parent-agent-callout-tooltip"
+            >
+              <Text style={styles.tooltipText}>{tooltipText}</Text>
+            </TooltipContent>
+          ) : null}
+        </Tooltip>
         <Button
           variant="secondary"
           leftIcon={CornerUpLeft}
@@ -82,11 +109,22 @@ const styles = StyleSheet.create((theme) => ({
     paddingRight: { xs: theme.spacing[3], md: theme.spacing[4] },
   },
   // Shrinks before the button does, so Open parent never wraps or leaves the row.
+  identity: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[3],
+  },
   title: {
     flex: 1,
     minWidth: 0,
     fontSize: theme.fontSize.base,
     fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+  },
+  tooltipText: {
+    fontSize: theme.fontSize.base,
     color: theme.colors.foreground,
   },
 }));

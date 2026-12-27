@@ -2419,6 +2419,215 @@ lines.on("line", (line) => {
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
     expect(Date.now() - startedAt).toBeLessThan(2_500);
   });
+
+  it.skipIf(process.platform === "win32").each([
+    { label: "defaults to 1_000ms when omitted", closeKillGraceMs: undefined, expectedMs: 1_000 },
+    { label: "uses configured closeKillGraceMs", closeKillGraceMs: 2_500, expectedMs: 2_500 },
+  ])(
+    "respects closeKillGraceMs during closeSession ($label)",
+    async ({ closeKillGraceMs, expectedMs }) => {
+      const executable = await fakeAcp(`const readline = require("node:readline");
+let inSession = false;
+process.on("SIGTERM", () => { if (!inSession) process.exit(0); });
+const lines = readline.createInterface({ input: process.stdin });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+lines.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: message.params.protocolVersion, agentCapabilities: {} } });
+  else if (message.method === "session/new") {
+    inSession = true;
+    send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "native-1", modes: null, configOptions: [] } });
+  } else if (message.method === "session/close") {
+    send({ jsonrpc: "2.0", id: message.id, result: {} });
+  }
+});`);
+      const registration = runAcpProvider({
+        id: "close-grace-acp",
+        label: "Close Grace ACP",
+        command: [process.execPath, executable],
+        ...(closeKillGraceMs !== undefined ? { acpOptions: { closeKillGraceMs } } : {}),
+      });
+      const connection = await registration.connect({
+        versions: [1],
+        capabilities: ["prompt.message"],
+      });
+      const events: ProviderEvent[] = [];
+      let resolveCloseCompleted!: () => void;
+      const closeCompleted = new Promise<void>((resolve) => {
+        resolveCloseCompleted = resolve;
+      });
+      connection.onEvent((event) => {
+        events.push(event);
+        if (event.type === "request.completed" && event.requestId === "close-1") {
+          resolveCloseCompleted();
+        }
+      });
+
+      const spawned: ChildProcess[] = [];
+      const onSpawn = (message: unknown) =>
+        spawned.push((message as { process: ChildProcess }).process);
+      let child: ChildProcess | undefined;
+      try {
+        diagnosticsChannel.subscribe("child_process", onSpawn);
+        await connection.send(openInput());
+        await waitForEvent(events, (event) => event.type === "session.ready");
+        diagnosticsChannel.unsubscribe("child_process", onSpawn);
+        expect(spawned).toHaveLength(1);
+        child = spawned[0]!;
+
+        const signals: Array<NodeJS.Signals | number | undefined> = [];
+        let resolveSigterm!: () => void;
+        const sigtermSent = new Promise<void>((resolve) => {
+          resolveSigterm = resolve;
+        });
+        const originalKill = child.kill.bind(child);
+        vi.spyOn(child, "kill").mockImplementation((signal?: NodeJS.Signals | number) => {
+          signals.push(signal);
+          if (signal === "SIGTERM") resolveSigterm();
+          return originalKill(signal);
+        });
+
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        await connection.send({
+          type: "session.close",
+          requestId: "close-1",
+          sessionId: "session-1",
+        });
+
+        await sigtermSent;
+        await vi.advanceTimersByTimeAsync(expectedMs - 1);
+        expect(signals).toEqual(["SIGTERM"]);
+        expect(events.some((event) => event.type === "session.closed")).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+        await closeCompleted;
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: "session.closed", sessionId: "session-1" }),
+        );
+      } finally {
+        vi.useRealTimers();
+        diagnosticsChannel.unsubscribe("child_process", onSpawn);
+        if (child && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+        await connection.close();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "preserves interruptKillGraceMs override over closeKillGraceMs during unresponsive prompt retirement",
+    async () => {
+      const executable = await fakeAcp(`const readline = require("node:readline");
+let inSession = false;
+process.on("SIGTERM", () => { if (!inSession) process.exit(0); });
+const lines = readline.createInterface({ input: process.stdin });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+lines.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: message.params.protocolVersion, agentCapabilities: { loadSession: true } } });
+  else if (message.method === "session/new") {
+    inSession = true;
+    send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "native-1", modes: null, configOptions: [] } });
+  }
+});`);
+      const registration = runAcpProvider({
+        id: "interrupt-override-acp",
+        label: "Interrupt Override ACP",
+        command: [process.execPath, executable],
+        acpOptions: {
+          closeKillGraceMs: 2_500,
+          interruptGraceMs: 50,
+          interruptKillGraceMs: 400,
+        },
+      });
+      const connection = await registration.connect({
+        versions: [1],
+        capabilities: ["prompt.message"],
+      });
+      const events: ProviderEvent[] = [];
+      let resolveStopCompleted!: () => void;
+      const stopCompleted = new Promise<void>((resolve) => {
+        resolveStopCompleted = resolve;
+      });
+      connection.onEvent((event) => {
+        events.push(event);
+        if (event.type === "request.completed" && event.requestId === "stop-1") {
+          resolveStopCompleted();
+        }
+      });
+
+      const spawned: ChildProcess[] = [];
+      const onSpawn = (message: unknown) =>
+        spawned.push((message as { process: ChildProcess }).process);
+      let child: ChildProcess | undefined;
+      try {
+        diagnosticsChannel.subscribe("child_process", onSpawn);
+        await connection.send(openInput());
+        await waitForEvent(events, (event) => event.type === "session.ready");
+        diagnosticsChannel.unsubscribe("child_process", onSpawn);
+        expect(spawned).toHaveLength(1);
+        child = spawned[0]!;
+
+        await connection.send({
+          type: "session.prompt",
+          sessionId: "session-1",
+          prompt: {
+            clientMessageId: "hung-turn",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "hang" }] },
+          },
+        });
+        await waitForEvent(
+          events,
+          (event) =>
+            event.type === "session.turn" &&
+            event.turnId === "acp:hung-turn" &&
+            event.state === "started",
+        );
+
+        const signals: Array<NodeJS.Signals | number | undefined> = [];
+        let resolveSigterm!: () => void;
+        const sigtermSent = new Promise<void>((resolve) => {
+          resolveSigterm = resolve;
+        });
+        const originalKill = child.kill.bind(child);
+        vi.spyOn(child, "kill").mockImplementation((signal?: NodeJS.Signals | number) => {
+          signals.push(signal);
+          if (signal === "SIGTERM") resolveSigterm();
+          return originalKill(signal);
+        });
+
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        await connection.send({
+          type: "session.interrupt",
+          requestId: "stop-1",
+          sessionId: "session-1",
+        });
+
+        // Advance past interruptGraceMs (50ms) to trigger forced retirement and SIGTERM.
+        await vi.advanceTimersByTimeAsync(50);
+        await sigtermSent;
+
+        // Must honor interruptKillGraceMs (400ms), not closeKillGraceMs (2_500ms).
+        await vi.advanceTimersByTimeAsync(399);
+        expect(signals).toEqual(["SIGTERM"]);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+        await stopCompleted;
+      } finally {
+        vi.useRealTimers();
+        diagnosticsChannel.unsubscribe("child_process", onSpawn);
+        if (child && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+        await connection.close();
+      }
+    },
+  );
 });
 
 async function hangingCatalogAgent(): Promise<{ executable: string; catalogCwd: string }> {

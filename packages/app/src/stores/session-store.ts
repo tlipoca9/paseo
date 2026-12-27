@@ -24,6 +24,7 @@ import {
   type MessageSubmissionRejectionOutcome,
 } from "@/composer/submission/model";
 import type { PendingPermission } from "@/types/shared";
+import type { AgentActivitySummary } from "@getpaseo/protocol/agent-activity";
 import type { AgentLifecycleStatus } from "@getpaseo/protocol/agent-lifecycle";
 import type {
   AgentPermissionRequest,
@@ -82,6 +83,7 @@ export interface Agent {
   provider: AgentProvider;
   status: AgentLifecycleStatus;
   backgroundWork?: AgentBackgroundWorkSummary;
+  activity?: AgentActivitySummary;
   turn: TurnLiveness;
   createdAt: Date;
   updatedAt: Date;
@@ -2363,6 +2365,8 @@ export const useSessionStore = create<SessionStore>()(
             serverId,
             title: agent.title ?? null,
             status: agent.status,
+            backgroundWork: agent.backgroundWork,
+            activity: agent.activity,
             turn: agent.turn,
             lastActivityAt,
             cwd: agent.cwd,

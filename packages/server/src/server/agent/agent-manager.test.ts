@@ -19379,3 +19379,1548 @@ test("initialTimeline preserves outer providerMessageId across split bundled use
     rmSync(workdir, { recursive: true, force: true });
   }
 });
+
+describe("single-agent two-phase archive commit-then-reap", () => {
+  interface LocalDeferred<T> {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+  }
+
+  function createDeferred<T>(): LocalDeferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function flushMicrotasks(turns = 12): Promise<void> {
+    for (let i = 0; i < turns; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  interface TwoPhaseSessionOptions {
+    persistence?: "default" | "none";
+    holdClose?: boolean;
+    holdTurn?: boolean;
+    refuseInterrupt?: boolean;
+    outOfBandEnabled?: boolean;
+    onOrder?: (event: string) => void;
+  }
+
+  class TwoPhaseArchiveSession extends TestAgentSession {
+    closeCalls = 0;
+    startTurnCalls = 0;
+    interruptCalls = 0;
+    outOfBandCalls = 0;
+    closeStarted = createDeferred<void>();
+    closeGate: LocalDeferred<void> | null;
+    turnStarted = createDeferred<string>();
+    private activeTurnId: string | null = null;
+    private readonly persistenceMode: "default" | "none";
+    private readonly holdTurn: boolean;
+    private readonly refuseInterrupt: boolean;
+    private readonly outOfBandEnabled: boolean;
+    private readonly onOrder?: (event: string) => void;
+
+    constructor(config: AgentSessionConfig, options: TwoPhaseSessionOptions = {}) {
+      super(config);
+      this.persistenceMode = options.persistence ?? "default";
+      this.closeGate = options.holdClose ? createDeferred<void>() : null;
+      this.holdTurn = options.holdTurn ?? false;
+      this.refuseInterrupt = options.refuseInterrupt ?? false;
+      this.outOfBandEnabled = options.outOfBandEnabled ?? false;
+      this.onOrder = options.onOrder;
+    }
+
+    override async getRuntimeInfo() {
+      const info = await super.getRuntimeInfo();
+      if (this.persistenceMode === "none") {
+        return { ...info, sessionId: null };
+      }
+      return info;
+    }
+
+    override describePersistence(): AgentPersistenceHandle | null {
+      if (this.persistenceMode === "none") {
+        return null;
+      }
+      return super.describePersistence();
+    }
+
+    override async startTurn(): Promise<{ turnId: string }> {
+      this.startTurnCalls += 1;
+      const turnId = `two-phase-turn-${this.id}-${this.startTurnCalls}`;
+      this.activeTurnId = turnId;
+      queueMicrotask(() => {
+        this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+        this.turnStarted.resolve(turnId);
+        if (!this.holdTurn) {
+          this.activeTurnId = null;
+          this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+        }
+      });
+      return { turnId };
+    }
+
+    override async interrupt(): Promise<void> {
+      this.interruptCalls += 1;
+      if (this.refuseInterrupt) {
+        throw new Error("interrupt refused by provider");
+      }
+      const turnId = this.activeTurnId;
+      this.activeTurnId = null;
+      if (turnId) {
+        this.pushEvent({
+          type: "turn_canceled",
+          provider: this.provider,
+          reason: "interrupted",
+          turnId,
+        });
+      }
+    }
+
+    override tryHandleOutOfBand(prompt: AgentPromptInput): {
+      run(ctx: { emit: (event: AgentStreamEvent) => void }): Promise<void>;
+    } | null {
+      if (!this.outOfBandEnabled) {
+        return null;
+      }
+      if (typeof prompt === "string" && prompt.startsWith("/oob")) {
+        this.outOfBandCalls += 1;
+        return {
+          run: async ({ emit }) => {
+            emit({
+              type: "timeline",
+              provider: this.provider,
+              item: { type: "assistant_message", text: `oob:${this.id}` },
+            });
+          },
+        };
+      }
+      return null;
+    }
+
+    override async close(): Promise<void> {
+      this.closeCalls += 1;
+      this.onOrder?.("close:start");
+      this.closeStarted.resolve();
+      const gate = this.closeGate;
+      if (gate) {
+        await gate.promise;
+      }
+      this.onOrder?.("close:end");
+    }
+  }
+
+  class TwoPhaseArchiveClient extends TestAgentClient {
+    readonly createdSessions: TwoPhaseArchiveSession[] = [];
+    readonly resumedSessions: TwoPhaseArchiveSession[] = [];
+    readonly order: string[] = [];
+    nextCreateOptions: TwoPhaseSessionOptions = {};
+    nextResumeOptions: TwoPhaseSessionOptions = {};
+    archiveNativeStarted = createDeferred<void>();
+    archiveNativeGate: LocalDeferred<void> | null = null;
+    archiveNativeCalls = 0;
+    unarchiveNativeCalls = 0;
+
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      this.order.push("createSession");
+      const session = new TwoPhaseArchiveSession(config, {
+        ...this.nextCreateOptions,
+        onOrder: (event) => this.order.push(event),
+      });
+      this.createdSessions.push(session);
+      return session;
+    }
+
+    override async resumeSession(
+      _handle: AgentPersistenceHandle,
+      config?: Partial<AgentSessionConfig>,
+    ): Promise<AgentSession> {
+      this.order.push("resumeSession");
+      const session = new TwoPhaseArchiveSession(
+        {
+          provider: this.provider,
+          cwd: config?.cwd ?? process.cwd(),
+        },
+        {
+          ...this.nextResumeOptions,
+          onOrder: (event) => this.order.push(event),
+        },
+      );
+      this.resumedSessions.push(session);
+      return session;
+    }
+
+    async archiveNativeSession(_handle: AgentPersistenceHandle): Promise<void> {
+      this.archiveNativeCalls += 1;
+      this.order.push("archiveNative:start");
+      this.archiveNativeStarted.resolve();
+      if (this.archiveNativeGate) {
+        await this.archiveNativeGate.promise;
+      }
+      this.order.push("archiveNative:end");
+    }
+
+    async unarchiveNativeSession(_handle: AgentPersistenceHandle): Promise<void> {
+      this.unarchiveNativeCalls += 1;
+      this.order.push("unarchiveNative:start");
+      this.order.push("unarchiveNative:end");
+    }
+  }
+
+  function createTwoPhaseHarness(options?: {
+    rescueTimeouts?: { interruptSessionMs?: number };
+    onAgentAttention?: (agentId: string, reason: string) => void;
+    onAgentArchived?: (agentId: string) => void | Promise<void>;
+  }) {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-archive-two-phase-"));
+    const testLogger = createTestLogger();
+    const storage = new AgentStorage(join(workdir, "agents"), testLogger);
+    const client = new TwoPhaseArchiveClient();
+    const openGates: Array<LocalDeferred<void>> = [];
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger: testLogger,
+      rescueTimeouts: options?.rescueTimeouts,
+      onAgentAttention: options?.onAgentAttention
+        ? ({ agentId, reason }) => options.onAgentAttention?.(agentId, reason)
+        : undefined,
+    });
+    if (options?.onAgentArchived) {
+      manager.setAgentArchivedCallback(options.onAgentArchived);
+    }
+
+    onTestFinished(async () => {
+      for (const gate of openGates) {
+        gate.resolve();
+      }
+      for (const session of [...client.createdSessions, ...client.resumedSessions]) {
+        session.closeGate?.resolve();
+      }
+      client.archiveNativeGate?.resolve();
+      await manager.flushForShutdown();
+      await storage.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+
+    return { workdir, testLogger, storage, client, manager, openGates };
+  }
+
+  test("live archiveAgentForClient commits Stage 1 before blocked session.close() and runs close before archiveNativeSession in Stage 2", async () => {
+    const archivedCallbacks: string[] = [];
+    const { workdir, storage, client, manager } = createTwoPhaseHarness({
+      onAgentArchived: (agentId) => {
+        archivedCallbacks.push(agentId);
+      },
+    });
+    client.nextCreateOptions = { holdClose: true };
+    client.archiveNativeGate = createDeferred<void>();
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+    await manager.markAgentUnread(agent.id);
+    expect(manager.getAgent(agent.id)?.attention.requiresAttention).toBe(true);
+
+    const emittedStates: Array<{ requiresAttention: boolean; lifecycle: string }> = [];
+    const unsubscribe = manager.subscribe((event) => {
+      if (event.type === "agent_state" && event.agent.id === agent.id) {
+        emittedStates.push({
+          requiresAttention: event.agent.attention.requiresAttention,
+          lifecycle: event.agent.lifecycle,
+        });
+      }
+    });
+
+    const result = await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+
+    const storedAfterStage1 = await storage.get(agent.id);
+    expect(storedAfterStage1?.archivedAt).toBe(result.archivedAt);
+    expect(archivedCallbacks).toEqual([agent.id]);
+    expect(emittedStates.at(-1)?.requiresAttention).toBe(false);
+    expect(client.archiveNativeCalls).toBe(0);
+    expect(client.order).toEqual(["createSession", "close:start"]);
+
+    session.closeGate!.resolve();
+    await client.archiveNativeStarted.promise;
+    expect(client.order).toEqual([
+      "createSession",
+      "close:start",
+      "close:end",
+      "archiveNative:start",
+    ]);
+
+    client.archiveNativeGate.resolve();
+    await manager.flushForShutdown();
+    unsubscribe();
+
+    expect(client.order).toEqual([
+      "createSession",
+      "close:start",
+      "close:end",
+      "archiveNative:start",
+      "archiveNative:end",
+    ]);
+  });
+
+  test("stored-only archiveAgentForClient commits Stage 1 before blocked archiveNativeSession() and unarchiveSnapshot waits for it", async () => {
+    const archivedCallbacks: string[] = [];
+    const { workdir, storage, client, manager } = createTwoPhaseHarness({
+      onAgentArchived: (agentId) => {
+        archivedCallbacks.push(agentId);
+      },
+    });
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    await manager.closeAgent(agent.id);
+    expect(manager.getAgent(agent.id)).toBeNull();
+
+    client.order.length = 0;
+    client.archiveNativeGate = createDeferred<void>();
+
+    const storedStateEvents: Array<{ lifecycle: string; session: unknown }> = [];
+    const unsubscribe = manager.subscribe((event) => {
+      if (event.type === "agent_state" && event.agent.id === agent.id) {
+        storedStateEvents.push({
+          lifecycle: event.agent.lifecycle,
+          session: event.agent.session,
+        });
+      }
+    });
+
+    const result = await manager.archiveAgentForClient(agent.id);
+    await client.archiveNativeStarted.promise;
+
+    expect((await storage.get(agent.id))?.archivedAt).toBe(result.archivedAt);
+    expect(archivedCallbacks).toEqual([agent.id]);
+    expect(storedStateEvents.length).toBeGreaterThanOrEqual(1);
+    expect(storedStateEvents.at(-1)).toEqual({ lifecycle: "closed", session: null });
+
+    let unarchived = false;
+    const unarchivePromise = manager.unarchiveSnapshot(agent.id).then((changed) => {
+      unarchived = true;
+      return changed;
+    });
+    await flushMicrotasks();
+    expect(unarchived).toBe(false);
+    expect(client.unarchiveNativeCalls).toBe(0);
+
+    client.archiveNativeGate.resolve();
+    expect(await unarchivePromise).toBe(true);
+    unsubscribe();
+
+    expect(client.order).toEqual([
+      "archiveNative:start",
+      "archiveNative:end",
+      "unarchiveNative:start",
+      "unarchiveNative:end",
+    ]);
+    expect((await storage.get(agent.id))?.archivedAt).toBeNull();
+  });
+
+  test("archiveAgent(waitFor: settled) coalesces onto in-flight archiveAgentForClient and surfaces session.close() failure", async () => {
+    const { workdir, testLogger, client, manager } = createTwoPhaseHarness();
+    const errorSpy = vi.spyOn(testLogger, "error");
+    client.nextCreateOptions = { holdClose: true };
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    const clientResult = await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+    expect(clientResult.archivedAt).toBeTruthy();
+
+    let settledDone = false;
+    const settledPromise = manager.archiveAgent(agent.id, undefined, { waitFor: "settled" });
+    void settledPromise.then(
+      () => {
+        settledDone = true;
+        return undefined;
+      },
+      () => {
+        settledDone = true;
+      },
+    );
+    await flushMicrotasks();
+    expect(settledDone).toBe(false);
+    expect(session.closeCalls).toBe(1);
+
+    session.closeGate!.reject(new Error("stage 2 close failure"));
+    await expect(settledPromise).rejects.toThrow("stage 2 close failure");
+    await manager.flushForShutdown();
+
+    expect(session.closeCalls).toBe(1);
+    expect(
+      errorSpy.mock.calls.some((call) => call.includes("Background archive teardown failed")),
+    ).toBe(true);
+  });
+
+  test("archiveAgent with distinct requestedArchivedAt queues behind Stage 2 instead of coalescing onto archiveAgentForClient", async () => {
+    const { workdir, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true };
+    client.archiveNativeGate = createDeferred<void>();
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    const clientResult = await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+
+    let distinctResolved = false;
+    const distinctArchivedAt = "2026-01-02T03:04:05.000Z";
+    const distinctPromise = manager
+      .archiveAgent(agent.id, distinctArchivedAt, { waitFor: "commit" })
+      .then((res) => {
+        distinctResolved = true;
+        return res;
+      });
+    await flushMicrotasks();
+    expect(distinctResolved).toBe(false);
+
+    session.closeGate!.resolve();
+    await client.archiveNativeStarted.promise;
+    await flushMicrotasks();
+    expect(distinctResolved).toBe(false);
+
+    client.archiveNativeGate.resolve();
+    const distinctResult = await distinctPromise;
+    expect(distinctResult).toEqual({ archivedAt: clientResult.archivedAt });
+  });
+
+  test("archiveAgentForClient (cancelRunning: true) does not coalesce onto in-flight non-cancelling archiveAgent", async () => {
+    const { workdir, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true };
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    const nonCancellingPromise = manager.archiveAgent(agent.id);
+    await session.closeStarted.promise;
+
+    let clientArchiveResolved = false;
+    const clientArchivePromise = manager.archiveAgentForClient(agent.id).then((res) => {
+      clientArchiveResolved = true;
+      return res;
+    });
+    await flushMicrotasks();
+    expect(clientArchiveResolved).toBe(false);
+
+    session.closeGate!.resolve();
+    const [nonCancellingResult, clientArchiveResult] = await Promise.all([
+      nonCancellingPromise,
+      clientArchivePromise,
+    ]);
+    expect(clientArchiveResult).toEqual(nonCancellingResult);
+  });
+
+  test("Stage 1 failure under waitFor: settled rejects cleanly with zero unhandled rejections and no background teardown error log", async () => {
+    const { workdir, testLogger, storage, client, manager } = createTwoPhaseHarness();
+    const errorSpy = vi.spyOn(testLogger, "error");
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    onTestFinished(() => {
+      process.off("unhandledRejection", onUnhandled);
+    });
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    vi.spyOn(storage, "upsert").mockRejectedValueOnce(new Error("stage 1 disk full"));
+
+    await expect(manager.archiveAgent(agent.id, undefined, { waitFor: "settled" })).rejects.toThrow(
+      "stage 1 disk full",
+    );
+    await manager.flushForShutdown();
+    await flushMicrotasks();
+
+    expect(unhandledRejections).toEqual([]);
+    expect(session.closeCalls).toBe(0);
+    expect(
+      errorSpy.mock.calls.some((call) => call.includes("Background archive teardown failed")),
+    ).toBe(false);
+  });
+
+  test("settled cancelAgentRun lets archiveAgentForClient commit promptly and reap session.close() in Stage 2", async () => {
+    const { workdir, storage, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true, holdTurn: true };
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    const streamPromise = drainAsyncGenerator(manager.streamAgent(agent.id, "long turn")).catch(
+      () => undefined,
+    );
+    await session.turnStarted.promise;
+    expect(manager.hasInFlightRun(agent.id)).toBe(true);
+
+    const result = await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+
+    expect(session.interruptCalls).toBe(1);
+    expect((await storage.get(agent.id))?.archivedAt).toBe(result.archivedAt);
+    expect(client.order).toEqual(["createSession", "close:start"]);
+
+    session.closeGate!.resolve();
+    await manager.flushForShutdown();
+    await streamPromise;
+
+    expect(client.order).toEqual([
+      "createSession",
+      "close:start",
+      "close:end",
+      "archiveNative:start",
+      "archiveNative:end",
+    ]);
+  });
+
+  test("refused cancelAgentRun holds archiveAgentForClient committed until closeAgentRuntime succeeds or rejects cleanly on close failure", async () => {
+    const { workdir, testLogger, client, manager } = createTwoPhaseHarness({
+      rescueTimeouts: { interruptSessionMs: 0 },
+    });
+    const errorSpy = vi.spyOn(testLogger, "error");
+    client.nextCreateOptions = { holdClose: true, holdTurn: true, refuseInterrupt: true };
+
+    // Case 1: refused cancel, session.close() succeeds -> committed resolves only after close()
+    const agentOk = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const sessionOk = client.createdSessions[0]!;
+    const streamOk = drainAsyncGenerator(manager.streamAgent(agentOk.id, "refused-ok")).catch(
+      () => undefined,
+    );
+    await sessionOk.turnStarted.promise;
+
+    let okResolved = false;
+    const archiveOkPromise = manager.archiveAgentForClient(agentOk.id).then((res) => {
+      okResolved = true;
+      return res;
+    });
+    await sessionOk.closeStarted.promise;
+    await flushMicrotasks();
+    expect(sessionOk.interruptCalls).toBe(1);
+    expect(okResolved).toBe(false);
+
+    sessionOk.closeGate!.resolve();
+    const okResult = await archiveOkPromise;
+    expect(okResult.archivedAt).toBeTruthy();
+    await streamOk;
+
+    // Case 2: refused cancel, session.close() also fails -> committed rejects cleanly
+    const agentFail = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const sessionFail = client.createdSessions[1]!;
+    const streamFail = drainAsyncGenerator(manager.streamAgent(agentFail.id, "refused-fail")).catch(
+      () => undefined,
+    );
+    await sessionFail.turnStarted.promise;
+
+    let failSettled = false;
+    const archiveFailPromise = manager.archiveAgentForClient(agentFail.id);
+    void archiveFailPromise.then(
+      () => {
+        failSettled = true;
+        return undefined;
+      },
+      () => {
+        failSettled = true;
+      },
+    );
+    await sessionFail.closeStarted.promise;
+    await flushMicrotasks();
+    expect(failSettled).toBe(false);
+
+    sessionFail.closeGate!.reject(new Error("close failed after refused cancel"));
+    await expect(archiveFailPromise).rejects.toThrow("close failed after refused cancel");
+    await manager.flushForShutdown();
+    // Release the hanging turn so streamFail finishes cleanly
+    sessionFail.pushEvent({
+      type: "turn_canceled",
+      provider: "codex",
+      reason: "cleanup",
+      turnId: await sessionFail.turnStarted.promise,
+    });
+    await streamFail;
+
+    expect(
+      errorSpy.mock.calls.some((call) => call.includes("Background archive teardown failed")),
+    ).toBe(false);
+  });
+
+  test("streamAgent and tryRunOutOfBand wait for waitForAgentClose during Stage 2 even after setLabels or unarchiveSnapshot overwrites lifecycleMutationTails", async () => {
+    const { workdir, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true, outOfBandEnabled: true };
+    client.nextResumeOptions = { outOfBandEnabled: true };
+
+    // Subcase A: setLabels overwrites lifecycleMutationTails.get(agentId)
+    const agentA = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const sessionA = client.createdSessions[0]!;
+    await manager.archiveAgentForClient(agentA.id);
+    await sessionA.closeStarted.promise;
+
+    const labelPromise = manager.setLabels(agentA.id, { queued: "true" }).catch(() => undefined);
+    let streamASettled = false;
+    const streamAPromise = drainAsyncGenerator(manager.streamAgent(agentA.id, "after-labels"));
+    void streamAPromise.then(
+      () => {
+        streamASettled = true;
+        return undefined;
+      },
+      () => {
+        streamASettled = true;
+      },
+    );
+    let oobASettled = false;
+    const oobAPromise = manager.tryRunOutOfBand(agentA.id, "/oob check").then((accepted) => {
+      oobASettled = true;
+      return accepted;
+    });
+    await flushMicrotasks();
+
+    expect(streamASettled).toBe(false);
+    expect(oobASettled).toBe(false);
+    expect(sessionA.startTurnCalls).toBe(0);
+    expect(sessionA.outOfBandCalls).toBe(0);
+
+    sessionA.closeGate!.resolve();
+    await labelPromise;
+    await expect(streamAPromise).rejects.toThrow(`Agent is archived: ${agentA.id}`);
+    expect(await oobAPromise).toBe(false);
+    expect(sessionA.startTurnCalls).toBe(0);
+    expect(sessionA.outOfBandCalls).toBe(0);
+
+    // Subcase B: unarchiveSnapshot overwrites lifecycleMutationTails.get(agentId)
+    const agentB = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const sessionB = client.createdSessions[1]!;
+    await manager.archiveAgentForClient(agentB.id);
+    await sessionB.closeStarted.promise;
+
+    const unarchiveBPromise = manager.unarchiveSnapshot(agentB.id);
+    let oobBSettled = false;
+    const oobBPromise = manager.tryRunOutOfBand(agentB.id, "/oob check").then((accepted) => {
+      oobBSettled = true;
+      return accepted;
+    });
+    let streamBSettled = false;
+    const streamBPromise = drainAsyncGenerator(
+      manager.streamAgent(agentB.id, "after-unarchive"),
+    ).then(() => {
+      streamBSettled = true;
+      return undefined;
+    });
+    await flushMicrotasks();
+
+    expect(oobBSettled).toBe(false);
+    expect(streamBSettled).toBe(false);
+    expect(sessionB.startTurnCalls).toBe(0);
+    expect(sessionB.outOfBandCalls).toBe(0);
+
+    sessionB.closeGate!.resolve();
+    expect(await unarchiveBPromise).toBe(true);
+    expect(await oobBPromise).toBe(true);
+    await streamBPromise;
+
+    expect(sessionB.startTurnCalls).toBe(0);
+    expect(sessionB.outOfBandCalls).toBe(0);
+    expect(client.resumedSessions.length).toBe(1);
+    expect(client.resumedSessions[0]!.outOfBandCalls).toBe(1);
+    expect(client.resumedSessions[0]!.startTurnCalls).toBe(1);
+  });
+
+  test("streamAgent during Stage 2 Reap when not unarchived rejects with Agent is archived and spawns zero new sessions across persisted, unmaterialized, and failed-close cases", async () => {
+    const { workdir, storage, client, manager } = createTwoPhaseHarness();
+
+    // (a) Agent with persistence handle
+    client.nextCreateOptions = { holdClose: true, persistence: "default" };
+    const persistedAgent = await manager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      {
+        workspaceId: undefined,
+      },
+    );
+    const persistedSession = client.createdSessions[0]!;
+    await manager.archiveAgentForClient(persistedAgent.id);
+    await persistedSession.closeStarted.promise;
+
+    const persistedStream = drainAsyncGenerator(manager.streamAgent(persistedAgent.id, "nope"));
+    persistedSession.closeGate!.resolve();
+    await expect(persistedStream).rejects.toThrow(`Agent is archived: ${persistedAgent.id}`);
+    expect(persistedSession.startTurnCalls).toBe(0);
+    expect(client.createdSessions.length).toBe(1);
+    expect(client.resumedSessions.length).toBe(0);
+
+    // (b) Unmaterialized agent without persistence handle
+    client.nextCreateOptions = { holdClose: true, persistence: "none" };
+    const unmaterializedAgent = await manager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const unmaterializedSession = client.createdSessions[1]!;
+    expect(unmaterializedAgent.persistence).toBeNull();
+    await manager.archiveAgentForClient(unmaterializedAgent.id);
+    await unmaterializedSession.closeStarted.promise;
+
+    const unmaterializedStream = drainAsyncGenerator(
+      manager.streamAgent(unmaterializedAgent.id, "nope"),
+    );
+    unmaterializedSession.closeGate!.resolve();
+    await expect(unmaterializedStream).rejects.toThrow(
+      `Agent is archived: ${unmaterializedAgent.id}`,
+    );
+    expect(unmaterializedSession.startTurnCalls).toBe(0);
+    expect(client.createdSessions.length).toBe(2);
+    expect(client.resumedSessions.length).toBe(0);
+
+    // (c) Failed Stage 2 closeAgentRuntime retains runtime in agents & archivedLiveRuntimes,
+    // never dispatches, and subsequent unarchiveSnapshot retries close cleanly
+    client.nextCreateOptions = { holdClose: true, persistence: "default", outOfBandEnabled: true };
+    const failedCloseAgent = await manager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const failedCloseSession = client.createdSessions[2]!;
+    await manager.archiveAgentForClient(failedCloseAgent.id);
+    await failedCloseSession.closeStarted.promise;
+
+    failedCloseSession.closeGate!.reject(new Error("transient close failure"));
+    await manager.flushForShutdown();
+
+    // Runtime is retained in agents, yet archivedLiveRuntimes still blocks dispatch.
+    expect(manager.getAgent(failedCloseAgent.id)).not.toBeNull();
+    await expect(
+      drainAsyncGenerator(manager.streamAgent(failedCloseAgent.id, "must-not-dispatch")),
+    ).rejects.toThrow(`Agent is archived: ${failedCloseAgent.id}`);
+    expect(await manager.tryRunOutOfBand(failedCloseAgent.id, "/oob check")).toBe(false);
+    expect(failedCloseSession.startTurnCalls).toBe(0);
+    expect(failedCloseSession.outOfBandCalls).toBe(0);
+    expect(client.createdSessions.length).toBe(3);
+    expect(client.resumedSessions.length).toBe(0);
+
+    // Subsequent unarchiveSnapshot retries closeAgentRuntime cleanly.
+    failedCloseSession.closeGate = null;
+    expect(await manager.unarchiveSnapshot(failedCloseAgent.id)).toBe(true);
+    expect(failedCloseSession.closeCalls).toBe(2);
+    expect(manager.getAgent(failedCloseAgent.id)).toBeNull();
+    expect((await storage.get(failedCloseAgent.id))?.archivedAt).toBeNull();
+  });
+
+  test("unarchiveSnapshot and ensureAgentLoaded immediately after archiveAgentForClient wait for session.close() and archiveNativeSession() before unarchiveNativeSession() and resumeSession()", async () => {
+    const { workdir, testLogger, storage, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true };
+    client.archiveNativeGate = createDeferred<void>();
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+
+    const unarchivePromise = manager.unarchiveSnapshot(agent.id);
+    const loadPromise = ensureAgentLoaded(agent.id, {
+      agentManager: manager,
+      agentStorage: storage,
+      logger: testLogger,
+    });
+
+    await flushMicrotasks();
+    expect(client.order).toEqual(["createSession", "close:start"]);
+
+    session.closeGate!.resolve();
+    await client.archiveNativeStarted.promise;
+    await flushMicrotasks();
+    expect(client.order).toEqual([
+      "createSession",
+      "close:start",
+      "close:end",
+      "archiveNative:start",
+    ]);
+
+    client.archiveNativeGate.resolve();
+    expect(await unarchivePromise).toBe(true);
+    await loadPromise;
+
+    expect(client.order).toEqual([
+      "createSession",
+      "close:start",
+      "close:end",
+      "archiveNative:start",
+      "archiveNative:end",
+      "unarchiveNative:start",
+      "unarchiveNative:end",
+      "resumeSession",
+    ]);
+  });
+
+  test("markAgentUnread during blocked Stage 2 session.close() rejects and does not resurrect requiresAttention", async () => {
+    const { workdir, storage, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true };
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+
+    await expect(manager.markAgentUnread(agent.id)).rejects.toThrow(
+      `Agent is no longer settled and read: ${agent.id}`,
+    );
+
+    session.closeGate!.resolve();
+    await manager.flushForShutdown();
+
+    const stored = await storage.get(agent.id);
+    expect(stored?.archivedAt).toBeTruthy();
+    expect(stored?.requiresAttention).toBe(false);
+    expect(stored?.attentionReason).toBeNull();
+  });
+
+  test("stray turn_failed and permission_requested events during blocked Stage 2 session.close() do not raise requiresAttention or fire onAgentAttention", async () => {
+    const attentionCallbacks: Array<{ agentId: string; reason: string }> = [];
+    const { workdir, storage, client, manager } = createTwoPhaseHarness({
+      onAgentAttention: (agentId, reason) => {
+        attentionCallbacks.push({ agentId, reason });
+      },
+    });
+    client.nextCreateOptions = { holdClose: true };
+
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = client.createdSessions[0]!;
+
+    await manager.archiveAgentForClient(agent.id);
+    await session.closeStarted.promise;
+
+    session.pushEvent({
+      type: "turn_failed",
+      provider: "codex",
+      error: "late failure during close",
+    });
+    session.pushEvent({
+      type: "permission_requested",
+      provider: "codex",
+      request: {
+        id: "perm-stray-stage2",
+        provider: "codex",
+        name: "bash",
+        kind: "tool",
+        title: "Run stray command",
+      },
+    });
+    await flushMicrotasks();
+
+    session.closeGate!.resolve();
+    await manager.flushForShutdown();
+
+    expect(attentionCallbacks).toEqual([]);
+    const stored = await storage.get(agent.id);
+    expect(stored?.archivedAt).toBeTruthy();
+    expect(stored?.requiresAttention).toBe(false);
+    expect(stored?.attentionReason).toBeNull();
+  });
+
+  test("flush() resolves immediately while Stage 2 Reap is blocked, while flushForShutdown() waits for all archiveReapTasks", async () => {
+    const { workdir, client, manager } = createTwoPhaseHarness();
+
+    // Agent 1: stored-only with blocked archiveNativeSession()
+    client.nextCreateOptions = { holdClose: false };
+    const storedAgent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    await manager.closeAgent(storedAgent.id);
+
+    // Agent 2: live with blocked session.close()
+    client.nextCreateOptions = { holdClose: true };
+    const liveAgent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const liveSession = client.createdSessions[1]!;
+
+    client.archiveNativeGate = createDeferred<void>();
+    await manager.archiveAgentForClient(storedAgent.id);
+    await client.archiveNativeStarted.promise;
+
+    await manager.archiveAgentForClient(liveAgent.id);
+    await liveSession.closeStarted.promise;
+
+    // flush() must resolve immediately despite both Stage 2 Reap tasks being blocked.
+    await manager.flush();
+
+    let shutdownResolved = false;
+    const shutdownPromise = manager.flushForShutdown().then(() => {
+      shutdownResolved = true;
+      return undefined;
+    });
+    await flushMicrotasks();
+    expect(shutdownResolved).toBe(false);
+
+    // Releasing only liveSession.closeGate still leaves archiveNativeGate blocking shutdown.
+    liveSession.closeGate!.resolve();
+    await flushMicrotasks();
+    expect(shutdownResolved).toBe(false);
+
+    // Releasing archiveNativeGate lets both Stage 2 Reap tasks settle.
+    client.archiveNativeGate.resolve();
+    await shutdownPromise;
+    expect(shutdownResolved).toBe(true);
+  });
+
+  test("cascadeArchiveChildren commits >8 children and grandchildren concurrently without head-of-line blocking on Stage 2 close, leaves detached children out of archivedLiveRuntimes, and settles all reaps", async () => {
+    const { workdir, storage, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true };
+
+    const parent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Cascade Parent" },
+      undefined,
+      { workspaceId: "workspace-a" },
+    );
+    const parentSession = client.createdSessions[0]!;
+
+    // 10 live children (> ARCHIVE_CASCADE_CONCURRENCY = 8)
+    const cascadedChildren: Array<{ id: string; session: TwoPhaseArchiveSession }> = [];
+    for (let i = 0; i < 10; i += 1) {
+      const child = await manager.createAgent(
+        { provider: "codex", cwd: workdir, title: `Child ${i}` },
+        undefined,
+        {
+          workspaceId: "workspace-a",
+          labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+        },
+      );
+      cascadedChildren.push({
+        id: child.id,
+        session: client.createdSessions.at(-1)!,
+      });
+    }
+
+    // Grandchild under child 0
+    const grandchild = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Grandchild" },
+      undefined,
+      {
+        workspaceId: "workspace-a",
+        labels: { [PARENT_AGENT_ID_LABEL]: cascadedChildren[0]!.id },
+      },
+    );
+    const grandchildSession = client.createdSessions.at(-1)!;
+
+    // Detached open-tab child & cross-workspace child
+    const openTabChild = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Open Tab Child" },
+      undefined,
+      {
+        workspaceId: "workspace-a",
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: parent.id,
+          [DESKTOP_OPEN_AGENT_TAB_LABEL]: "true",
+        },
+      },
+    );
+    const openTabSession = client.createdSessions.at(-1)!;
+
+    const crossWorkspaceChild = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Cross Workspace Child" },
+      undefined,
+      {
+        workspaceId: "workspace-b",
+        labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+      },
+    );
+    const crossWorkspaceSession = client.createdSessions.at(-1)!;
+
+    // Parent Stage 1 commits immediately even though ALL 12 cascading closes are blocked.
+    const result = await manager.archiveAgentForClient(parent.id);
+    await Promise.all([
+      parentSession.closeStarted.promise,
+      ...cascadedChildren.map((entry) => entry.session.closeStarted.promise),
+      grandchildSession.closeStarted.promise,
+    ]);
+
+    expect((await storage.get(parent.id))?.archivedAt).toBe(result.archivedAt);
+    for (const entry of cascadedChildren) {
+      expect((await storage.get(entry.id))?.archivedAt).toBe(result.archivedAt);
+    }
+    expect((await storage.get(grandchild.id))?.archivedAt).toBe(result.archivedAt);
+
+    // Detached children must stay unarchived, unclosed, and immediately dispatchable
+    // (never entered archivedLiveRuntimes).
+    expect((await storage.get(openTabChild.id))?.archivedAt).toBeUndefined();
+    expect((await storage.get(openTabChild.id))?.labels[PARENT_AGENT_ID_LABEL]).toBeUndefined();
+    expect(openTabSession.closeCalls).toBe(0);
+    await drainAsyncGenerator(manager.streamAgent(openTabChild.id, "still live"));
+    expect(openTabSession.startTurnCalls).toBe(1);
+
+    expect((await storage.get(crossWorkspaceChild.id))?.archivedAt).toBeUndefined();
+    expect(
+      (await storage.get(crossWorkspaceChild.id))?.labels[PARENT_AGENT_ID_LABEL],
+    ).toBeUndefined();
+    expect(crossWorkspaceSession.closeCalls).toBe(0);
+    await drainAsyncGenerator(manager.streamAgent(crossWorkspaceChild.id, "still live"));
+    expect(crossWorkspaceSession.startTurnCalls).toBe(1);
+
+    // A waitFor: "settled" caller coalescing onto the parent must wait for every child & grandchild Stage 2 close.
+    let settledDone = false;
+    const settledPromise = manager
+      .archiveAgent(parent.id, undefined, { waitFor: "settled" })
+      .then((res) => {
+        settledDone = true;
+        return res;
+      });
+    await flushMicrotasks();
+    expect(settledDone).toBe(false);
+
+    // Release parent and first 9 children; child 9 and grandchild still block settled.
+    parentSession.closeGate!.resolve();
+    for (let i = 0; i < 9; i += 1) {
+      cascadedChildren[i]!.session.closeGate!.resolve();
+    }
+    await flushMicrotasks();
+    expect(settledDone).toBe(false);
+
+    // Release child 9; grandchild still blocks settled.
+    cascadedChildren[9]!.session.closeGate!.resolve();
+    await flushMicrotasks();
+    expect(settledDone).toBe(false);
+
+    // Release grandchild; settled completes.
+    grandchildSession.closeGate!.resolve();
+    expect(await settledPromise).toEqual(result);
+    await manager.flushForShutdown();
+
+    expect(parentSession.closeCalls).toBe(1);
+    for (const entry of cascadedChildren) {
+      expect(entry.session.closeCalls).toBe(1);
+    }
+    expect(grandchildSession.closeCalls).toBe(1);
+  });
+
+  test("idle parent with running child under archiveAgentForClient cancels child before Stage 1 and falls back to close-before-commit on refused cancel", async () => {
+    const { workdir, testLogger, storage, client, manager } = createTwoPhaseHarness({
+      rescueTimeouts: { interruptSessionMs: 0 },
+    });
+    const errorSpy = vi.spyOn(testLogger, "error");
+
+    // Case 1: cancel settles -> parent commits promptly before Stage 2 close finishes
+    client.nextCreateOptions = { holdClose: true, holdTurn: true };
+    const parentOk = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Idle Parent 1" },
+      undefined,
+      { workspaceId: "workspace-1" },
+    );
+    const parentOkSession = client.createdSessions.at(-1)!;
+    const childOk = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Running Child 1" },
+      undefined,
+      { workspaceId: "workspace-1", labels: { [PARENT_AGENT_ID_LABEL]: parentOk.id } },
+    );
+    const childOkSession = client.createdSessions.at(-1)!;
+    const streamOk = drainAsyncGenerator(manager.streamAgent(childOk.id, "work")).catch(
+      () => undefined,
+    );
+    await childOkSession.turnStarted.promise;
+
+    const okResult = await manager.archiveAgentForClient(parentOk.id);
+    await Promise.all([parentOkSession.closeStarted.promise, childOkSession.closeStarted.promise]);
+    expect(childOkSession.interruptCalls).toBe(1);
+    expect((await storage.get(parentOk.id))?.archivedAt).toBe(okResult.archivedAt);
+    expect((await storage.get(childOk.id))?.archivedAt).toBe(okResult.archivedAt);
+
+    parentOkSession.closeGate!.resolve();
+    childOkSession.closeGate!.resolve();
+    await manager.flushForShutdown();
+    await streamOk;
+
+    // Case 2: cancel refused -> parent committed waits until child closeAgentRuntime succeeds
+    client.nextCreateOptions = { holdClose: true, holdTurn: true, refuseInterrupt: true };
+    const parentRefusedOk = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Idle Parent 2" },
+      undefined,
+      { workspaceId: "workspace-2" },
+    );
+    const parentRefusedOkSession = client.createdSessions.at(-1)!;
+    const childRefusedOk = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Refusing Child 2" },
+      undefined,
+      { workspaceId: "workspace-2", labels: { [PARENT_AGENT_ID_LABEL]: parentRefusedOk.id } },
+    );
+    const childRefusedOkSession = client.createdSessions.at(-1)!;
+    const streamRefusedOk = drainAsyncGenerator(
+      manager.streamAgent(childRefusedOk.id, "refused-work"),
+    ).catch(() => undefined);
+    await childRefusedOkSession.turnStarted.promise;
+
+    let refusedOkCommitted = false;
+    const refusedOkPromise = manager.archiveAgentForClient(parentRefusedOk.id).then((res) => {
+      refusedOkCommitted = true;
+      return res;
+    });
+    await childRefusedOkSession.closeStarted.promise;
+    await flushMicrotasks();
+    expect(childRefusedOkSession.interruptCalls).toBe(1);
+    expect(refusedOkCommitted).toBe(false);
+
+    // Releasing child close resolves parent committed even while parent's own Stage 2 close is still blocked.
+    childRefusedOkSession.closeGate!.resolve();
+    const refusedOkResult = await refusedOkPromise;
+    expect(refusedOkResult.archivedAt).toBeTruthy();
+    await parentRefusedOkSession.closeStarted.promise;
+    parentRefusedOkSession.closeGate!.resolve();
+    await manager.flushForShutdown();
+    await streamRefusedOk;
+
+    // Case 3: cancel refused AND child close fails -> parent archiveAgentForClient rejects cleanly
+    client.nextCreateOptions = { holdClose: true, holdTurn: true, refuseInterrupt: true };
+    const parentRefusedFail = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Idle Parent 3" },
+      undefined,
+      { workspaceId: "workspace-3" },
+    );
+    const parentRefusedFailSession = client.createdSessions.at(-1)!;
+    const childRefusedFail = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Refusing Failing Child 3" },
+      undefined,
+      { workspaceId: "workspace-3", labels: { [PARENT_AGENT_ID_LABEL]: parentRefusedFail.id } },
+    );
+    const childRefusedFailSession = client.createdSessions.at(-1)!;
+    const streamRefusedFail = drainAsyncGenerator(
+      manager.streamAgent(childRefusedFail.id, "refused-fail"),
+    ).catch(() => undefined);
+    const failTurnId = await childRefusedFailSession.turnStarted.promise;
+
+    const refusedFailPromise = manager.archiveAgentForClient(parentRefusedFail.id);
+    await childRefusedFailSession.closeStarted.promise;
+    childRefusedFailSession.closeGate!.reject(new Error("refused child close failed"));
+    // Parent commit rejects immediately on child cascade commit failure, while parent
+    // Stage 2 still runs so the already-archived parent runtime is not leaked.
+    await expect(refusedFailPromise).rejects.toThrow("refused child close failed");
+    await parentRefusedFailSession.closeStarted.promise;
+    expect(parentRefusedFailSession.closeCalls).toBe(1);
+
+    parentRefusedFailSession.closeGate!.resolve();
+    childRefusedFailSession.pushEvent({
+      type: "turn_canceled",
+      provider: "codex",
+      reason: "cleanup",
+      turnId: failTurnId,
+    });
+    await manager.flushForShutdown();
+    await streamRefusedFail;
+    expect(manager.getAgent(parentRefusedFail.id)).toBeNull();
+
+    expect(
+      errorSpy.mock.calls.some((call) => call.includes("Background archive teardown failed")),
+    ).toBe(false);
+  });
+
+  test("cascade lane does not register tail.archive so concurrent explicit archive of a detaching child queues cleanly instead of mis-coalescing", async () => {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-archive-cascade-detach-race-"));
+    const testLogger = createTestLogger();
+    const detachWriteStarted = createDeferred<void>();
+    const releaseDetachWrite = createDeferred<void>();
+    let targetChildId: string | null = null;
+
+    class BlockingDetachStorage extends AgentStorage {
+      override async applySnapshot(
+        agent: ManagedAgent,
+        options?: { title?: string | null; internal?: boolean },
+      ): Promise<void> {
+        if (
+          agent.id === targetChildId &&
+          agent.labels[PARENT_AGENT_ID_LABEL] === undefined &&
+          agent.labels[DESKTOP_OPEN_AGENT_TAB_LABEL] === undefined
+        ) {
+          detachWriteStarted.resolve();
+          await releaseDetachWrite.promise;
+        }
+        await super.applySnapshot(agent, options);
+      }
+    }
+
+    const storage = new BlockingDetachStorage(join(workdir, "agents"), testLogger);
+    const client = new TwoPhaseArchiveClient();
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger: testLogger,
+    });
+    onTestFinished(async () => {
+      releaseDetachWrite.resolve();
+      for (const session of client.createdSessions) {
+        session.closeGate?.resolve();
+      }
+      await manager.flushForShutdown();
+      await storage.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+
+    const parent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Parent" },
+      undefined,
+      { workspaceId: "workspace-a" },
+    );
+    const child = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Open Child" },
+      undefined,
+      {
+        workspaceId: "workspace-a",
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: parent.id,
+          [DESKTOP_OPEN_AGENT_TAB_LABEL]: "true",
+        },
+      },
+    );
+    targetChildId = child.id;
+
+    const parentArchive = manager.archiveAgentForClient(parent.id);
+    await detachWriteStarted.promise;
+
+    // While enqueueCascadeChild is mid-detach on child's lane, an explicit archive on child
+    // must queue behind the detach (not mis-coalesce) and archive child cleanly.
+    const explicitChildArchive = manager.archiveAgentForClient(child.id);
+    releaseDetachWrite.resolve();
+
+    const [parentResult, childResult] = await Promise.all([parentArchive, explicitChildArchive]);
+    await manager.flushForShutdown();
+
+    expect(parentResult.archivedAt).toBeTruthy();
+    expect(childResult.archivedAt).toBeTruthy();
+    const storedChild = await storage.get(child.id);
+    expect(storedChild?.archivedAt).toBe(childResult.archivedAt);
+    expect(storedChild?.labels[PARENT_AGENT_ID_LABEL]).toBeUndefined();
+  });
+
+  test("cascaded child enforces archivedLiveRuntimes barrier against streamAgent and markAgentUnread during blocked Stage 2 close", async () => {
+    const { workdir, storage, client, manager } = createTwoPhaseHarness();
+    client.nextCreateOptions = { holdClose: true };
+
+    const parent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Parent" },
+      undefined,
+      { workspaceId: "workspace-a" },
+    );
+    const parentSession = client.createdSessions[0]!;
+    const child = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Child" },
+      undefined,
+      { workspaceId: "workspace-a", labels: { [PARENT_AGENT_ID_LABEL]: parent.id } },
+    );
+    const childSession = client.createdSessions[1]!;
+
+    await manager.archiveAgentForClient(parent.id);
+    await Promise.all([parentSession.closeStarted.promise, childSession.closeStarted.promise]);
+
+    await expect(manager.markAgentUnread(child.id)).rejects.toThrow(
+      `Agent is no longer settled and read: ${child.id}`,
+    );
+
+    let streamSettled = false;
+    const streamPromise = drainAsyncGenerator(manager.streamAgent(child.id, "blocked"));
+    void streamPromise.then(
+      () => {
+        streamSettled = true;
+        return undefined;
+      },
+      () => {
+        streamSettled = true;
+      },
+    );
+    await flushMicrotasks();
+    expect(streamSettled).toBe(false);
+    expect(childSession.startTurnCalls).toBe(0);
+
+    parentSession.closeGate!.resolve();
+    childSession.closeGate!.resolve();
+    await expect(streamPromise).rejects.toThrow(`Agent is archived: ${child.id}`);
+    await manager.flushForShutdown();
+
+    expect(childSession.startTurnCalls).toBe(0);
+    expect(client.resumedSessions).toHaveLength(0);
+    const storedChild = await storage.get(child.id);
+    expect(storedChild?.archivedAt).toBeTruthy();
+    expect(storedChild?.requiresAttention).toBe(false);
+  });
+
+  test("cascade.committed failure still runs parent Stage 2 teardown and drains sibling child teardown before waitFor settled or archiveSnapshot rejects", async () => {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-archive-cascade-fail-drain-"));
+    const testLogger = createTestLogger();
+    const failArchiveIds = new Set<string>();
+
+    class FailingChildArchiveStorage extends AgentStorage {
+      override async upsert(record: StoredAgentRecord): Promise<void> {
+        if (record.archivedAt && failArchiveIds.has(record.id)) {
+          throw new Error(`child archive commit failed: ${record.id}`);
+        }
+        await super.upsert(record);
+      }
+    }
+
+    const storage = new FailingChildArchiveStorage(join(workdir, "agents"), testLogger);
+    const client = new TwoPhaseArchiveClient();
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger: testLogger,
+    });
+    onTestFinished(async () => {
+      for (const session of client.createdSessions) {
+        session.closeGate?.resolve();
+      }
+      await manager.flushForShutdown();
+      await storage.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+
+    // Case 1: Live parent under waitFor: "settled" drains both parent and sibling child Stage 2.
+    client.nextCreateOptions = { holdClose: true };
+    const liveParent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Live Parent" },
+      undefined,
+      { workspaceId: "workspace-live" },
+    );
+    const liveParentSession = client.createdSessions.at(-1)!;
+    const liveChildOk = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Sibling Child OK" },
+      undefined,
+      { workspaceId: "workspace-live", labels: { [PARENT_AGENT_ID_LABEL]: liveParent.id } },
+    );
+    const liveChildOkSession = client.createdSessions.at(-1)!;
+    const liveChildFail = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Sibling Child Fail" },
+      undefined,
+      { workspaceId: "workspace-live", labels: { [PARENT_AGENT_ID_LABEL]: liveParent.id } },
+    );
+    failArchiveIds.add(liveChildFail.id);
+
+    let liveSettled = false;
+    const liveSettledPromise = manager.archiveAgent(liveParent.id, undefined, {
+      waitFor: "settled",
+    });
+    void liveSettledPromise.then(
+      () => {
+        liveSettled = true;
+        return undefined;
+      },
+      () => {
+        liveSettled = true;
+      },
+    );
+
+    await Promise.all([
+      liveParentSession.closeStarted.promise,
+      liveChildOkSession.closeStarted.promise,
+    ]);
+    await flushMicrotasks();
+    expect(liveSettled).toBe(false);
+
+    liveParentSession.closeGate!.resolve();
+    await flushMicrotasks();
+    expect(liveSettled).toBe(false);
+
+    liveChildOkSession.closeGate!.resolve();
+    await expect(liveSettledPromise).rejects.toThrow(
+      `child archive commit failed: ${liveChildFail.id}`,
+    );
+    expect(liveParentSession.closeCalls).toBe(1);
+    expect(liveChildOkSession.closeCalls).toBe(1);
+    expect(manager.getAgent(liveParent.id)).toBeNull();
+    expect(manager.getAgent(liveChildOk.id)).toBeNull();
+
+    // Case 2: Stored-only parent under archiveSnapshot runs native sync and drains sibling child Stage 2.
+    client.nextCreateOptions = {};
+    const storedParent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Stored Parent" },
+      undefined,
+      { workspaceId: "workspace-stored" },
+    );
+    await manager.closeAgent(storedParent.id);
+    expect(manager.getAgent(storedParent.id)).toBeNull();
+
+    client.nextCreateOptions = { holdClose: true };
+    const storedChildOk = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Stored Sibling OK" },
+      undefined,
+      { workspaceId: "workspace-stored", labels: { [PARENT_AGENT_ID_LABEL]: storedParent.id } },
+    );
+    const storedChildOkSession = client.createdSessions.at(-1)!;
+    const storedChildFail = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Stored Sibling Fail" },
+      undefined,
+      { workspaceId: "workspace-stored", labels: { [PARENT_AGENT_ID_LABEL]: storedParent.id } },
+    );
+    failArchiveIds.add(storedChildFail.id);
+
+    const nativeCallsBefore = client.archiveNativeCalls;
+    let snapSettled = false;
+    const snapPromise = manager.archiveSnapshot(storedParent.id, "2026-04-02T00:00:00.000Z");
+    void snapPromise.then(
+      () => {
+        snapSettled = true;
+        return undefined;
+      },
+      () => {
+        snapSettled = true;
+      },
+    );
+
+    await storedChildOkSession.closeStarted.promise;
+    await flushMicrotasks();
+    expect(snapSettled).toBe(false);
+
+    storedChildOkSession.closeGate!.resolve();
+    await expect(snapPromise).rejects.toThrow(`child archive commit failed: ${storedChildFail.id}`);
+    expect(client.archiveNativeCalls).toBeGreaterThan(nativeCallsBefore);
+    expect(storedChildOkSession.closeCalls).toBe(1);
+    expect(manager.getAgent(storedChildOk.id)).toBeNull();
+  });
+
+  test("commitLiveArchiveRecordUnlocked preserves archivedLiveRuntimes barrier across retry I/O failures and post-upsert hook throws", async () => {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-archive-barrier-preserve-"));
+    const testLogger = createTestLogger();
+    const failApplySnapshotIds = new Set<string>();
+
+    class FlakySnapshotStorage extends AgentStorage {
+      override async applySnapshot(
+        agent: ManagedAgent,
+        options?: { title?: string | null; internal?: boolean },
+      ): Promise<void> {
+        if (failApplySnapshotIds.has(agent.id)) {
+          throw new Error(`transient applySnapshot I/O error: ${agent.id}`);
+        }
+        await super.applySnapshot(agent, options);
+      }
+    }
+
+    const storage = new FlakySnapshotStorage(join(workdir, "agents"), testLogger);
+    const client = new TwoPhaseArchiveClient();
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger: testLogger,
+    });
+    onTestFinished(async () => {
+      for (const session of client.createdSessions) {
+        session.closeGate?.resolve();
+      }
+      await manager.flushForShutdown();
+      await storage.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+
+    // Case 1: Stage 2 closeAgentRuntime fails, then a subsequent retry fails in applySnapshot.
+    // The archived live runtime must remain sealed in archivedLiveRuntimes.
+    client.nextCreateOptions = { holdClose: true, outOfBandEnabled: true };
+    const retryAgent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Retry Barrier Agent" },
+      undefined,
+      { workspaceId: "workspace-barrier-1" },
+    );
+    const retrySession = client.createdSessions.at(-1)!;
+
+    await manager.archiveAgentForClient(retryAgent.id);
+    await retrySession.closeStarted.promise;
+    retrySession.closeGate!.reject(new Error("initial close failed"));
+    await manager.flushForShutdown();
+    expect(manager.getAgent(retryAgent.id)).not.toBeNull();
+
+    failApplySnapshotIds.add(retryAgent.id);
+    await expect(manager.archiveAgentForClient(retryAgent.id)).rejects.toThrow(
+      `transient applySnapshot I/O error: ${retryAgent.id}`,
+    );
+
+    expect(manager.getAgent(retryAgent.id)).not.toBeNull();
+    await expect(
+      drainAsyncGenerator(manager.streamAgent(retryAgent.id, "must stay blocked")),
+    ).rejects.toThrow(`Agent is archived: ${retryAgent.id}`);
+    await expect(manager.tryRunOutOfBand(retryAgent.id, "/oob", () => undefined)).resolves.toBe(
+      false,
+    );
+    await expect(manager.markAgentUnread(retryAgent.id)).rejects.toThrow(
+      `Agent is no longer settled and read: ${retryAgent.id}`,
+    );
+    expect(retrySession.startTurnCalls).toBe(0);
+    expect(retrySession.outOfBandCalls).toBe(0);
+
+    // Case 2: First archive persists archivedAt via upsert, then onArchiveStateChanged throws.
+    // The barrier must stay set because archivedAt is already durable on disk.
+    const hookThrowIds = new Set<string>();
+    manager.setAgentActivityHooks({
+      shouldSuppressFinishAttention: () => false,
+      shouldBroadcastDelegatedPermission: () => false,
+      clearDeferredFinish: () => undefined,
+      onArchiveStateChanged: (agentId, archived) => {
+        if (archived && hookThrowIds.has(agentId)) {
+          throw new Error(`hook failed after upsert: ${agentId}`);
+        }
+      },
+    });
+
+    client.nextCreateOptions = { outOfBandEnabled: true };
+    const hookAgent = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Hook Throw Agent" },
+      undefined,
+      { workspaceId: "workspace-barrier-2" },
+    );
+    const hookSession = client.createdSessions.at(-1)!;
+    hookThrowIds.add(hookAgent.id);
+
+    await expect(manager.archiveAgentForClient(hookAgent.id)).rejects.toThrow(
+      `hook failed after upsert: ${hookAgent.id}`,
+    );
+    expect((await storage.get(hookAgent.id))?.archivedAt).toBeTruthy();
+    expect(manager.getAgent(hookAgent.id)).not.toBeNull();
+
+    await expect(
+      drainAsyncGenerator(manager.streamAgent(hookAgent.id, "must stay blocked")),
+    ).rejects.toThrow(`Agent is archived: ${hookAgent.id}`);
+    await expect(manager.tryRunOutOfBand(hookAgent.id, "/oob", () => undefined)).resolves.toBe(
+      false,
+    );
+    await expect(manager.markAgentUnread(hookAgent.id)).rejects.toThrow(
+      `Agent is no longer settled and read: ${hookAgent.id}`,
+    );
+    expect(hookSession.startTurnCalls).toBe(0);
+    expect(hookSession.outOfBandCalls).toBe(0);
+
+    // Clean up both live runtimes so onTestFinished closes cleanly.
+    failApplySnapshotIds.delete(retryAgent.id);
+    hookThrowIds.delete(hookAgent.id);
+    retrySession.closeGate = null;
+    await manager.closeAgent(retryAgent.id);
+    await manager.closeAgent(hookAgent.id);
+  });
+});

@@ -1,6 +1,8 @@
 import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
+import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
 import { i18n } from "@/i18n/i18next";
 import type {
+  PluginAgentActivitySnapshot,
   PluginAgentSnapshot,
   PluginWorkspaceSnapshot,
   PluginProjectSnapshot,
@@ -77,6 +79,45 @@ export function createPluginWorkspaceSnapshot(
   return snapshot;
 }
 
+const EMPTY_DELEGATED_ACTIVITY = Object.freeze({
+  running: 0,
+  needsInput: 0,
+  waitingCallbacks: 0,
+});
+const EMPTY_PLUGIN_ACTIVITY = Object.freeze({
+  running: 0,
+  needsInput: 0,
+});
+
+function createPluginAgentActivitySnapshot(agent: Agent): PluginAgentActivitySnapshot {
+  const effectiveBucket = deriveAgentStateBucket({
+    status: agent.status,
+    pendingPermissionCount: agent.pendingPermissions.length,
+    requiresAttention: agent.requiresAttention,
+    attentionReason: agent.attentionReason,
+    backgroundWork: agent.backgroundWork,
+    activity: agent.activity,
+  });
+  const delegated = agent.activity
+    ? Object.freeze({
+        running: agent.activity.delegated.running,
+        needsInput: agent.activity.delegated.needsInput,
+        waitingCallbacks: agent.activity.delegated.waitingCallbacks,
+      })
+    : EMPTY_DELEGATED_ACTIVITY;
+  const plugins = agent.activity
+    ? Object.freeze({
+        running: agent.activity.plugins.running,
+        needsInput: agent.activity.plugins.needsInput,
+      })
+    : EMPTY_PLUGIN_ACTIVITY;
+  return Object.freeze({
+    effectiveBucket,
+    delegated,
+    plugins,
+  });
+}
+
 export function createPluginAgentSnapshot(agent: Agent, workspaceId: string): PluginAgentSnapshot {
   const cached = agentSnapshots.get(agent)?.get(workspaceId);
   if (cached) return cached;
@@ -105,6 +146,7 @@ export function createPluginAgentSnapshot(agent: Agent, workspaceId: string): Pl
     parentAgentId: agent.parentAgentId,
     labels: Object.freeze({ ...agent.labels }),
     metadata: cloneAndFreeze(agent.metadata ?? {}),
+    activity: createPluginAgentActivitySnapshot(agent),
   });
   const byWorkspace = agentSnapshots.get(agent) ?? new Map<string, PluginAgentSnapshot>();
   byWorkspace.set(workspaceId, snapshot);

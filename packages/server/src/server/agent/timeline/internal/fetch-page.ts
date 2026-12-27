@@ -60,6 +60,16 @@ export function resolveTimelinePagePlan(
     cursor !== undefined &&
     ((hasRows && cursor.seq < history.minSeq - 1) || cursor.seq > window.maxSeq);
   const reset = staleCursor || gap;
+  const resolvedDirection = reset ? "tail" : direction;
+  const resolvedLimit = options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT;
+  const targetVisibleMessages =
+    options.targetVisibleMessages !== undefined
+      ? Math.max(0, Math.floor(options.targetVisibleMessages))
+      : 0;
+  const enableAdaptiveWindow =
+    (resolvedDirection === "tail" || resolvedDirection === "before") &&
+    Math.max(0, Math.floor(resolvedLimit)) > 0 &&
+    targetVisibleMessages > 0;
   return {
     history,
     direction,
@@ -69,10 +79,16 @@ export function resolveTimelinePagePlan(
     window,
     pageOptions: {
       bounds: window,
-      direction: reset ? "tail" : direction,
+      direction: resolvedDirection,
       cursorSeq: cursor?.seq,
-      limit: options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT,
+      limit: resolvedLimit,
       wholeTurns: options.wholeTurns,
+      ...(enableAdaptiveWindow
+        ? {
+            targetVisibleMessages,
+            ...(options.maxRawRows !== undefined ? { maxRawRows: options.maxRawRows } : {}),
+          }
+        : {}),
     },
   };
 }

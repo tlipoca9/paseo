@@ -253,26 +253,39 @@ const styles = StyleSheet.create((theme) => ({
 }));
 
 const WEB_EXIT_DURATION_MS = 160;
-const WEB_ENTER_DURATION_MS = 160;
+const WEB_ENTER_DURATION_MS = 220;
 const WEB_ENTER_ANIMATION_NAME = "paseo-modal-enter";
+const WEB_BACKDROP_ANIMATION_NAME = "paseo-modal-backdrop-enter";
 
-// The desktop card fades in; the dim lands at once, so the screen behind is never seen undimmed
-// while the dialog arrives. A CSS animation runs from the card's first paint, so a dialog that opens
-// on its own, like first-run setup, never pops in. Closing fades the whole overlay. With reduced
-// motion the keyframes are never defined, so the card appears at once.
+// Desktop dialogs share the host motion grammar: gentle spatial rise + scale on open,
+// and matching subtle scale-down + fade on close. Reduced motion skips transform/keyframes.
 function ensureWebEnterKeyframes() {
   if (!isWeb || typeof document === "undefined") return;
   if (document.getElementById(WEB_ENTER_ANIMATION_NAME)) return;
   const style = document.createElement("style");
   style.id = WEB_ENTER_ANIMATION_NAME;
-  style.textContent = `@media (prefers-reduced-motion: no-preference) { @keyframes ${WEB_ENTER_ANIMATION_NAME} { from { opacity: 0; } to { opacity: 1; } } }`;
+  style.textContent = `@media (prefers-reduced-motion: no-preference) {
+  @keyframes ${WEB_ENTER_ANIMATION_NAME} {
+    from { opacity: 0; transform: translateY(8px) scale(0.975); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes ${WEB_BACKDROP_ANIMATION_NAME} {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+}`;
   document.head.appendChild(style);
 }
 ensureWebEnterKeyframes();
 // The CSS animation props are not part of ViewStyle without the generated expo-env.d.ts.
 const WEB_ENTER_STYLE = {
   animationName: WEB_ENTER_ANIMATION_NAME,
-  animationDuration: `${WEB_ENTER_DURATION_MS}ms`,
+  animationDuration: `var(--paseo-dur-normal, ${WEB_ENTER_DURATION_MS}ms)`,
+  animationTimingFunction: "var(--paseo-ease-silk, cubic-bezier(0.22, 1, 0.36, 1))",
+} as unknown as ViewStyle;
+const WEB_BACKDROP_ENTER_STYLE = {
+  animationName: WEB_BACKDROP_ANIMATION_NAME,
+  animationDuration: `${WEB_EXIT_DURATION_MS}ms`,
   animationTimingFunction: "ease-out",
 } as unknown as ViewStyle;
 
@@ -767,19 +780,28 @@ export function AdaptiveModalSheet({
       styles.desktopCard,
       desktopHeight != null && { height: desktopHeight },
       desktopMaxWidth != null && { maxWidth: desktopMaxWidth },
-      isWeb && WEB_ENTER_STYLE,
+      isWeb && !isWebClosing && WEB_ENTER_STYLE,
+      isWeb &&
+        ({
+          transform: isWebClosing ? "translateY(6px) scale(0.975)" : "translateY(0) scale(1)",
+          opacity: isWebClosing ? 0 : 1,
+          transitionProperty: "opacity, transform",
+          transitionDuration: `${WEB_EXIT_DURATION_MS}ms`,
+          transitionTimingFunction: "var(--paseo-ease-exit, cubic-bezier(0.4, 0, 1, 1))",
+        } as unknown as ViewStyle),
     ],
-    [desktopMaxWidth, desktopHeight],
+    [desktopMaxWidth, desktopHeight, isWebClosing],
   );
   const desktopOverlayStyle = useMemo(
     () => [
       styles.desktopOverlay,
+      isWeb && !isWebClosing && WEB_BACKDROP_ENTER_STYLE,
       isWeb && {
         zIndex: modalLayer,
         opacity: isWebClosing ? 0 : 1,
         transitionDuration: `${WEB_EXIT_DURATION_MS}ms`,
         transitionProperty: "opacity",
-        transitionTimingFunction: "ease",
+        transitionTimingFunction: "var(--paseo-ease-exit, ease-out)",
       },
     ],
     [isWebClosing, modalLayer],

@@ -94,6 +94,26 @@ describe("workspace bulk close helpers", () => {
     );
   });
 
+  it("appends active agent and unsaved warnings in order when provided", () => {
+    const message = buildBulkCloseConfirmationMessage(
+      classifyBulkClosableTabs([makeAgentTab("a1"), makeFileTab("/repo/README.md")]),
+      undefined,
+      {
+        activeAgentsWarning:
+          "1 agent tab still has active work (1 subagent running) and will be stopped.",
+        unsavedWarning: "1 tab(s) have unsaved changes. Closing will discard those drafts.",
+      },
+    );
+
+    expect(message).toBe(
+      [
+        "This will archive 1 agent(s) and close 1 tab(s).",
+        "1 agent tab still has active work (1 subagent running) and will be stopped.",
+        "1 tab(s) have unsaved changes. Closing will discard those drafts.",
+      ].join("\n\n"),
+    );
+  });
+
   it("closes all tabs immediately and fires one mixed closeItems RPC in the background", async () => {
     const groups = classifyBulkClosableTabs([
       makeAgentTab("a1"),

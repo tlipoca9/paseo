@@ -54,3 +54,14 @@ export async function sendQueuedMessageNow(input: {
     input.sendBehavior === "interrupt" ? "interrupt" : "steer",
   );
 }
+
+export async function reorderQueuedMessages(input: {
+  model: Pick<AgentQueueModel, "reorder">;
+  orderedIds: readonly string[];
+  alreadySending: () => void;
+}): Promise<void> {
+  const result = await input.model.reorder(input.orderedIds);
+  if (result && !result.reordered && result.reason === "already_dispatching") {
+    input.alreadySending();
+  }
+}

@@ -1,4 +1,9 @@
-import { AgentQueueCollection, type PaseoAgentQueueItem, type SyncStatus } from "@getpaseo/client";
+import {
+  AgentQueueCollection,
+  type PaseoAgentQueueItem,
+  type PaseoAgentQueueReorderResult,
+  type SyncStatus,
+} from "@getpaseo/client";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { ActiveTurnBehavior } from "@getpaseo/protocol/messages";
 import {
@@ -7,10 +12,14 @@ import {
   hostRuntimeSyncHost,
   type SyncClient,
 } from "@/sync";
-import { optimisticPromoteAgentQueueItem, optimisticRemoveAgentQueueItem } from "./overlays";
+import {
+  optimisticPromoteAgentQueueItem,
+  optimisticRemoveAgentQueueItem,
+  optimisticReorderAgentQueue,
+} from "./overlays";
 
 type AgentQueueClient = SyncClient &
-  Pick<DaemonClient, "withdrawAgentQueueItem" | "promoteAgentQueueItem">;
+  Pick<DaemonClient, "withdrawAgentQueueItem" | "promoteAgentQueueItem" | "reorderAgentQueue">;
 
 export interface AgentQueueSnapshot {
   status: SyncStatus;
@@ -20,6 +29,8 @@ export interface AgentQueueSnapshot {
   items: readonly PaseoAgentQueueItem[];
   /** Rows with a command or optimistic enqueue in flight. */
   busy: ReadonlySet<string>;
+  /** True when the connected host advertises queue reordering support. */
+  canReorder: boolean;
 }
 
 /**
@@ -45,21 +56,34 @@ export function createAgentQueueModel({
     active: initialActive,
   });
   let busy: ReadonlySet<string> = new Set();
-  let view: { source: unknown; busy: ReadonlySet<string>; snapshot: AgentQueueSnapshot } | null =
-    null;
+  let reorderTail: Promise<void> = Promise.resolve();
+  let view: {
+    source: unknown;
+    busy: ReadonlySet<string>;
+    canReorder: boolean;
+    snapshot: AgentQueueSnapshot;
+  } | null = null;
   const listeners = new Set<() => void>();
+  let unsubscribeHost: (() => void) | null = null;
+  let lastCanReorder = false;
+
+  const readCanReorder = (): boolean =>
+    host.getClient()?.getLastServerInfoMessage()?.features?.agentMessageQueueReorder === true;
 
   const getSnapshot = (): AgentQueueSnapshot => {
     const source = store.getSnapshot();
-    if (view?.source !== source || view.busy !== busy) {
+    const canReorder = readCanReorder();
+    if (view?.source !== source || view.busy !== busy || view.canReorder !== canReorder) {
       view = {
         source,
         busy,
+        canReorder,
         snapshot: {
           status: source.status,
           held: source.data?.meta.held ?? false,
           items: source.data?.items ?? [],
           busy: mergeSets(busy, source.pending),
+          canReorder,
         },
       };
     }
@@ -68,6 +92,12 @@ export function createAgentQueueModel({
   const changed = () => {
     view = null;
     for (const listener of listeners) listener();
+  };
+  const handleHostChange = () => {
+    const nextCanReorder = readCanReorder();
+    if (nextCanReorder === lastCanReorder) return;
+    lastCanReorder = nextCanReorder;
+    changed();
   };
 
   const connected = (): AgentQueueClient => {
@@ -100,11 +130,19 @@ export function createAgentQueueModel({
   return {
     getSnapshot,
     subscribe(listener: () => void) {
+      if (listeners.size === 0) {
+        lastCanReorder = readCanReorder();
+        unsubscribeHost = host.subscribe(handleHostChange);
+      }
       listeners.add(listener);
       const unsubscribe = store.subscribe(listener);
       return () => {
         listeners.delete(listener);
         unsubscribe();
+        if (listeners.size === 0) {
+          unsubscribeHost?.();
+          unsubscribeHost = null;
+        }
       };
     },
     setActive: store.setActive,
@@ -142,6 +180,29 @@ export function createAgentQueueModel({
           throw error;
         }
       }),
+    reorder: (orderedIds: readonly string[]): Promise<PaseoAgentQueueReorderResult | null> => {
+      const snapshot = getSnapshot();
+      if (!snapshot.canReorder || orderedIds.length === 0) return Promise.resolve(null);
+      const client = connected();
+      const ids = [...orderedIds];
+      const overlay = optimisticReorderAgentQueue(client, agentId, ids);
+      const run = reorderTail.then(async (): Promise<PaseoAgentQueueReorderResult> => {
+        try {
+          const result = await client.reorderAgentQueue(agentId, ids);
+          if (result.reordered) overlay.commit();
+          else overlay.rollback();
+          return result;
+        } catch (error) {
+          overlay.rollback();
+          throw error;
+        }
+      });
+      reorderTail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
   };
 }
 

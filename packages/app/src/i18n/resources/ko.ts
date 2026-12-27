@@ -188,6 +188,11 @@ export const ko: TranslationResources = {
     queue: {
       title: "대기 중인 메시지",
       edit: "대기 중인 메시지 편집",
+      reorder: "대기 중인 메시지 순서 변경",
+      dragPickedUp: "총 {{total}}개 중 {{position}}번째 대기 메시지를 선택했습니다",
+      dragMoved: "총 {{total}}개 중 {{position}}번째 위치로 이동했습니다",
+      dragDropped: "총 {{total}}개 중 {{position}}번째 위치에 놓았습니다",
+      dragCancelled: "순서 변경이 취소되었습니다",
       sendNow: "대기 중인 메시지 지금 보내기",
       cancel: "대기 중인 메시지 취소",
       paused: "메시지를 보낼 때까지 대기열이 일시중지됩니다",
@@ -464,6 +469,29 @@ export const ko: TranslationResources = {
       shell: "셸",
       monitor: "모니터",
       other: "기타 작업",
+    },
+    agentActivity: {
+      delegatedRunningOne: "하위 에이전트 1개 실행 중",
+      delegatedRunningMany: "하위 에이전트 {{count}}개 실행 중",
+      delegatedNeedsInputOne: "하위 에이전트 1개 확인 대기 중",
+      delegatedNeedsInputMany: "하위 에이전트 {{count}}개 확인 대기 중",
+      waitingCallbacksOne: "하위 에이전트 1개 대기 중",
+      waitingCallbacksMany: "하위 에이전트 {{count}}개 대기 중",
+      pluginRunningOne: "백그라운드 작업 1개 실행 중",
+      pluginRunningMany: "백그라운드 작업 {{count}}개 실행 중",
+      pluginNeedsInputOne: "백그라운드 작업 1개 확인 대기 중",
+      pluginNeedsInputMany: "백그라운드 작업 {{count}}개 확인 대기 중",
+      permissionPendingOne: "권한 승인 대기 중",
+      permissionPendingMany: "권한 {{count}}개 승인 대기 중",
+      stop: "중지",
+      stopping: "중지 중…",
+      stopAccessibilityOne: "활성 작업 1개 중지",
+      stopAccessibilityMany: "활성 작업 {{count}}개 중지",
+      stopPartialFailure: "{{stopped}}개를 중지했지만 {{failed}}개는 중지하지 못했습니다.",
+      stopFailedOne: "활성 작업 1개를 중지하지 못했습니다.",
+      stopFailedMany: "활성 작업 {{failed}}개를 중지하지 못했습니다.",
+      stopError: "활성 작업을 중지하지 못했습니다.",
+      stopErrorWithReason: "활성 작업을 중지하지 못했습니다: {{message}}",
     },
     todo: {
       title: "작업",
@@ -880,6 +908,28 @@ export const ko: TranslationResources = {
         archiveRunningAgentTitle: "실행 중인 에이전트를 보관할까요?",
         archiveRunningAgentMessage:
           "이 에이전트는 아직 실행 중입니다. 보관하면 에이전트가 중지되고 탭이 닫힙니다.",
+        archiveActiveAgentTitle: "활성 에이전트를 보관할까요?",
+        archiveActiveAgentMessage:
+          "이 에이전트에 아직 활성 작업({{details}})이 있습니다. 보관하면 이 작업이 중지되고 탭이 닫힙니다.",
+        bulkActiveAgentsOne: "에이전트 탭 1개에 아직 활성 작업({{details}})이 있으며 중지됩니다.",
+        bulkActiveAgentsMany:
+          "에이전트 탭 {{count}}개에 아직 활성 작업({{details}})이 있으며 중지됩니다.",
+        closeGuard: {
+          ownTurnRunning: "자체 턴 실행 중",
+          passiveBackgroundWork: "백그라운드 작업",
+          archiveSubagentTitle: "서브에이전트를 보관할까요?",
+          archiveRunningSubagentTitle: "실행 중인 서브에이전트를 보관할까요?",
+          archiveActiveSubagentTitle: "활성 서브에이전트를 보관할까요?",
+          archiveSubagentIdleMessage:
+            "트랙에서 {{label}}을(를) 제거합니다. 서브에이전트는 보관됩니다.",
+          archiveSubagentRunningMessage:
+            "{{label}}이(가) 아직 실행 중입니다. 보관하면 서브에이전트가 중지되고 트랙에서 제거됩니다.",
+          archiveSubagentPassiveBackgroundMessage:
+            "{{label}}을(를) 보관하면 백그라운드 작업이 중지되고 트랙에서 제거됩니다.",
+          archiveSubagentActiveMessage:
+            "{{label}}에 아직 활성 작업({{details}})이 있습니다. 보관하면 이 작업이 중지되고 트랙에서 제거됩니다.",
+          fallbackSubagentLabel: "이 서브에이전트",
+        },
         closeTabsLeftTitle: "왼쪽 탭을 닫을까요?",
         closeTabsRightTitle: "오른쪽 탭을 닫을까요?",
         closeOtherTabsTitle: "다른 탭을 닫을까요?",

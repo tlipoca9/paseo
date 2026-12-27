@@ -188,6 +188,11 @@ export const ar: TranslationResources = {
     queue: {
       title: "الرسائل المنتظرة",
       edit: "تعديل الرسالة في قائمة الانتظار",
+      reorder: "إعادة ترتيب الرسالة المنتظرة",
+      dragPickedUp: "تم التقاط الرسالة المنتظرة في الموضع {{position}} من {{total}}",
+      dragMoved: "تم النقل إلى الموضع {{position}} من {{total}}",
+      dragDropped: "تم إفلات الرسالة المنتظرة في الموضع {{position}} من {{total}}",
+      dragCancelled: "تم إلغاء إعادة الترتيب",
       sendNow: "إرسال الرسالة المنتظرة الآن",
       cancel: "إلغاء الرسالة المنتظرة",
       paused: "قائمة الانتظار متوقفة حتى ترسل رسالة",
@@ -463,6 +468,29 @@ export const ar: TranslationResources = {
       shell: "الصدفة",
       monitor: "المراقبة",
       other: "عمل آخر",
+    },
+    agentActivity: {
+      delegatedRunningOne: "وكيل فرعي واحد قيد التشغيل",
+      delegatedRunningMany: "{{count}} وكلاء فرعيون قيد التشغيل",
+      delegatedNeedsInputOne: "وكيل فرعي واحد بانتظار الإدخال",
+      delegatedNeedsInputMany: "{{count}} وكلاء فرعيون بانتظار الإدخال",
+      waitingCallbacksOne: "بانتظار وكيل فرعي واحد",
+      waitingCallbacksMany: "بانتظار {{count}} وكلاء فرعيين",
+      pluginRunningOne: "مهمة خلفية واحدة قيد التشغيل",
+      pluginRunningMany: "{{count}} مهام خلفية قيد التشغيل",
+      pluginNeedsInputOne: "مهمة خلفية واحدة بانتظار الإدخال",
+      pluginNeedsInputMany: "{{count}} مهام خلفية بانتظار الإدخال",
+      permissionPendingOne: "بانتظار الإذن",
+      permissionPendingMany: "بانتظار {{count}} أذونات",
+      stop: "إيقاف",
+      stopping: "جارٍ الإيقاف…",
+      stopAccessibilityOne: "إيقاف مهمة نشطة واحدة",
+      stopAccessibilityMany: "إيقاف {{count}} مهام نشطة",
+      stopPartialFailure: "تم إيقاف {{stopped}}، وتعذر إيقاف {{failed}}.",
+      stopFailedOne: "تعذر إيقاف مهمة نشطة واحدة.",
+      stopFailedMany: "تعذر إيقاف {{failed}} مهام نشطة.",
+      stopError: "تعذر إيقاف العمل النشط.",
+      stopErrorWithReason: "تعذر إيقاف العمل النشط: {{message}}",
     },
     todo: {
       title: "المهام",
@@ -879,6 +907,28 @@ export const ar: TranslationResources = {
         archiveRunningAgentTitle: "وكيل تشغيل الأرشيف؟",
         archiveRunningAgentMessage:
           "هذا الوكيل لا يزال قيد التشغيل. ستؤدي أرشفته إلى إيقاف الوكيل وإغلاق علامة التبويب.",
+        archiveActiveAgentTitle: "أرشفة الوكيل النشط؟",
+        archiveActiveAgentMessage:
+          "لا يزال لدى هذا الوكيل أعمال نشطة ({{details}}). ستؤدي أرشفته إلى إيقاف هذه الأعمال وإغلاق علامة التبويب.",
+        bulkActiveAgentsOne:
+          "لا تزال علامة تبويب وكيل واحدة تحتوي على أعمال نشطة ({{details}}) وسيتم إيقافها.",
+        bulkActiveAgentsMany:
+          "لا تزال {{count}} علامات تبويب وكلاء تحتوي على أعمال نشطة ({{details}}) وسيتم إيقافها.",
+        closeGuard: {
+          ownTurnRunning: "دوره قيد التشغيل",
+          passiveBackgroundWork: "عمل في الخلفية",
+          archiveSubagentTitle: "أرشفة الوكيل الفرعي؟",
+          archiveRunningSubagentTitle: "أرشفة الوكيل الفرعي قيد التشغيل؟",
+          archiveActiveSubagentTitle: "أرشفة الوكيل الفرعي النشط؟",
+          archiveSubagentIdleMessage: "إزالة {{label}} من القائمة. ستتم أرشفة الوكيل الفرعي.",
+          archiveSubagentRunningMessage:
+            "لا يزال {{label}} قيد التشغيل. ستؤدي أرشفته إلى إيقاف الوكيل الفرعي وإزالته من القائمة.",
+          archiveSubagentPassiveBackgroundMessage:
+            "ستؤدي أرشفة {{label}} إلى إيقاف أعماله في الخلفية وإزالته من القائمة.",
+          archiveSubagentActiveMessage:
+            "لا يزال لدى {{label}} أعمال نشطة ({{details}}). ستؤدي أرشفته إلى إيقاف هذه الأعمال وإزالته من القائمة.",
+          fallbackSubagentLabel: "هذا الوكيل الفرعي",
+        },
         closeTabsLeftTitle: "هل تريد إغلاق علامات التبويب على اليسار؟",
         closeTabsRightTitle: "هل تريد إغلاق علامات التبويب على اليمين؟",
         closeOtherTabsTitle: "هل تريد إغلاق علامات التبويب الأخرى؟",
@@ -3229,7 +3279,8 @@ export const ar: TranslationResources = {
         contentWidthFull: "كامل",
         contentWidthCustom: "عرض مخصص · {{width}} بكسل",
         desktopSidebarMode: "نمط الشريط الجانبي",
-        desktopSidebarModeHint: "يحفظ شريط الأيقونات الإجراءات الأساسية بلمسة واحدة ويفتح القائمة عند الحاجة",
+        desktopSidebarModeHint:
+          "يحفظ شريط الأيقونات الإجراءات الأساسية بلمسة واحدة ويفتح القائمة عند الحاجة",
         desktopSidebarModeRail: "شريط أيقونات",
         desktopSidebarModeDock: "شريط كامل",
         startupHome: "الصفحة الرئيسية عند البدء",

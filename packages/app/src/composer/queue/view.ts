@@ -4,6 +4,7 @@ import type { AgentQueueSnapshot } from "@/agent-queue";
 
 export interface QueueRowView {
   id: string;
+  state: PaseoAgentQueueItem["state"];
   icon: "agent" | "change_request" | null;
   /** Who or what queued the message. Null for the user's own messages. */
   label: string | null;
@@ -12,12 +13,15 @@ export interface QueueRowView {
   /** Names the provider the chat moves to when this message is sent. */
   switchLabel: string | null;
   canEdit: boolean;
+  canReorder: boolean;
   disabled: boolean;
 }
 
 export interface QueueView {
   /** In send order: the first row goes next. */
   rows: QueueRowView[];
+  /** True when at least one contiguous queued segment has two or more movable rows. */
+  showDragHandles: boolean;
   notice: string | null;
 }
 
@@ -28,10 +32,40 @@ interface PresentQueueContext {
   providerLabel: (provider: string) => string;
 }
 
+/** Counts movable (`queued && !busy`) items in each contiguous non-dispatching segment. */
+function segmentMovableCounts(queue: AgentQueueSnapshot): number[] {
+  const counts: number[] = [];
+  let segmentIndex = 0;
+  let currentCount = 0;
+  const itemSegments: number[] = [];
+
+  for (const item of queue.items) {
+    if (item.state === "dispatching") {
+      counts.push(currentCount);
+      currentCount = 0;
+      itemSegments.push(-1);
+      segmentIndex += 1;
+    } else {
+      if (!queue.busy.has(item.id)) currentCount += 1;
+      itemSegments.push(segmentIndex);
+    }
+  }
+  counts.push(currentCount);
+  return itemSegments.map((seg) => (seg < 0 ? 0 : counts[seg]!));
+}
+
 export function presentQueue(queue: AgentQueueSnapshot, context: PresentQueueContext): QueueView {
-  return {
-    rows: queue.items.map((item) => ({
+  const movableInSegment = segmentMovableCounts(queue);
+  const rows = queue.items.map((item, index) => {
+    const disabled = item.state === "dispatching" || queue.busy.has(item.id);
+    const canReorder =
+      queue.canReorder &&
+      item.state === "queued" &&
+      !queue.busy.has(item.id) &&
+      movableInSegment[index]! >= 2;
+    return {
       id: item.id,
+      state: item.state,
       ...presentSender(item, context),
       attachmentLabel: item.attachments?.length
         ? context.t("composer.queue.attachmentCount", { count: item.attachments.length })
@@ -42,8 +76,13 @@ export function presentQueue(queue: AgentQueueSnapshot, context: PresentQueueCon
           })
         : null,
       canEdit: item.sender.kind === "user",
-      disabled: item.state === "dispatching" || queue.busy.has(item.id),
-    })),
+      canReorder,
+      disabled,
+    };
+  });
+  return {
+    rows,
+    showDragHandles: rows.some((row) => row.canReorder),
     notice: queue.held && queue.items.length > 0 ? context.t("composer.queue.paused") : null,
   };
 }

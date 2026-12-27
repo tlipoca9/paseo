@@ -187,10 +187,11 @@ export function SegmentedControl<T extends string>({
       containerSizeStyle,
       recessed && styles.containerRecessed,
       recessed && (size === "sm" ? styles.containerRecessedSm : styles.containerRecessedMd),
+      fill ? styles.containerFill : styles.containerFit,
       wrap && styles.containerWrap,
       style,
     ],
-    [containerSizeStyle, recessed, size, style, wrap],
+    [containerSizeStyle, fill, recessed, size, style, wrap],
   );
 
   return (
@@ -385,7 +386,19 @@ const styles = StyleSheet.create((theme) => {
       borderColor: theme.colors.border,
       padding: 2,
       gap: 2,
-      alignSelf: "flex-start",
+      ...(isWeb ? {} : { alignSelf: "flex-start" as const }),
+    },
+    containerFit: {
+      maxWidth: "100%",
+      _web: {
+        width: "fit-content",
+      },
+    },
+    containerFill: {
+      alignSelf: "stretch",
+      _web: {
+        width: "100%",
+      },
     },
     containerRecessedSm: {
       borderRadius: 10,

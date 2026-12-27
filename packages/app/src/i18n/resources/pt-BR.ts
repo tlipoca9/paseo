@@ -189,6 +189,11 @@ export const ptBR: TranslationResources = {
     queue: {
       title: "Mensagens na fila",
       edit: "Editar mensagem na fila",
+      reorder: "Reordenar mensagem na fila",
+      dragPickedUp: "Mensagem na fila selecionada na posição {{position}} de {{total}}",
+      dragMoved: "Movida para a posição {{position}} de {{total}}",
+      dragDropped: "Mensagem na fila solta na posição {{position}} de {{total}}",
+      dragCancelled: "Reordenação cancelada",
       sendNow: "Enviar agora a mensagem na fila",
       cancel: "Cancelar mensagem na fila",
       paused: "Fila pausada até você enviar uma mensagem",
@@ -467,6 +472,29 @@ export const ptBR: TranslationResources = {
       shell: "Shell",
       monitor: "Monitor",
       other: "Outro trabalho",
+    },
+    agentActivity: {
+      delegatedRunningOne: "1 subagente em execução",
+      delegatedRunningMany: "{{count}} subagentes em execução",
+      delegatedNeedsInputOne: "1 subagente aguarda confirmação",
+      delegatedNeedsInputMany: "{{count}} subagentes aguardam confirmação",
+      waitingCallbacksOne: "Aguardando 1 subagente",
+      waitingCallbacksMany: "Aguardando {{count}} subagentes",
+      pluginRunningOne: "1 tarefa em segundo plano em execução",
+      pluginRunningMany: "{{count}} tarefas em segundo plano em execução",
+      pluginNeedsInputOne: "1 tarefa em segundo plano aguarda confirmação",
+      pluginNeedsInputMany: "{{count}} tarefas em segundo plano aguardam confirmação",
+      permissionPendingOne: "Aguardando permissão",
+      permissionPendingMany: "Aguardando {{count}} permissões",
+      stop: "Parar",
+      stopping: "Parando…",
+      stopAccessibilityOne: "Parar 1 tarefa ativa",
+      stopAccessibilityMany: "Parar {{count}} tarefas ativas",
+      stopPartialFailure: "{{stopped}} paradas, mas {{failed}} não puderam ser paradas.",
+      stopFailedOne: "Não foi possível parar 1 tarefa ativa.",
+      stopFailedMany: "Não foi possível parar {{failed}} tarefas ativas.",
+      stopError: "Não foi possível parar o trabalho ativo.",
+      stopErrorWithReason: "Não foi possível parar o trabalho ativo: {{message}}",
     },
     todo: {
       title: "Tarefas",
@@ -884,6 +912,28 @@ export const ptBR: TranslationResources = {
         archiveRunningAgentTitle: "Arquivar agente em execução?",
         archiveRunningAgentMessage:
           "Este agente ainda está em execução. Arquivá-lo interromperá o agente e fechará a aba.",
+        archiveActiveAgentTitle: "Arquivar agente ativo?",
+        archiveActiveAgentMessage:
+          "Este agente ainda tem trabalho ativo ({{details}}). Arquivá-lo interromperá esse trabalho e fechará a aba.",
+        bulkActiveAgentsOne:
+          "1 aba de agente ainda tem trabalho ativo ({{details}}) e será interrompida.",
+        bulkActiveAgentsMany:
+          "{{count}} abas de agente ainda têm trabalho ativo ({{details}}) e serão interrompidas.",
+        closeGuard: {
+          ownTurnRunning: "Turno próprio em execução",
+          passiveBackgroundWork: "Trabalho em segundo plano",
+          archiveSubagentTitle: "Arquivar subagente?",
+          archiveRunningSubagentTitle: "Arquivar subagente em execução?",
+          archiveActiveSubagentTitle: "Arquivar subagente ativo?",
+          archiveSubagentIdleMessage: "Remover {{label}} da faixa. O subagente será arquivado.",
+          archiveSubagentRunningMessage:
+            "{{label}} ainda está em execução. Arquivá-lo interromperá o subagente e o removerá da faixa.",
+          archiveSubagentPassiveBackgroundMessage:
+            "Arquivar {{label}} interromperá seu trabalho em segundo plano e o removerá da faixa.",
+          archiveSubagentActiveMessage:
+            "{{label}} ainda tem trabalho ativo ({{details}}). Arquivá-lo interromperá esse trabalho e o removerá da faixa.",
+          fallbackSubagentLabel: "este subagente",
+        },
         closeTabsLeftTitle: "Fechar abas à esquerda?",
         closeTabsRightTitle: "Fechar abas à direita?",
         closeOtherTabsTitle: "Fechar outras abas?",
@@ -3243,7 +3293,8 @@ export const ptBR: TranslationResources = {
         contentWidthFull: "Total",
         contentWidthCustom: "Largura personalizada · {{width}} px",
         desktopSidebarMode: "Estilo da barra lateral",
-        desktopSidebarModeHint: "A barra de ícones mantém ações principais a um clique e abre a lista sob demanda",
+        desktopSidebarModeHint:
+          "A barra de ícones mantém ações principais a um clique e abre a lista sob demanda",
         desktopSidebarModeRail: "Barra de ícones",
         desktopSidebarModeDock: "Barra completa",
         startupHome: "Tela inicial",

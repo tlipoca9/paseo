@@ -72,21 +72,35 @@ describe("trailing marker", () => {
       },
       { id: "human", source: null, text: "/review please" },
     ];
-    // Providers join text blocks with either one or two newlines on replay.
-    for (const separator of ["\n\n", "\n"]) {
+    // Providers join text blocks with 0, 1, or 2 newlines on replay.
+    for (const separator of ["\n\n", "\n", ""]) {
       const text = entries.map(formatAgentMessage).join(separator);
       expect(parseAgentMessages(text)).toEqual(entries);
       expect(project(text)).toEqual(entries.flatMap((entry) => project(formatAgentMessage(entry))));
     }
   });
 
-  test("keeps the outer provider messageId across split bundled user messages", () => {
+  test("keeps the outer provider messageId across split bundled user messages and never clones outer images across multiple messages", () => {
+    const image = {
+      id: "upload-1",
+      fileName: "board.png",
+      mimeType: "image/png",
+      size: 1234,
+      path: "/tmp/uploads/upload-1/board.png",
+    };
     const text = [
       formatAgentMessage({ id: "user-1", source: null, text: "First question" }),
       formatAgentMessage({ id: "user-2", source: null, text: "Second question" }),
     ].join("\n\n");
 
-    expect(project(text, "provider-echo")).toEqual([
+    expect(
+      projectAgentMessages({
+        type: "user_message",
+        text,
+        messageId: "provider-echo",
+        images: [image],
+      }),
+    ).toEqual([
       {
         type: "user_message",
         text: "First question",
@@ -98,6 +112,29 @@ describe("trailing marker", () => {
         text: "Second question",
         clientMessageId: "user-2",
         messageId: "provider-echo",
+      },
+    ]);
+
+    // Single wrapped human message (e.g., reserved marker syntax) keeps its own images.
+    const singleWrapped = formatAgentMessage({
+      id: "user-solo",
+      source: null,
+      text: "Literal <paseo-message/> text",
+    });
+    expect(
+      projectAgentMessages({
+        type: "user_message",
+        text: singleWrapped,
+        messageId: "provider-solo",
+        images: [image],
+      }),
+    ).toEqual([
+      {
+        type: "user_message",
+        text: "Literal <paseo-message/> text",
+        clientMessageId: "user-solo",
+        messageId: "provider-solo",
+        images: [image],
       },
     ]);
   });

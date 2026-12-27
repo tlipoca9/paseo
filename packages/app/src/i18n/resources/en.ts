@@ -186,6 +186,11 @@ export const en = {
     queue: {
       title: "Queued messages",
       edit: "Edit queued message",
+      reorder: "Reorder queued message",
+      dragPickedUp: "Picked up queued message at position {{position}} of {{total}}",
+      dragMoved: "Moved to position {{position}} of {{total}}",
+      dragDropped: "Dropped queued message at position {{position}} of {{total}}",
+      dragCancelled: "Reordering cancelled",
       sendNow: "Send queued message now",
       cancel: "Cancel queued message",
       paused: "Queue paused until you send a message",
@@ -462,6 +467,29 @@ export const en = {
       shell: "Shell",
       monitor: "Monitor",
       other: "Other work",
+    },
+    agentActivity: {
+      delegatedRunningOne: "1 subagent running",
+      delegatedRunningMany: "{{count}} subagents running",
+      delegatedNeedsInputOne: "1 subagent needs input",
+      delegatedNeedsInputMany: "{{count}} subagents need input",
+      waitingCallbacksOne: "Waiting on 1 subagent",
+      waitingCallbacksMany: "Waiting on {{count}} subagents",
+      pluginRunningOne: "1 background task running",
+      pluginRunningMany: "{{count}} background tasks running",
+      pluginNeedsInputOne: "1 background task needs input",
+      pluginNeedsInputMany: "{{count}} background tasks need input",
+      permissionPendingOne: "Waiting for permission",
+      permissionPendingMany: "Waiting for {{count}} permissions",
+      stop: "Stop",
+      stopping: "Stopping…",
+      stopAccessibilityOne: "Stop 1 active task",
+      stopAccessibilityMany: "Stop {{count}} active tasks",
+      stopPartialFailure: "Stopped {{stopped}}, but {{failed}} could not be stopped.",
+      stopFailedOne: "Could not stop 1 active task.",
+      stopFailedMany: "Could not stop {{failed}} active tasks.",
+      stopError: "Could not stop active work.",
+      stopErrorWithReason: "Could not stop active work: {{message}}",
     },
     todo: {
       title: "Tasks",
@@ -877,6 +905,28 @@ export const en = {
         archiveRunningAgentTitle: "Archive running agent?",
         archiveRunningAgentMessage:
           "This agent is still running. Archiving it will stop the agent and close the tab.",
+        archiveActiveAgentTitle: "Archive active agent?",
+        archiveActiveAgentMessage:
+          "This agent still has active work ({{details}}). Archiving it will stop this work and close the tab.",
+        bulkActiveAgentsOne: "1 agent tab still has active work ({{details}}) and will be stopped.",
+        bulkActiveAgentsMany:
+          "{{count}} agent tabs still have active work ({{details}}) and will be stopped.",
+        closeGuard: {
+          ownTurnRunning: "Own turn running",
+          passiveBackgroundWork: "Background work",
+          archiveSubagentTitle: "Archive subagent?",
+          archiveRunningSubagentTitle: "Archive running subagent?",
+          archiveActiveSubagentTitle: "Archive active subagent?",
+          archiveSubagentIdleMessage:
+            "Remove {{label}} from the track. The subagent will be archived.",
+          archiveSubagentRunningMessage:
+            "{{label}} is still running. Archiving it will stop the subagent and remove it from the track.",
+          archiveSubagentPassiveBackgroundMessage:
+            "Archiving {{label}} will stop its background work and remove it from the track.",
+          archiveSubagentActiveMessage:
+            "{{label}} still has active work ({{details}}). Archiving it will stop this work and remove it from the track.",
+          fallbackSubagentLabel: "this subagent",
+        },
         closeTabsLeftTitle: "Close tabs to the left?",
         closeTabsRightTitle: "Close tabs to the right?",
         closeOtherTabsTitle: "Close other tabs?",
@@ -3347,7 +3397,8 @@ export const en = {
         contentWidthFull: "Full",
         contentWidthCustom: "Custom width · {{width}} px",
         desktopSidebarMode: "Sidebar style",
-        desktopSidebarModeHint: "Compact icon rail keeps global actions one click away and opens the full list on demand",
+        desktopSidebarModeHint:
+          "Compact icon rail keeps global actions one click away and opens the full list on demand",
         desktopSidebarModeRail: "Icon rail",
         desktopSidebarModeDock: "Full sidebar",
         startupHome: "Startup home",

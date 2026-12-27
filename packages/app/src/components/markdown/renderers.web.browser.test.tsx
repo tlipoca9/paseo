@@ -4,6 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { EnrichedMarkdownText } from "react-native-enriched-markdown";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { i18n } from "@/i18n/i18next";
+import "@/styles/paseo-ui.css";
+import { darkLumenTwilightTheme } from "@/styles/theme";
+import { createMarkdownStyles } from "./styles";
 import { WEB_RENDERERS } from "./renderers.web";
 import { PENDING_MARKDOWN_LINK } from "./streaming";
 import { MarkdownStreamingContext } from "./streaming-context";
@@ -125,4 +128,48 @@ it("renders a pending streaming link as a non-interactive link-styled span", () 
   expect(span?.textContent).toBe("Paseo docs");
   expect(span?.style.color).toBe("rgb(56, 189, 248)");
   expect(span?.style.overflowWrap).toBe("anywhere");
+});
+
+it("gives web ordered lists enough inline start padding for outside markers inside overflow:auto boxes", async () => {
+  const { markdownStyle } = createMarkdownStyles(darkLumenTwilightTheme, { blockGap: 12 });
+  container.style.width = "360px";
+  container.style.overflow = "auto";
+  container.style.padding = "0px";
+
+  act(() => {
+    root.render(
+      <EnrichedMarkdownText
+        markdown={"1. First item\n2. Second item\n3. Third item"}
+        markdownStyle={markdownStyle}
+        md4cFlags={TEST_MD4C_FLAGS}
+      />,
+    );
+  });
+
+  await expect.poll(() => container.querySelectorAll("ol > li").length, { timeout: 5000 }).toBe(3);
+
+  const ol = container.querySelector<HTMLElement>("ol")!;
+  const paddingStart = Number.parseFloat(window.getComputedStyle(ol).paddingInlineStart);
+  expect(paddingStart).toBeGreaterThanOrEqual(27);
+  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth + 1);
+});
+
+it("adds top breathing room above fenced code blocks following prose inside list items", async () => {
+  document.documentElement.style.setProperty("--paseo-spacing-2", "8px");
+  const { markdownStyle } = createMarkdownStyles(darkLumenTwilightTheme, { blockGap: 12 });
+
+  act(() => {
+    root.render(
+      <EnrichedMarkdownText
+        markdown={"1. Inline `{ ...item }` before fence:\n\n   ```ts\n   return item;\n   ```"}
+        markdownStyle={markdownStyle}
+        md4cFlags={TEST_MD4C_FLAGS}
+      />,
+    );
+  });
+
+  await expect.poll(() => container.querySelector("li pre") !== null, { timeout: 5000 }).toBe(true);
+
+  const pre = container.querySelector<HTMLElement>("li pre")!;
+  expect(Number.parseFloat(window.getComputedStyle(pre).marginTop)).toBeGreaterThanOrEqual(8);
 });

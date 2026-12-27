@@ -528,6 +528,16 @@ it("validates agent.queue outbound responses and update events via zod-aot", () 
       },
     },
     {
+      type: "agent.queue.reorder.response",
+      payload: {
+        requestId: "req-3b",
+        agentId: "agent-1",
+        reordered: true,
+        reason: null,
+        error: null,
+      },
+    },
+    {
       type: "agent.queue.update",
       payload: {
         subscriptionId: "sub-1",

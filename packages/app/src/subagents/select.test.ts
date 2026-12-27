@@ -345,6 +345,11 @@ describe("selectSubagentsForParent", () => {
 
   it("maps only row-rendered fields and does not expose onOpen", () => {
     const createdAt = new Date("2026-03-08T10:01:00.000Z");
+    const activity = {
+      delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+      plugins: { running: 0, needsInput: 0 },
+      stoppableCount: 1,
+    };
     setAgents([
       makeAgent({ id: "parent" }),
       makeAgent({
@@ -354,6 +359,16 @@ describe("selectSubagentsForParent", () => {
         title: "Review child",
         status: "running",
         backgroundWork: { count: 1 },
+        activity,
+        pendingPermissions: [
+          {
+            id: "perm-1",
+            provider: "claude",
+            name: "bash",
+            kind: "tool",
+            input: {},
+          },
+        ],
         requiresAttention: true,
         createdAt,
         model: "should-not-leak",
@@ -381,18 +396,22 @@ describe("selectSubagentsForParent", () => {
         subtitle: null,
         status: "running",
         backgroundWork: { count: 1 },
+        activity,
+        pendingPermissionCount: 1,
         turn: { phase: "idle", cancellationRequestId: null },
         requiresAttention: true,
         createdAt,
       },
     ]);
     expect(Object.keys(rows[0] ?? {}).sort()).toEqual([
+      "activity",
       "address",
       "backgroundWork",
       "createdAt",
       "description",
       "id",
       "kind",
+      "pendingPermissionCount",
       "provider",
       "requiresAttention",
       "status",

@@ -3,11 +3,13 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
 } from "../../agent-timeline-store-types.js";
-import type {
-  ProjectedTimelinePageOptions,
-  ProjectedTimelineRow,
-  TimelineRetirement,
-  TimelineSeqRange,
+import {
+  resolveAdaptiveWindowConfig,
+  type AdaptiveWindowConfig,
+  type ProjectedTimelinePageOptions,
+  type ProjectedTimelineRow,
+  type TimelineRetirement,
+  type TimelineSeqRange,
 } from "../../timeline-projection.js";
 import type { DaemonDatabase } from "../../../database/index.js";
 import { UnknownTimelineError, type TimelineScope } from "./backend.js";
@@ -16,6 +18,7 @@ import { fetchTimelinePageAsync, type TimelinePageSelectionResult } from "./fetc
 import {
   ACTIVE_ROW_FILTER,
   SHAPE_COLUMNS,
+  buildAdaptiveScanQuery,
   buildEmptyPageSelection,
   buildFastTailBatchQueries,
   buildRangePageBatchQueries,
@@ -29,7 +32,9 @@ import {
   groupTextChunkRows,
   planRowBatchDecode,
   resolveDecodeBatchOptions,
+  selectAdaptiveStartSeq,
   selectAfterEntriesAndDeferred,
+  type AdaptiveScanRow,
   type DecodeBatchOptions,
   type DecodedRowBatch,
   type RetirementRecord,
@@ -97,13 +102,9 @@ export async function hydrateRowsAsyncFromSqlite(
   const queries = buildSelectRowsByAnchorsQueries(scopeRecord.id, seqStarts, true);
   if (queries.length === 0) return [];
   const batches = await database.readBatchAsync<StoredRowRecord[]>(queries);
-  const decoded = await decodeRowBatchAsync(
-    database,
-    blobStore,
-    scopeRecord.id,
-    batches.flat(),
-    { mode: "full" },
-  );
+  const decoded = await decodeRowBatchAsync(database, blobStore, scopeRecord.id, batches.flat(), {
+    mode: "full",
+  });
   return decoded.rows.map((row) =>
     Object.assign(row, { item: limitAgentTimelineItemContent(row.item) }),
   );
@@ -181,7 +182,8 @@ class AsyncStoredPageSelection {
     input: ProjectedTimelinePageOptions,
   ): Promise<TimelinePageSelectionResult> {
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
-    if (!input.wholeTurns) {
+    const adaptive = resolveAdaptiveWindowConfig(input);
+    if (!input.wholeTurns && adaptive === null) {
       const [records, olderHits, rawRetirements] = await this.database.readBatchAsync<
         [StoredRowRecord, { hit: number }, RetirementRecord]
       >(buildFastTailBatchQueries(this.scopeId, limit, input.bounds.maxSeq));
@@ -191,8 +193,12 @@ class AsyncStoredPageSelection {
       });
     }
     const requested =
-      (limit > 0 ? await this.nthActiveFromEnd(limit) : undefined) ?? (await this.firstActive());
-    const start = await this.wholeTurnWindowStart(await this.spanStartAtOrBefore(requested));
+      adaptive !== null
+        ? ((await this.adaptiveActiveStartSeq(adaptive)) ?? (await this.firstActive()))
+        : ((limit > 0 ? await this.nthActiveFromEnd(limit) : undefined) ??
+          (await this.firstActive()));
+    const covered = await this.spanStartAtOrBefore(requested);
+    const start = input.wholeTurns ? await this.wholeTurnWindowStart(covered) : covered;
     return this.buildRangePage(start, undefined, start, input.bounds.maxSeq, false);
   }
 
@@ -309,19 +315,38 @@ class AsyncStoredPageSelection {
     ]);
     const lastInPage = lastInPageRows[0];
     if (endSeq < input.bounds.minSeq || !lastInPage) {
-      return { entries: [], startSeq: null, endSeq: null, hasOlder: false, hasNewer: true, retirements: [] };
+      return {
+        entries: [],
+        startSeq: null,
+        endSeq: null,
+        hasOlder: false,
+        hasNewer: true,
+        retirements: [],
+      };
     }
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
+    const adaptive = resolveAdaptiveWindowConfig(input);
     const requested =
-      (limit > 0 ? await this.nthActiveFromEnd(limit, endSeq) : undefined) ??
-      (await this.firstActive());
+      adaptive !== null
+        ? ((await this.adaptiveActiveStartSeq(adaptive, endSeq)) ?? (await this.firstActive()))
+        : ((limit > 0 ? await this.nthActiveFromEnd(limit, endSeq) : undefined) ??
+          (await this.firstActive()));
     const start = input.wholeTurns ? await this.wholeTurnWindowStart(requested) : requested;
     const after =
       input.wholeTurns && afterRows[0]
         ? await this.extendWholeTurnRight(lastInPage, endSeq)
         : afterRows[0];
-    const selectedEnd = input.wholeTurns ? (after ? after.seq_start - 1 : input.bounds.maxSeq) : endSeq;
-    return this.buildRangePage(start, after?.seq_start, start, selectedEnd, selectedEnd < input.bounds.maxSeq);
+    let selectedEnd = endSeq;
+    if (input.wholeTurns) {
+      selectedEnd = after ? after.seq_start - 1 : input.bounds.maxSeq;
+    }
+    return this.buildRangePage(
+      start,
+      after?.seq_start,
+      start,
+      selectedEnd,
+      selectedEnd < input.bounds.maxSeq,
+    );
   }
 
   private async buildRangePage(
@@ -368,7 +393,10 @@ class AsyncStoredPageSelection {
     };
   }
 
-  private async extendWholeTurnRight(lastInPage: RowShape, endSeq: number): Promise<RowShape | undefined> {
+  private async extendWholeTurnRight(
+    lastInPage: RowShape,
+    endSeq: number,
+  ): Promise<RowShape | undefined> {
     let previous = lastInPage;
     let cursor = endSeq;
     for (;;) {
@@ -428,12 +456,25 @@ class AsyncStoredPageSelection {
     return rows[0]!.seq_start;
   }
 
-  private async nthActiveFromEnd(n: number, atOrBefore = Number.MAX_SAFE_INTEGER): Promise<number | undefined> {
+  private async nthActiveFromEnd(
+    n: number,
+    atOrBefore = Number.MAX_SAFE_INTEGER,
+  ): Promise<number | undefined> {
     const rows = await this.database.readAsync<{ seq_start: number }>({
       sql: `SELECT seq_start FROM timeline_rows WHERE ${ACTIVE_ROW_FILTER} AND seq_start <= ? ORDER BY seq_start DESC LIMIT 1 OFFSET ?`,
       params: [this.scopeId, atOrBefore, n - 1],
     });
     return rows[0]?.seq_start;
+  }
+
+  private async adaptiveActiveStartSeq(
+    config: AdaptiveWindowConfig,
+    atOrBefore = Number.MAX_SAFE_INTEGER,
+  ): Promise<number | undefined> {
+    const scanned = await this.database.readAsync<AdaptiveScanRow>(
+      buildAdaptiveScanQuery(this.scopeId, config.scanCap, atOrBefore),
+    );
+    return selectAdaptiveStartSeq(scanned, config);
   }
 
   private async spanStartAtOrBefore(seqStart: number): Promise<number> {
@@ -444,7 +485,9 @@ class AsyncStoredPageSelection {
     return rows[0]!.seq_start;
   }
 
-  private async loadRetirementsBySeq(seqs: readonly number[]): Promise<Map<number, TimelineRetirement>> {
+  private async loadRetirementsBySeq(
+    seqs: readonly number[],
+  ): Promise<Map<number, TimelineRetirement>> {
     const result = new Map<number, TimelineRetirement>();
     const queries = buildSelectRetirementsBySeqQueries(this.scopeId, seqs);
     if (queries.length === 0) return result;
@@ -463,7 +506,9 @@ class AsyncStoredPageSelection {
     return this.coalesce(records.map((r) => ({ seq: r.seq, retireFromSeq: r.retire_from_seq })));
   }
 
-  private async coalesce(retirements: readonly TimelineRetirement[]): Promise<TimelineRetirement[]> {
+  private async coalesce(
+    retirements: readonly TimelineRetirement[],
+  ): Promise<TimelineRetirement[]> {
     if (retirements.length <= 1) return retirements.map((item) => ({ ...item }));
     const coalesced: TimelineRetirement[] = [];
     for (const retirement of retirements) {

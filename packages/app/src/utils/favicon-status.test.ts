@@ -95,6 +95,122 @@ describe("deriveFaviconStatus", () => {
     expect(deriveFaviconStatus(state, { showBackground: true })).toBe("attention");
     expect(createFaviconStatusSelector({ showBackground: true })(state)).toBe("attention");
   });
+
+  it("prioritizes needs_input and failed over running", () => {
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({ id: "a", status: "running" }),
+          agent({ id: "b", pendingPermissions: [{}] as Agent["pendingPermissions"] }),
+        ),
+      ),
+    ).toBe("attention");
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({ id: "a", status: "running" }),
+          agent({ id: "b", status: "error", requiresAttention: true, attentionReason: "error" }),
+        ),
+      ),
+    ).toBe("attention");
+  });
+
+  it("prioritizes running over finished attention", () => {
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({ id: "a", requiresAttention: true, attentionReason: "finished" }),
+          agent({ id: "b", status: "running" }),
+        ),
+      ),
+    ).toBe("running");
+  });
+
+  it("treats active backgroundWork as running and passive backgroundWork as none", () => {
+    expect(deriveFaviconStatus(stateWith(agent({ id: "a", backgroundWork: { count: 1 } })))).toBe(
+      "running",
+    );
+    expect(
+      deriveFaviconStatus(
+        stateWith(agent({ id: "a", backgroundWork: { count: 1, runningCount: 0 } })),
+      ),
+    ).toBe("none");
+  });
+
+  it("derives running and attention from delegated and plugin activity", () => {
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({
+            id: "a",
+            activity: {
+              delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+              plugins: { running: 0, needsInput: 0 },
+              stoppableCount: 1,
+            },
+          }),
+        ),
+      ),
+    ).toBe("running");
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({
+            id: "a",
+            activity: {
+              delegated: { running: 0, needsInput: 0, waitingCallbacks: 1 },
+              plugins: { running: 0, needsInput: 0 },
+              stoppableCount: 1,
+            },
+          }),
+        ),
+      ),
+    ).toBe("running");
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({
+            id: "a",
+            activity: {
+              delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+              plugins: { running: 1, needsInput: 0 },
+              stoppableCount: 1,
+            },
+          }),
+        ),
+      ),
+    ).toBe("running");
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({ id: "running-peer", status: "running" }),
+          agent({
+            id: "a",
+            activity: {
+              delegated: { running: 0, needsInput: 1, waitingCallbacks: 0 },
+              plugins: { running: 0, needsInput: 0 },
+              stoppableCount: 0,
+            },
+          }),
+        ),
+      ),
+    ).toBe("attention");
+    expect(
+      deriveFaviconStatus(
+        stateWith(
+          agent({ id: "running-peer", status: "running" }),
+          agent({
+            id: "a",
+            activity: {
+              delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+              plugins: { running: 0, needsInput: 1 },
+              stoppableCount: 0,
+            },
+          }),
+        ),
+      ),
+    ).toBe("attention");
+  });
 });
 
 describe("createFaviconStatusSelector", () => {

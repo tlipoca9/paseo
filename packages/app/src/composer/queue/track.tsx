@@ -1,24 +1,13 @@
-import { useCallback, useMemo, type ReactElement, type ReactNode } from "react";
+import { useCallback, useMemo, type ReactElement } from "react";
 import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
-import {
-  ArrowRightLeft,
-  ArrowUp,
-  Bot,
-  GitPullRequest,
-  Paperclip,
-  Pause,
-  Pencil,
-  X,
-} from "lucide-react-native";
+import { Pause } from "lucide-react-native";
 import type { PaseoAgentQueueItem } from "@getpaseo/client";
 import { useAgentQueue } from "@/agent-queue";
 import { Button } from "@/components/ui/button";
 import { mutedIconColorMapping } from "@/components/ui/icon-button-chrome";
-import { paneContentToolbarIconSize, ToolbarButton } from "@/components/ui/pane-content-toolbar";
-import { ScrollView } from "@/components/ui/scroll-view";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import type { SendBehavior } from "@/composer/input/state";
 import { COMPOSER_PADDING_HORIZONTAL } from "@/composer/input/toolbar-rails";
@@ -27,24 +16,15 @@ import { ICON_SIZE } from "@/styles/theme";
 import {
   cancelQueuedMessage,
   editQueuedMessage,
+  reorderQueuedMessages,
   sendQueuedMessageNow,
   type RestoredQueuedMessage,
 } from "./actions";
-import { presentQueue, type QueueRowView } from "./view";
+import { QueueLineIcon } from "./queue-row";
+import { QueueTrackList } from "./track-list";
+import { presentQueue } from "./view";
 
-const ThemedArrowRightLeft = withUnistyles(ArrowRightLeft);
-const ThemedArrowUp = withUnistyles(ArrowUp);
-const ThemedBot = withUnistyles(Bot);
-const ThemedGitPullRequest = withUnistyles(GitPullRequest);
-const ThemedPaperclip = withUnistyles(Paperclip);
 const ThemedPause = withUnistyles(Pause);
-const ThemedPencil = withUnistyles(Pencil);
-const ThemedX = withUnistyles(X);
-
-/** A few rows and the top of the next, so a longer queue reads as scrollable. */
-const QUEUE_MAX_HEIGHT = 240;
-/** Keep ~2 rows readable on phones without crowding the conversation or composer. */
-const QUEUE_MAX_HEIGHT_COMPACT = 140;
 
 interface ComposerQueueTrackProps {
   serverId: string;
@@ -104,6 +84,12 @@ export function ComposerQueueTrack({
     },
     [model, sendBehavior, onError],
   );
+  const handleReorder = useCallback(
+    (orderedIds: readonly string[]) => {
+      reorderQueuedMessages({ model, orderedIds, alreadySending: onAlreadySending }).catch(onError);
+    },
+    [model, onAlreadySending, onError],
+  );
 
   const failedToLoad = queue.status === "error";
   if (view.rows.length === 0 && !failedToLoad) return null;
@@ -120,35 +106,23 @@ export function ComposerQueueTrack({
       ) : null}
       {view.notice ? (
         <View style={styles.status}>
-          <LineIcon>
+          <QueueLineIcon>
             <ThemedPause size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
-          </LineIcon>
+          </QueueLineIcon>
           <Text style={styles.muted}>{view.notice}</Text>
         </View>
       ) : null}
-      {/* The frame sizes the list: a style on this ScrollView is dropped on web. */}
-      <View style={[styles.rowsFrame, isCompact && styles.rowsFrameCompact]}>
-        <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled>
-          <View style={styles.rows} role="list" aria-label={t("composer.queue.title")}>
-            {view.rows.map((row) => (
-              <QueueRow
-                key={row.id}
-                row={row}
-                onEdit={handleEdit}
-                onCancel={handleCancel}
-                onSendNow={handleSendNow}
-              />
-            ))}
-          </View>
-        </ScrollView>
-      </View>
+      <QueueTrackList
+        rows={view.rows}
+        showDragHandles={view.showDragHandles}
+        isCompact={isCompact}
+        onEdit={handleEdit}
+        onCancel={handleCancel}
+        onSendNow={handleSendNow}
+        onReorder={handleReorder}
+      />
     </View>
   );
-}
-
-/** An icon beside text that truncates keeps its size; the text gives up the width. */
-function LineIcon({ children }: { children: ReactNode }): ReactElement {
-  return <View style={styles.lineIcon}>{children}</View>;
 }
 
 function selectSenderTitles(items: readonly PaseoAgentQueueItem[], hostId: string) {
@@ -163,100 +137,6 @@ function selectSenderTitles(items: readonly PaseoAgentQueueItem[], hostId: strin
     }
     return titles;
   };
-}
-
-function QueueRow({
-  row,
-  onEdit,
-  onCancel,
-  onSendNow,
-}: {
-  row: QueueRowView;
-  onEdit: (messageId: string) => void;
-  onCancel: (messageId: string) => void;
-  onSendNow: (messageId: string) => void;
-}): ReactElement {
-  const { t } = useTranslation();
-  const isCompact = useIsCompactFormFactor();
-  const iconSize = paneContentToolbarIconSize(isCompact);
-  const handleEdit = useCallback(() => onEdit(row.id), [onEdit, row.id]);
-  const handleCancel = useCallback(() => onCancel(row.id), [onCancel, row.id]);
-  const handleSendNow = useCallback(() => onSendNow(row.id), [onSendNow, row.id]);
-
-  return (
-    <View style={styles.row} role="listitem">
-      <View style={styles.body}>
-        {row.label ? (
-          <View style={styles.meta}>
-            <LineIcon>
-              {row.icon === "change_request" ? (
-                <ThemedGitPullRequest size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
-              ) : (
-                <ThemedBot size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
-              )}
-            </LineIcon>
-            <Text style={styles.metaText} numberOfLines={1}>
-              {row.label}
-            </Text>
-          </View>
-        ) : null}
-        {row.preview ? (
-          <Text style={styles.preview} numberOfLines={2} ellipsizeMode="tail">
-            {row.preview}
-          </Text>
-        ) : null}
-        {row.attachmentLabel ? (
-          <View style={styles.meta}>
-            <LineIcon>
-              <ThemedPaperclip size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
-            </LineIcon>
-            <Text style={styles.metaText}>{row.attachmentLabel}</Text>
-          </View>
-        ) : null}
-        {row.switchLabel ? (
-          <View style={styles.meta}>
-            <LineIcon>
-              <ThemedArrowRightLeft size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
-            </LineIcon>
-            <Text style={styles.metaText} numberOfLines={1}>
-              {row.switchLabel}
-            </Text>
-          </View>
-        ) : null}
-      </View>
-      <View style={styles.actions}>
-        {row.canEdit ? (
-          <ToolbarButton
-            label={t("composer.queue.edit")}
-            tooltipSide="top"
-            compact={isCompact}
-            disabled={row.disabled}
-            onPress={handleEdit}
-          >
-            <ThemedPencil size={iconSize} uniProps={mutedIconColorMapping} />
-          </ToolbarButton>
-        ) : null}
-        <ToolbarButton
-          label={t("composer.queue.sendNow")}
-          tooltipSide="top"
-          compact={isCompact}
-          disabled={row.disabled}
-          onPress={handleSendNow}
-        >
-          <ThemedArrowUp size={iconSize} uniProps={mutedIconColorMapping} />
-        </ToolbarButton>
-        <ToolbarButton
-          label={t("composer.queue.cancel")}
-          tooltipSide="top"
-          compact={isCompact}
-          disabled={row.disabled}
-          onPress={handleCancel}
-        >
-          <ThemedX size={iconSize} uniProps={mutedIconColorMapping} />
-        </ToolbarButton>
-      </View>
-    </View>
-  );
 }
 
 const styles = StyleSheet.create((theme) => ({
@@ -280,55 +160,5 @@ const styles = StyleSheet.create((theme) => ({
   muted: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
-  },
-  rowsFrame: {
-    flexShrink: 1,
-    minHeight: 0,
-    maxHeight: QUEUE_MAX_HEIGHT,
-  },
-  rowsFrameCompact: {
-    maxHeight: QUEUE_MAX_HEIGHT_COMPACT,
-  },
-  rows: {
-    gap: theme.spacing[2],
-  },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[2],
-    paddingLeft: COMPOSER_PADDING_HORIZONTAL,
-    paddingRight: theme.spacing[2],
-    paddingVertical: theme.spacing[2],
-    backgroundColor: theme.colors.surface1,
-    borderRadius: theme.borderRadius.lg,
-    borderWidth: theme.borderWidth[1],
-    borderColor: theme.colors.border,
-  },
-  body: {
-    flex: 1,
-    minWidth: 0,
-    gap: theme.spacing[1],
-  },
-  meta: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
-  },
-  lineIcon: {
-    flexShrink: 0,
-  },
-  metaText: {
-    flexShrink: 1,
-    color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
-  },
-  preview: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
-  },
-  actions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
   },
 }));

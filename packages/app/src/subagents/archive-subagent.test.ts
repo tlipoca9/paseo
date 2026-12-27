@@ -239,3 +239,90 @@ it("warns that archiving an idle subagent stops its passive background work", as
     message: "Archiving Check relay will stop its background work and remove it from the track.",
   });
 });
+
+it("warns before archiving an idle intermediate subagent with running grandchildren", async () => {
+  const env = createFakeEnv({
+    initialSubagents: [
+      {
+        id: "child",
+        snapshot: {
+          title: "Coordinate wave",
+          status: "idle",
+          activity: {
+            delegated: { running: 2, needsInput: 0, waitingCallbacks: 2 },
+            plugins: { running: 0, needsInput: 0 },
+            stoppableCount: 2,
+          },
+        },
+      },
+    ],
+  });
+  await requestArchiveSubagent({ serverId: "server-1", subagentId: "child" }, env.deps);
+  expect(env.recordedConfirmInputs[0]).toEqual({
+    title: "Archive running subagent?",
+    message:
+      "Coordinate wave still has active work (2 subagents running). Archiving it will stop this work and remove it from the track.",
+    confirmLabel: "Archive",
+    cancelLabel: "Cancel",
+    destructive: true,
+  });
+});
+
+it("warns before archiving an idle subagent with grandchild needs_input, own pending permissions, or active plugin work", async () => {
+  const env = createFakeEnv({
+    initialSubagents: [
+      {
+        id: "child-perm",
+        snapshot: {
+          title: "Deploy step",
+          status: "idle",
+          pendingPermissionCount: 1,
+        },
+      },
+      {
+        id: "child-grandchild-input",
+        snapshot: {
+          title: "Review wave",
+          status: "idle",
+          activity: {
+            delegated: { running: 0, needsInput: 1, waitingCallbacks: 0 },
+            plugins: { running: 0, needsInput: 1 },
+            stoppableCount: 0,
+          },
+        },
+      },
+      {
+        id: "child-plugin",
+        snapshot: {
+          title: "Build runner",
+          status: "idle",
+          activity: {
+            delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+            plugins: { running: 1, needsInput: 0 },
+            stoppableCount: 1,
+          },
+        },
+      },
+    ],
+  });
+
+  await requestArchiveSubagent({ serverId: "server-1", subagentId: "child-perm" }, env.deps);
+  await requestArchiveSubagent(
+    { serverId: "server-1", subagentId: "child-grandchild-input" },
+    env.deps,
+  );
+  await requestArchiveSubagent({ serverId: "server-1", subagentId: "child-plugin" }, env.deps);
+
+  expect(env.recordedConfirmInputs[0]).toMatchObject({
+    title: "Archive active subagent?",
+    message: expect.stringContaining("Waiting for permission"),
+  });
+  expect(env.recordedConfirmInputs[1]).toMatchObject({
+    title: "Archive active subagent?",
+    message: expect.stringContaining("1 subagent needs input · 1 background task needs input"),
+  });
+  expect(env.recordedConfirmInputs[2]).toMatchObject({
+    title: "Archive running subagent?",
+    message: expect.stringContaining("1 background task running"),
+  });
+});

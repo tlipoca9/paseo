@@ -1,6 +1,10 @@
 import type { TFunction } from "i18next";
 import type { ComposerTrackPillSegment } from "@/composer/tracks";
 import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
+import {
+  hasActivityNeedsInput,
+  type AgentActivitySummary,
+} from "@getpaseo/protocol/agent-activity";
 import { isAgentRunning } from "@getpaseo/protocol/agent-state-bucket";
 import type { AgentBackgroundWorkSummary } from "@getpaseo/protocol/messages";
 import type { AgentLifecycleStatus } from "@getpaseo/protocol/agent-lifecycle";
@@ -24,9 +28,16 @@ function presentationStatus(row: SubagentRow) {
 export function deriveSubagentStatusBucket(
   status: AgentLifecycleStatus,
   backgroundWork?: AgentBackgroundWorkSummary | null,
+  options?: {
+    pendingPermissionCount?: number;
+    activity?: AgentActivitySummary | null;
+  },
 ): SidebarStateBucket {
+  if ((options?.pendingPermissionCount ?? 0) > 0 || hasActivityNeedsInput(options?.activity)) {
+    return "needs_input";
+  }
   if (status === "error") return "failed";
-  if (isAgentRunning({ status, backgroundWork })) return "running";
+  if (isAgentRunning({ status, backgroundWork, activity: options?.activity })) return "running";
   return "done";
 }
 
@@ -57,6 +68,12 @@ export function buildSubagentRowPresentationData(row: SubagentRow): SubagentRowP
     statusBucket: deriveSubagentStatusBucket(
       status,
       row.kind === "paseo" ? row.backgroundWork : undefined,
+      row.kind === "paseo"
+        ? {
+            pendingPermissionCount: row.pendingPermissionCount,
+            activity: row.activity,
+          }
+        : undefined,
     ),
   };
 }
@@ -88,9 +105,10 @@ export interface SubagentPillPresentation {
  * "1 failed" over a child that is still working says the fan-out has stopped. Every state present
  * gets its own mark and its own count, in the order the sidebar's status groups list them.
  *
- * It stays one line because subagent rows only ever reach three states — see
- * `buildSubagentRowPresentationData`, which reports no attention of its own — so the pill is two
- * segments at worst, and falls back to naming what it opens once nothing is happening.
+ * It stays compact because subagent rows reach at most four states (needs_input, failed, running,
+ * done) — see `buildSubagentRowPresentationData`, which reports no attention of its own — so the
+ * pill is three active segments at worst, and falls back to naming what it opens once nothing is
+ * happening.
  */
 export function buildSubagentPillPresentation(
   t: TFunction,

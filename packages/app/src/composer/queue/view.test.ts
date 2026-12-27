@@ -18,7 +18,12 @@ function item(id: string, patch: Partial<PaseoAgentQueueItem> = {}): PaseoAgentQ
 
 function present(
   items: PaseoAgentQueueItem[],
-  options: { held?: boolean; busy?: string[]; titles?: Record<string, string> } = {},
+  options: {
+    held?: boolean;
+    busy?: string[];
+    titles?: Record<string, string>;
+    canReorder?: boolean;
+  } = {},
 ) {
   return presentQueue(
     {
@@ -26,6 +31,7 @@ function present(
       held: options.held ?? false,
       items,
       busy: new Set(options.busy),
+      canReorder: options.canReorder ?? true,
     },
     {
       t: i18n.t,
@@ -57,15 +63,18 @@ describe("presentQueue", () => {
     expect(queue.rows).toEqual([
       {
         id: "a",
+        state: "queued",
         icon: null,
         label: null,
         preview: "line one\nline two",
         attachmentLabel: "1 attachment",
         switchLabel: null,
         canEdit: true,
+        canReorder: false,
         disabled: false,
       },
     ]);
+    expect(queue.showDragHandles).toBe(false);
   });
 
   it("says which provider a queued message switches the chat to", () => {
@@ -152,5 +161,49 @@ describe("presentQueue", () => {
     );
     expect(present([item("a")]).notice).toBeNull();
     expect(present([], { held: true }).notice).toBeNull();
+  });
+
+  it("shows drag handles only for contiguous queued segments with at least two movable rows", () => {
+    // Single row -> no handles.
+    expect(present([item("a")]).showDragHandles).toBe(false);
+
+    // Host lacks reorder capability -> no handles.
+    const unsupported = present([item("a"), item("b", { seq: 2 })], { canReorder: false });
+    expect(unsupported.showDragHandles).toBe(false);
+    expect(unsupported.rows.map((row) => row.canReorder)).toEqual([false, false]);
+
+    // Leading dispatching + 1 queued -> only 1 movable row, no handles.
+    const oneBehindDispatching = present([
+      item("d", { seq: 1, state: "dispatching" }),
+      item("a", { seq: 2 }),
+    ]);
+    expect(oneBehindDispatching.showDragHandles).toBe(false);
+
+    // Interleaved mid-queue dispatching splits [a] and [b, c]: only [b, c] are movable.
+    const segmented = present([
+      item("a", { seq: 1 }),
+      item("d", { seq: 2, state: "dispatching" }),
+      item("b", { seq: 3 }),
+      item("c", { seq: 4 }),
+    ]);
+    expect(segmented.showDragHandles).toBe(true);
+    expect(segmented.rows.map((row) => [row.id, row.state, row.canReorder])).toEqual([
+      ["a", "queued", false],
+      ["d", "dispatching", false],
+      ["b", "queued", true],
+      ["c", "queued", true],
+    ]);
+
+    // Busy queued row at the tail stays non-movable without blocking earlier movable siblings.
+    const withBusyTail = present(
+      [item("a", { seq: 1 }), item("b", { seq: 2 }), item("c", { seq: 3 })],
+      { busy: ["c"] },
+    );
+    expect(withBusyTail.showDragHandles).toBe(true);
+    expect(withBusyTail.rows.map((row) => [row.id, row.canReorder, row.disabled])).toEqual([
+      ["a", true, false],
+      ["b", true, false],
+      ["c", false, true],
+    ]);
   });
 });

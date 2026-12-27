@@ -119,6 +119,10 @@ import {
   type CodexAppServerTraceContext,
 } from "./codex/app-server-transport.js";
 import { codexAppServerStartup } from "./codex/app-server-startup.js";
+import {
+  CodexControlClientLease,
+  isRetryableCodexTransportError,
+} from "./codex/control-client-lease.js";
 import { type CodexUserMessageTurnIndex, revertCodexConversation } from "./codex/rewind.js";
 import {
   type CodexHistoryRow,
@@ -8367,12 +8371,22 @@ export class CodexAppServerAgentClient implements AgentClient {
   };
   private goalsEnabledPromise: Promise<boolean> | null = null;
   private autoReviewEnabledPromise: Promise<boolean> | null = null;
+  private readonly controlClientLease: CodexControlClientLease;
 
   constructor(
     private readonly logger: Logger,
     private readonly runtimeSettings?: ProviderRuntimeSettings,
     private readonly deps: CodexAppServerAgentDeps = {},
-  ) {}
+  ) {
+    this.controlClientLease = new CodexControlClientLease({
+      startClient: ({ signal }) => this.startAppServer({ signal }),
+      logger: this.logger,
+    });
+  }
+
+  async shutdown(): Promise<void> {
+    await this.controlClientLease.shutdown();
+  }
 
   private async readInstalledCodex(signal: AbortSignal): Promise<InstalledCodex> {
     const installed = await this.resolveInstalledCommand();
@@ -8945,9 +8959,7 @@ export class CodexAppServerAgentClient implements AgentClient {
     const threadId = handle.nativeHandle ?? handle.sessionId;
     if (!threadId) return;
 
-    const client = await this.startAppServer();
-
-    try {
+    await this.controlClientLease.withClient(async (client) => {
       if (state === "archive") {
         await client.request("thread/archive", { threadId });
         return;
@@ -8958,13 +8970,12 @@ export class CodexAppServerAgentClient implements AgentClient {
         if (!isCodexAlreadyUnarchivedError(error, threadId)) throw error;
         try {
           await client.request("thread/read", { threadId });
-        } catch {
+        } catch (readError) {
+          if (isRetryableCodexTransportError(readError)) throw readError;
           throw error;
         }
       }
-    } finally {
-      await client.dispose();
-    }
+    });
   }
 
   async isAvailable(): Promise<boolean> {

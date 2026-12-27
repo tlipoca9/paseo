@@ -57,6 +57,11 @@ export type WithdrawStoreResult =
   | { status: "not_found" }
   | { status: "already_dispatching" };
 
+export type ReorderStoreResult =
+  | { status: "reordered"; items: PersistedQueuedMessage[]; changed: boolean }
+  | { status: "not_found" }
+  | { status: "already_dispatching" };
+
 /**
  * Durable persistence boundary for per-recipient queued messages.
  * Implementations serialize mutations per recipient and own sequence assignment,
@@ -81,6 +86,7 @@ export interface AgentMessageQueueStore {
     urgency: QueuedMessageUrgency,
   ): Promise<PromoteStoreResult>;
   withdraw(recipientId: string, id: string): Promise<WithdrawStoreResult>;
+  reorder(recipientId: string, orderedIds: readonly string[]): Promise<ReorderStoreResult>;
   remove(recipientId: string, ids: readonly string[]): Promise<void>;
   clearRecipient(recipientId: string): Promise<PersistedQueuedMessage[]>;
 }

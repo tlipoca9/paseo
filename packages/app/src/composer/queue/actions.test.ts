@@ -2,7 +2,12 @@ import type { PaseoAgentQueueItem } from "@getpaseo/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAgentQueueModel } from "@/agent-queue/model";
 import { startAgentQueueDaemon, type AgentQueueDaemon } from "@/test/agent-queue-daemon";
-import { cancelQueuedMessage, editQueuedMessage, sendQueuedMessageNow } from "./actions";
+import {
+  cancelQueuedMessage,
+  editQueuedMessage,
+  reorderQueuedMessages,
+  sendQueuedMessageNow,
+} from "./actions";
 
 const upload = {
   type: "uploaded_file" as const,
@@ -140,5 +145,42 @@ describe("sendQueuedMessageNow", () => {
     await sendQueuedMessageNow({ model: queue.model, messageId: "a", sendBehavior });
 
     expect(queue.promoted()).toEqual([expected]);
+  });
+});
+
+describe("reorderQueuedMessages", () => {
+  it("reorders items and reports when an item is already sending", async () => {
+    const daemon = await startAgentQueueDaemon();
+    daemons.push(daemon);
+    await daemon.publish("agent", {
+      held: false,
+      items: [queued, { ...queued, id: "b", seq: 2, text: "second" }],
+    });
+    const model = createAgentQueueModel({ serverId: "host", agentId: "agent", host: daemon.host });
+    model.subscribe(() => {});
+    await daemon.settle();
+
+    let alreadySending = 0;
+    await reorderQueuedMessages({
+      model,
+      orderedIds: ["b", "a"],
+      alreadySending: () => {
+        alreadySending += 1;
+      },
+    });
+    await daemon.settle();
+    expect(alreadySending).toBe(0);
+    expect(model.getSnapshot().items.map((item) => item.id)).toEqual(["b", "a"]);
+
+    daemon.refuseReorders("already_dispatching");
+    await reorderQueuedMessages({
+      model,
+      orderedIds: ["a", "b"],
+      alreadySending: () => {
+        alreadySending += 1;
+      },
+    });
+    expect(alreadySending).toBe(1);
+    expect(model.getSnapshot().items.map((item) => item.id)).toEqual(["b", "a"]);
   });
 });

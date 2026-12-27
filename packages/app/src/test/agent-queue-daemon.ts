@@ -3,6 +3,7 @@ import {
   type PaseoAgentQueueItem,
   type PaseoAgentQueueState,
 } from "@getpaseo/client";
+import { planQueueReorder } from "@getpaseo/protocol/agent-queue-reorder";
 import {
   connectDaemonClient,
   createMemoryCollectionBackend,
@@ -38,12 +39,13 @@ type Respond = Parameters<SyncTestRoute<undefined>["handle"]>[0]["respond"];
 interface CommandRequest {
   requestId: string;
   agentId: string;
-  messageId: string;
+  messageId?: string;
+  orderedIds?: string[];
 }
 
 /** Answers one command type, optionally waiting on a gate so tests can observe in-flight state. */
 function commandRoute(
-  type: "withdraw" | "promote",
+  type: "withdraw" | "promote" | "reorder",
   answer: (request: CommandRequest) => Promise<object> | object,
 ): SyncTestRoute<undefined> {
   return {
@@ -53,7 +55,13 @@ function commandRoute(
       const { requestId, agentId, messageId } = command;
       respond({
         type: `agent.queue.${type}.response`,
-        payload: { requestId, agentId, messageId, error: null, ...(await answer(command)) },
+        payload: {
+          requestId,
+          agentId,
+          ...(messageId !== undefined ? { messageId } : {}),
+          error: null,
+          ...(await answer(command)),
+        },
       } as unknown as Parameters<Respond>[0]);
     },
   };
@@ -70,6 +78,8 @@ export async function startAgentQueueDaemon(options: { features?: Record<string,
   let syncFailure: string | null = null;
   let withdrawRefusal: "not_found" | "already_dispatching" | null = null;
   let promoteRefusal: "not_found" | "already_dispatching" | null = null;
+  let reorderRefusal: "not_found" | "already_dispatching" | null = null;
+  let reorderRefusalOnce: "not_found" | "already_dispatching" | null = null;
   let commandGate: Promise<void> | null = null;
   let releaseCommandGate: (() => void) | null = null;
 
@@ -89,7 +99,7 @@ export async function startAgentQueueDaemon(options: { features?: Record<string,
     },
   });
   const host = createSyncTestHost({
-    features: options.features ?? { agentMessageQueue: true },
+    features: options.features ?? { agentMessageQueue: true, agentMessageQueueReorder: true },
     routes: [
       syncRoute({
         resource: AgentQueueCollection,
@@ -135,10 +145,31 @@ export async function startAgentQueueDaemon(options: { features?: Record<string,
         }
         return { promoted: reason === null, reason };
       }),
+      commandRoute("reorder", async ({ agentId, orderedIds = [] }) => {
+        await waitCommandGate();
+        const current = queues.get(agentId);
+        const once = reorderRefusalOnce;
+        reorderRefusalOnce = null;
+        const forced = once ?? reorderRefusal;
+        if (forced) return { reordered: false, reason: forced };
+        const plan = planQueueReorder(current?.items ?? [], orderedIds);
+        if (plan.status !== "reordered") {
+          return { reordered: false, reason: plan.status };
+        }
+        if (current && plan.changed) {
+          queues.set(agentId, { ...current, items: plan.items });
+          void backend.notifyChanged({ agentId });
+        }
+        return { reordered: true, reason: null };
+      }),
     ],
   });
   const client = await connectDaemonClient(host, undefined);
-  const commandTypes = new Set(["agent.queue.withdraw.request", "agent.queue.promote.request"]);
+  const commandTypes = new Set([
+    "agent.queue.withdraw.request",
+    "agent.queue.promote.request",
+    "agent.queue.reorder.request",
+  ]);
   const received = () => host.connections.flatMap((connection) => connection.received);
 
   return {
@@ -179,6 +210,12 @@ export async function startAgentQueueDaemon(options: { features?: Record<string,
     },
     refusePromotions(reason: "not_found" | "already_dispatching") {
       promoteRefusal = reason;
+    },
+    refuseReorders(reason: "not_found" | "already_dispatching" | null) {
+      reorderRefusal = reason;
+    },
+    refuseNextReorder(reason: "not_found" | "already_dispatching") {
+      reorderRefusalOnce = reason;
     },
     /** Holds command replies until `releaseCommands()` is called, to inspect optimistic UI. */
     holdCommands() {

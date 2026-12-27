@@ -96,6 +96,8 @@ interface PluginRuntimePort {
   resetPluginCircuitBreaker?(pluginId: string): boolean;
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void;
+  bindActivityRegistry?(registry: Parameters<PluginRuntime["bindActivityRegistry"]>[0]): void;
+  stopPluginActivity?: PluginRuntime["stopPluginActivity"];
 }
 
 interface PluginServiceDependencies {
@@ -328,6 +330,22 @@ export class PluginService {
 
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void {
     this.runtime.bindPaseoSessionHost(sessionHost);
+  }
+
+  bindActivityRegistry(registry: Parameters<PluginRuntime["bindActivityRegistry"]>[0]): void {
+    this.runtime.bindActivityRegistry?.(registry);
+  }
+
+  stopPluginActivity(
+    pluginId: string,
+    agentId: string,
+    itemId?: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<void> {
+    if (!this.runtime.stopPluginActivity) {
+      return Promise.reject(new Error("Plugin runtime cannot stop plugin activities"));
+    }
+    return this.runtime.stopPluginActivity(pluginId, agentId, itemId, options);
   }
 
   getProviderRegistrations(): readonly ProviderRegistration[] {

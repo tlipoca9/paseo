@@ -235,6 +235,11 @@ export interface AgentMessageDelivery {
     messageId: string,
     urgency: QueuedMessageUrgency,
   ): Promise<"promoted" | "not_found" | "already_dispatching">;
+  /** Reorder queued items within contiguous segments anchored by dispatching items. */
+  reorder(
+    recipientId: string,
+    orderedIds: readonly string[],
+  ): Promise<"reordered" | "not_found" | "already_dispatching">;
   /** Drop the recipient's queue because the recipient is archived or deleted. */
   clearRecipient(recipientId: string): Promise<void>;
   /** Remove matching messages that the queue still owns before dispatcher handoff. */
@@ -258,6 +263,8 @@ export interface AgentMessageDelivery {
    * Pass `{ includeNotifications: false }` to exclude finish notices (`agent-notification`).
    */
   hasPending(recipientId: string, options?: { includeNotifications?: boolean }): boolean;
+  /** True while the recipient's queue is held (e.g. after Stop or a dispatch failure). */
+  isHeld(recipientId: string): boolean;
   /** Stop admission and wait for the dispatches in flight. The rest of the queue stays saved. */
   close(): Promise<void>;
   /** Completion waits include admitted messages, but return at permission checkpoints and holds. */
@@ -330,7 +337,7 @@ interface DispatchBoundary {
 }
 
 function travelsAlone(entry: DispatchBoundary): boolean {
-  return Boolean(entry.providerSwitch) || (!entry.source && isCommand(entry.prompt));
+  return Boolean(entry.providerSwitch) || !entry.source;
 }
 
 function hasConflictingSessionMode(input: {
@@ -343,7 +350,7 @@ function hasConflictingSessionMode(input: {
 }
 
 /**
- * Provider switches, explicitly conflicting session modes and non-agent commands require
+ * Provider switches, human messages, and explicitly conflicting session modes require
  * separate, ordered dispatches.
  */
 function dispatchGroups<Entry>(input: {
@@ -908,21 +915,30 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     ahead: Admitted[],
     stopped: () => boolean,
   ): Promise<void> {
-    await Promise.allSettled(ahead.map((message) => message.saved));
+    const aheadSet = new Set(ahead);
+    // Cover the live prefix through the last surviving member of `aheadSet` so items reordered
+    // ahead of a lined-up step never get skipped while tail arrivals stay untouched.
+    const currentAhead = (): Admitted[] => {
+      const last = inbox.messages.findLastIndex((message) => aheadSet.has(message));
+      return last < 0 ? [] : inbox.messages.slice(0, last + 1);
+    };
+    await Promise.allSettled(currentAhead().map((message) => message.saved));
     if (stopped()) return;
-    const urgent = ahead.filter(isUrgent);
+    const urgent = currentAhead().filter(isUrgent);
     if (urgent.length) {
       // A command the provider runs beside the turn replaces nothing, so it takes nothing along.
       await offerOutOfBand(recipientId, beforeSwitch(urgent), stopped);
-      if (await release(recipientId, ahead, stopped)) return;
+      if (stopped()) return;
+      if (await release(recipientId, currentAhead(), stopped)) return;
     }
     const waiting = (): boolean => inbox.phase === "waiting" && !inbox.restoring;
     if (!waiting()) return;
     const running = (): boolean => waiting() && isRunning(recipientId);
-    if (running()) await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running);
+    if (running())
+      await offerOutOfBand(recipientId, beforeSwitch(currentAhead()), stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
     if (waiting() && !isRunning(recipientId))
-      await deliver(recipientId, modeGroups(ahead.filter(isQueued))[0] ?? [], stopped, {
+      await deliver(recipientId, modeGroups(currentAhead().filter(isQueued))[0] ?? [], stopped, {
         idleOnly: true,
       });
   }
@@ -1468,6 +1484,30 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       lineUp(recipientId, inbox);
       return "promoted";
     },
+    async reorder(recipientId, orderedIds) {
+      if (closed) throw new Error("Agent message delivery is closed");
+      const result = await store.reorder(recipientId, orderedIds);
+      if (result.status !== "reordered") return result.status;
+      const inbox = inboxes.get(recipientId);
+      if (inbox && result.changed) {
+        const byId = new Map(inbox.messages.map((message) => [message.id, message]));
+        const reordered: Admitted[] = [];
+        const placed = new Set<string>();
+        for (const record of result.items) {
+          const message = byId.get(record.id);
+          if (!message) continue;
+          reordered.push(message);
+          placed.add(record.id);
+        }
+        // Preserve any concurrently admitted items not yet persisted in store at the tail.
+        for (const message of inbox.messages) {
+          if (!placed.has(message.id)) reordered.push(message);
+        }
+        inbox.messages = reordered;
+      }
+      if (result.changed) changed(recipientId);
+      return "reordered";
+    },
     async clearRecipient(recipientId) {
       // A copy: withdrawing takes the message out of the inbox.
       for (const message of inboxes.get(recipientId)?.messages.slice() ?? [])
@@ -1509,6 +1549,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       }
       return true;
     },
+    isHeld,
     async waitForDispatch(recipientId, signal) {
       signal.throwIfAborted();
       const waiting = Array.from(inboxes.get(recipientId)?.messages ?? [], (message) =>

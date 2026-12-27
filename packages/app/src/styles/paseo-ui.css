@@ -63,6 +63,8 @@
 }
 
 .paseo-seg {
+  width: fit-content;
+  max-width: 100%;
   gap: 2px;
   padding-inline: 2px;
   background-color: var(--paseo-surface-0);
@@ -93,14 +95,21 @@
 
 @media (hover: hover) {
   :is(
-    .paseo-btn,
     .paseo-icon-btn,
     .paseo-seg > :where(button),
     .paseo-disclosure,
-    .paseo-input
+    .paseo-input,
+    .paseo-btn:where([data-variant="ghost"])
   ):hover {
     color: var(--paseo-fg);
     background-color: var(--paseo-surface-hover);
+  }
+  .paseo-btn:where(
+      :not([data-variant="ghost"], [data-variant="primary"], [data-variant="destructive"])
+    ):hover {
+    color: var(--paseo-fg);
+    background-color: var(--paseo-surface-3);
+    border-color: var(--paseo-border-strong);
   }
 }
 
@@ -248,6 +257,82 @@
   }
 }
 
+/* Composer queue tactile drag-to-reorder affordance and elevation. */
+.paseo-queue-row[data-movable="true"] {
+  cursor: grab;
+  border-radius: var(--paseo-radius-control);
+}
+
+.paseo-queue-row[data-dragging="true"] {
+  cursor: grabbing;
+  will-change: transform;
+  box-shadow: var(--paseo-shadow-lg);
+}
+
+.paseo-queue-grip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  background-color: transparent;
+  border: 0;
+  border-radius: var(--paseo-radius-sm);
+  color: var(--paseo-fg-muted);
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  transition-property: color, background-color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+
+.paseo-queue-grip--compact {
+  width: 32px;
+}
+
+@media (hover: hover) {
+  .paseo-queue-row[data-movable="true"]:hover .paseo-queue-grip,
+  .paseo-queue-grip:hover {
+    color: var(--paseo-fg);
+  }
+  .paseo-queue-grip:hover {
+    background-color: var(--paseo-surface-hover);
+  }
+}
+
+.paseo-queue-grip:focus-visible {
+  color: var(--paseo-fg);
+  background-color: var(--paseo-surface-hover);
+  outline: 2px solid var(--paseo-ring);
+  outline-offset: 1px;
+}
+
+.paseo-queue-grip[aria-pressed="true"] {
+  color: var(--paseo-fg);
+  background-color: var(--paseo-surface-selected);
+  cursor: grabbing;
+}
+
+html[data-paseo-queue-dragging="true"],
+html[data-paseo-queue-dragging="true"] * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+/* List items render leading prose as an inline <span> (margin-bottom: 0), so nested
+   blocks (code fences, quotes, tables, rules) after prose inside <li> need top breathing room. */
+.enrm-text li > span > :is(div, pre, blockquote, table, hr):not(:first-child) {
+  margin-top: var(--paseo-spacing-2) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :is(
     .paseo-btn,
@@ -255,7 +340,8 @@
     .paseo-seg,
     .paseo-seg > :where(button),
     .paseo-input,
-    .paseo-disclosure
+    .paseo-disclosure,
+    .paseo-queue-grip
   ) {
     transition: none;
   }

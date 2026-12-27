@@ -1,4 +1,5 @@
 import type { Command } from "commander";
+import { hasActiveActivity, hasActivityNeedsInput } from "@getpaseo/protocol/agent-activity";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { connectToDaemon } from "../../utils/client.js";
 import { fetchAllAgents } from "../../utils/agent-directory.js";
@@ -29,7 +30,7 @@ export function addLsOptions(cmd: Command): Command {
 /** Agent list item for structured output and table display. */
 export interface AgentListItem extends Pick<
   AgentSnapshotPayload,
-  "createdAt" | "updatedAt" | "lastUserMessageAt" | "archivedAt" | "backgroundWork"
+  "createdAt" | "updatedAt" | "lastUserMessageAt" | "archivedAt" | "backgroundWork" | "activity"
 > {
   id: string;
   shortId: string;
@@ -56,6 +57,54 @@ function relativeTime(date: Date | string): string {
   return `${Math.floor(seconds / 86400)} days ago`;
 }
 
+const STATUS_COLUMN_WIDTH = 16;
+
+/**
+ * Format compact effective status for table output without mutating literal `item.status`.
+ * Priority: needsInput > delegated > plugins.
+ */
+export function formatAgentStatus(item: Pick<AgentListItem, "status" | "activity">): string {
+  if (!hasActiveActivity(item.activity)) {
+    return item.status;
+  }
+
+  const activity = item.activity!;
+  if (hasActivityNeedsInput(activity)) {
+    const needsInputCount = activity.delegated.needsInput + activity.plugins.needsInput;
+    if (needsInputCount > 1) {
+      const detailed = `${item.status} (!${needsInputCount} perm)`;
+      if (detailed.length <= STATUS_COLUMN_WIDTH) {
+        return detailed;
+      }
+    }
+    return `${item.status} (!perm)`;
+  }
+
+  if (item.status === "running") {
+    return item.status;
+  }
+
+  const delegatedCount = Math.max(activity.delegated.running, activity.delegated.waitingCallbacks);
+  if (delegatedCount > 0) {
+    return `${item.status} (+${delegatedCount} sub)`;
+  }
+
+  if (activity.plugins.running > 0) {
+    return `${item.status} (+${activity.plugins.running} task)`;
+  }
+
+  return item.status;
+}
+
+function getAgentStatusColor(item: Pick<AgentListItem, "status" | "activity">): string | undefined {
+  if (hasActivityNeedsInput(item.activity)) return "magenta";
+  if (item.status === "running") return "green";
+  if (item.status === "error") return "red";
+  if (hasActiveActivity(item.activity)) return "cyan";
+  if (item.status === "idle") return "yellow";
+  return undefined;
+}
+
 /** Schema for agent ls output */
 export const agentLsSchema: OutputSchema<AgentListItem> = {
   idField: "shortId",
@@ -66,14 +115,9 @@ export const agentLsSchema: OutputSchema<AgentListItem> = {
     { header: "THINKING", field: "thinking", width: 12 },
     {
       header: "STATUS",
-      field: "status",
-      width: 10,
-      color: (value) => {
-        if (value === "running") return "green";
-        if (value === "idle") return "yellow";
-        if (value === "error") return "red";
-        return undefined;
-      },
+      field: (item) => formatAgentStatus(item),
+      width: STATUS_COLUMN_WIDTH,
+      color: (_value, item) => getAgentStatusColor(item),
     },
     { header: "CWD", field: "cwd", width: 30 },
     { header: "CREATED", field: "created", width: 15 },
@@ -106,6 +150,7 @@ function toListItem(agent: AgentSnapshotPayload): AgentListItem {
     lastUserMessageAt: agent.lastUserMessageAt,
     archivedAt: agent.archivedAt,
     backgroundWork: agent.backgroundWork,
+    ...(agent.activity !== undefined ? { activity: agent.activity } : {}),
     background: agent.background === true,
     labels: agent.labels,
     workspaceId: agent.workspaceId ?? null,

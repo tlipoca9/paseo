@@ -173,10 +173,8 @@ function parseMarkedMessages(text: string): AgentMessage[] | null {
     if (!message) return null;
     messages.unshift(message);
     rest = rest.slice(0, bodyStart);
-    // Providers replay the joined text blocks of a batch with one or two newlines between them.
-    const previous = rest.replace(/\n+$/, "");
-    if (previous === rest && rest) return null;
-    rest = previous;
+    // Providers replay joined text blocks of a batch with 0, 1, or 2 newlines between them.
+    rest = rest.replace(/\n+$/, "");
   }
   return messages.length ? messages : null;
 }
@@ -300,7 +298,13 @@ export function projectAgentMessages(item: AgentTimelineItem): AgentTimelineItem
   if (item.type !== "user_message") return [item];
   const messages = parseAgentMessages(item.text);
   if (!messages) return [item];
-  return messages.map((message) => projectAgentMessage(item, message));
+  // Outer images belong unambiguously to the item only when it projects to a single message.
+  // A multi-message batch cannot attribute outer images to individual split messages safely.
+  const baseItem =
+    messages.length > 1 && item.images !== undefined
+      ? (({ images: _dropped, ...rest }) => rest)(item)
+      : item;
+  return messages.map((message) => projectAgentMessage(baseItem, message));
 }
 
 const AGENT_MESSAGE_CALL = "paseo-agent-message:";

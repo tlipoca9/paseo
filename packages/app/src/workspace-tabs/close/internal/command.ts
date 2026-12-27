@@ -2,6 +2,11 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import { createStore } from "zustand/vanilla";
+import {
+  formatBulkCloseActiveWarning,
+  resolveCloseAgentConfirmation,
+  type CloseGuardAgentInput,
+} from "@/agent-activity/close-guard";
 import { getDesktopHost } from "@/desktop/host";
 import { removeResidentBrowserWebview } from "@/desktop/browser/resident-webviews";
 import { useBrowserStore } from "@/desktop/browser/store";
@@ -16,7 +21,7 @@ import {
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { hasUnsavedDraft, useDraftStore } from "@/stores/draft-store";
-import { useSessionStore } from "@/stores/session-store";
+import { useSessionStore, type Agent } from "@/stores/session-store";
 import {
   canDismissPaneInLayout,
   collectAllTabs,
@@ -81,8 +86,20 @@ const BULK_CLOSE_LABELS: BulkCloseConfirmationLabels = {
   agents: (counts) => i18n.t("workspace.tabs.confirmations.bulk.agents", counts),
 };
 
-function getAgent(serverId: string, agentId: string) {
-  return useSessionStore.getState().sessions[serverId]?.agents?.get(agentId) ?? null;
+function getAgent(serverId: string, agentId: string): Agent | null {
+  const session = useSessionStore.getState().sessions[serverId];
+  return session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId) ?? null;
+}
+
+function toCloseGuardInput(agent: Agent | null): CloseGuardAgentInput | null {
+  if (!agent) return null;
+  return {
+    status: agent.status,
+    isTurnActive: agent.turn.phase === "open",
+    backgroundWork: agent.backgroundWork,
+    pendingPermissionCount: agent.pendingPermissions.length,
+    activity: agent.activity,
+  };
 }
 
 function getLayoutTabs(workspaceKey: string): WorkspaceTabDescriptor[] {
@@ -253,14 +270,12 @@ export function createWorkspaceTabClose(ports: WorkspaceTabClosePorts) {
     const agent = getAgent(serverId, agentId);
     let closePolicy = resolveCloseAgentTabPolicy(agent);
 
-    if (agent?.status === "running" && closePolicy.kind === "archive-on-close") {
-      const confirmed = await ports.confirm({
-        title: i18n.t("workspace.tabs.confirmations.archiveRunningAgentTitle"),
-        message: i18n.t("workspace.tabs.confirmations.archiveRunningAgentMessage"),
-        confirmLabel: i18n.t("workspace.tabs.confirmations.archive"),
-        cancelLabel: i18n.t("workspace.tabs.confirmations.cancel"),
-        destructive: true,
-      });
+    const confirmInput =
+      closePolicy.kind === "archive-on-close"
+        ? resolveCloseAgentConfirmation(toCloseGuardInput(agent))
+        : null;
+    if (confirmInput) {
+      const confirmed = await ports.confirm(confirmInput);
       if (!confirmed) {
         return false;
       }
@@ -363,13 +378,20 @@ export function createWorkspaceTabClose(ports: WorkspaceTabClosePorts) {
         isDraftModified(serverId, tab.target) ||
         getWorkspacePanelAttributes(workspaceKey, tab.tabId).modified,
     ).length;
-    const message = buildBulkCloseConfirmationMessage(groups, BULK_CLOSE_LABELS);
+    const activeAgentsWarning = formatBulkCloseActiveWarning(
+      groups.archiveAgentTabs.map(({ agentId }) => toCloseGuardInput(getAgent(serverId, agentId))),
+    );
+    const unsavedWarning =
+      modifiedCount > 0
+        ? i18n.t("workspace.tabs.confirmations.bulkUnsaved", { count: modifiedCount })
+        : null;
+    const message = buildBulkCloseConfirmationMessage(groups, BULK_CLOSE_LABELS, {
+      activeAgentsWarning,
+      unsavedWarning,
+    });
     const confirmed = await ports.confirm({
       title: i18n.t(titleKey),
-      message:
-        modifiedCount > 0
-          ? `${message}\n\n${i18n.t("workspace.tabs.confirmations.bulkUnsaved", { count: modifiedCount })}`
-          : message,
+      message,
       confirmLabel: i18n.t("workspace.tabs.confirmations.close"),
       cancelLabel: i18n.t("workspace.tabs.confirmations.cancel"),
       destructive: true,

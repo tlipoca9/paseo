@@ -154,7 +154,7 @@ import { useWorkspaceExplorerControls } from "@/screens/workspace/workspace-expl
 import { WorkspaceActivityToggle } from "@/screens/workspace/workspace-activity-toggle";
 import { BottomActivitySheet } from "@/screens/workspace/bottom-activity-sheet";
 import { useVisibleWorkspaceDiffStat } from "@/composer/workspace-diff-stat";
-import { useWorkspacePluginActivity } from "@/plugins/activity-indicators";
+import { useWorkspaceActivityDrawerTone } from "@/screens/workspace/workspace-activity-tone";
 import {
   CLOSED_BOTTOM_DRAWER_STATE,
   TERMINAL_DRAWER_TAB_ID,
@@ -1077,6 +1077,23 @@ function DesktopCenterColumnChrome({
   );
 }
 
+function deriveWorkspaceScreenFlags(input: {
+  isFocusModeEnabled: boolean;
+  isMobile: boolean;
+  workspaceDescriptor: WorkspaceDescriptor | null | undefined;
+  isRouteFocused: boolean;
+  isImportSheetVisible: boolean;
+}) {
+  const workspaceDirectory = input.workspaceDescriptor?.workspaceDirectory || null;
+  return {
+    desktopFocusModeEnabled: input.isFocusModeEnabled && !input.isMobile,
+    workspaceDirectory,
+    isMissingWorkspaceDirectory: Boolean(input.workspaceDescriptor) && !workspaceDirectory,
+    importSheetVisible: input.isRouteFocused && input.isImportSheetVisible,
+    markdownWorkspaceRoot: workspaceDirectory ?? undefined,
+  };
+}
+
 function WorkspaceScreenContent({
   serverId,
   workspaceId,
@@ -1091,7 +1108,6 @@ function WorkspaceScreenContent({
   const canRenderDesktopPaneSplits = supportsDesktopPaneSplits();
   const layoutMode = useWorkspaceLayoutStore((state) => state.layoutMode);
   const isFocusModeEnabled = usePanelStore((state) => state.desktop.focusModeEnabled);
-  const desktopFocusModeEnabled = isFocusModeEnabled && !isMobile;
   const toggleFocusMode = usePanelStore((state) => state.toggleFocusMode);
 
   const normalizedServerId = useMemo(() => trimNonEmpty(decodeSegment(serverId)) ?? "", [serverId]);
@@ -1126,9 +1142,15 @@ function WorkspaceScreenContent({
   const supportsProvidersSnapshot = useSessionStore(
     (state) => state.sessions[normalizedServerId]?.serverInfo?.features?.providersSnapshot === true,
   );
-  const workspaceDirectory = workspaceDescriptor?.workspaceDirectory || null;
-  const isMissingWorkspaceDirectory = Boolean(workspaceDescriptor) && !workspaceDirectory;
   const [isImportSheetVisible, setIsImportSheetVisible] = useState(false);
+  const screenFlags = deriveWorkspaceScreenFlags({
+    isFocusModeEnabled,
+    isMobile,
+    workspaceDescriptor,
+    isRouteFocused,
+    isImportSheetVisible,
+  });
+  const { desktopFocusModeEnabled, workspaceDirectory, isMissingWorkspaceDirectory } = screenFlags;
   const canOpenImportSheet = [client, isConnected, workspaceDirectory].every(Boolean);
   const openImportSheet = useCallback(() => {
     setIsImportSheetVisible(true);
@@ -3116,26 +3138,14 @@ function WorkspaceScreenContent({
     const fallbackAgentTab = uiTabs.find((tab) => tab.target.kind === "agent");
     return fallbackAgentTab?.target.kind === "agent" ? fallbackAgentTab.target.agentId : null;
   }, [activeTabDescriptor, uiTabs]);
-  const drawerBackgroundWorkCount = useSessionStore((state) => {
-    if (!drawerAgentId) return 0;
-    const session = state.sessions[normalizedServerId];
-    const agent = session?.agents.get(drawerAgentId) ?? session?.agentDetails.get(drawerAgentId);
-    return agent?.backgroundWork?.count ?? 0;
-  });
-  const workspacePluginActivity = useWorkspacePluginActivity(
-    normalizedServerId,
-    normalizedWorkspaceId,
-    drawerAgentId,
-  );
   const isBottomDrawerOpen = useBottomDrawerStore((state) =>
     persistenceKey ? (state.byWorkspace[persistenceKey] ?? CLOSED_BOTTOM_DRAWER_STATE).open : false,
   );
-  const activityDrawerTone =
-    workspacePluginActivity.tone !== "idle"
-      ? workspacePluginActivity.tone
-      : drawerBackgroundWorkCount > 0
-        ? "running"
-        : "idle";
+  const activityDrawerTone = useWorkspaceActivityDrawerTone({
+    serverId: normalizedServerId,
+    workspaceId: normalizedWorkspaceId,
+    drawerAgentId,
+  });
   const handleToggleActivityButton = useCallback(() => {
     if (!persistenceKey || isMobile) return;
     useBottomDrawerStore.getState().toggle(persistenceKey);
@@ -3798,7 +3808,7 @@ function WorkspaceScreenContent({
           <FloatingPanelPortalHost name={workspaceFloatingPanelPortalHostName} />
         </WorkspacePanelSurface>
         <ImportSessionSheet
-          visible={isRouteFocused && isImportSheetVisible}
+          visible={screenFlags.importSheetVisible}
           client={client}
           serverId={normalizedServerId}
           cwd={workspaceDirectory}
@@ -3829,7 +3839,7 @@ function WorkspaceScreenContent({
         client={client}
         serverId={normalizedServerId}
         workspaceId={normalizedWorkspaceId}
-        workspaceRoot={workspaceDirectory ?? undefined}
+        workspaceRoot={screenFlags.markdownWorkspaceRoot}
         onOpenWorkspaceFile={openMarkdownPath}
         onOpenBrowserUrl={handleOpenUrlInBrowserTab}
         toast={toast}
@@ -4043,6 +4053,7 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     minHeight: 0,
     flexDirection: "column",
+    backgroundColor: theme.colors.surface0,
   },
   tab: {
     paddingHorizontal: theme.spacing[3],

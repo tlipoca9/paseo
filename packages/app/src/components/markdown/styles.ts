@@ -46,7 +46,9 @@ export function createMarkdownStyles(
         markerColor: theme.colors.foregroundMuted,
         gapWidth: 7,
         itemSpacing: 4,
-        marginLeft: 20,
+        // On web, outside list markers ("1. ", "10. ") occupy ~1.8–2em in monospace UI fonts;
+        // scale paddingInlineStart with fontSize so markers never clip inside overflow:auto boxes.
+        marginLeft: isWeb ? Math.max(24, Math.ceil(fontSize * 1.9)) : 20,
       },
       blockquote: {
         ...paragraph,

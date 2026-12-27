@@ -21,7 +21,13 @@ import { loadAgentHistory } from "./agent/agent-loading.js";
 import { createToolHosts } from "./agent/host-operations/index.js";
 import { HOST_ROUTE_OPCODE } from "@getpaseo/protocol/binary-frames/index";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
-import { BINARY_STREAM_ENCODING_V1, PROTOCOL_BUILD_HASH, createBinaryStreamDispatcher } from "./binary-stream-encoding.js";
+import {
+  BINARY_STREAM_ENCODING_V1,
+  PROTOCOL_BUILD_HASH,
+  createBinaryStreamDispatcher,
+} from "./binary-stream-encoding.js";
+import { inferMobileHello } from "./mobile/identity.js";
+import { MobileTransportController } from "./mobile/mobile-outbound-scheduler.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
 import {
   buildConnectedClientsSnapshot,
@@ -718,6 +724,10 @@ export class VoiceAssistantWebSocketServer {
   private readonly socketViaSessionIds = new WeakMap<WebSocketLike, string>();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
   private readonly binaryStream = createBinaryStreamDispatcher();
+  private readonly mobileTransport = new MobileTransportController<WebSocketLike>({
+    ensureCapacity: (ws, bytes) => this.ensureOutboundCapacity(ws, bytes),
+    sendFrame: (ws, frame, bytes, wait) => this.sendSocketFrame(ws, frame, bytes, wait),
+  });
   private readonly externalSessionsByKey: Map<string, ReconnectableSessionConnection> = new Map();
   private readonly pluginSocketIds = new WeakMap<WebSocketLike, string>();
   private readonly pluginSocketCleanup = new WeakMap<WebSocketLike, () => void>();
@@ -727,6 +737,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly agentManager: AgentManager;
   private readonly agentStorage: AgentStorage;
   private readonly finishSubscriptions: SessionOptions["finishSubscriptions"];
+  private readonly activityCoordinator: SessionOptions["activityCoordinator"];
+  private readonly stopCoordinator: SessionOptions["stopCoordinator"];
   private readonly sessionRecallIndex?: SessionRecallIndex;
   private readonly messageReceipts: MessageReceipts;
   readonly agentMessages: AgentMessageDelivery;
@@ -873,6 +885,8 @@ export class VoiceAssistantWebSocketServer {
     agentMessageQueueStore?: AgentMessageQueueStore,
     finishSubscriptions?: SessionOptions["finishSubscriptions"],
     sessionRecallIndex?: SessionRecallIndex,
+    activityCoordinator?: SessionOptions["activityCoordinator"],
+    stopCoordinator?: SessionOptions["stopCoordinator"],
   ) {
     this.logger = logger.child({ module: "websocket-server" });
     this.workspaceSetupRuntime = workspaceSetupRuntime;
@@ -895,6 +909,8 @@ export class VoiceAssistantWebSocketServer {
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
     this.finishSubscriptions = finishSubscriptions;
+    this.activityCoordinator = activityCoordinator;
+    this.stopCoordinator = stopCoordinator;
     this.sessionRecallIndex = sessionRecallIndex;
     this.agentMessages = createAgentMessageDelivery({
       store: resolveAgentMessageQueueStore(agentMessageQueueStore),
@@ -1536,9 +1552,8 @@ export class VoiceAssistantWebSocketServer {
     const prepared = this.prepareJsonDelivery(sockets, message, reportRejection);
     if (!prepared) return;
     for (const { ws, payload, bytes } of prepared) {
-      this.sendFrameToClient(ws, payload, bytes, () => {
-        this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
-      });
+      const record = () => this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+      this.sendFrameToClient(ws, payload, bytes, record, message);
     }
   }
 
@@ -1578,11 +1593,13 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     connection: SessionConnection,
     hello: WSHelloMessage,
+    isMobile: boolean,
   ): void {
     this.binaryStream.setSocketEncoding(ws, hello.capabilities);
     // The peer learns our support from this ordinary response before receiving chunks.
     this.sendToClient(ws, this.createServerInfoMessage(connection));
     this.chunkedSocket(ws).enabled = hello.capabilities?.[CLIENT_CAPS.binaryChunkingV1] === true;
+    this.mobileTransport.bind(ws, isMobile);
   }
 
   private readonly chunkedSockets = new WeakMap<WebSocketLike, ChunkedTransport>();
@@ -1621,7 +1638,8 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private socketBufferedAmount(ws: WebSocketLike): number | null {
-    const queued = this.chunkedSockets.get(ws)?.queuedByteLength ?? 0;
+    const mobileQueued = this.mobileTransport.queuedByteLength(ws);
+    const queued = (this.chunkedSockets.get(ws)?.queuedByteLength ?? 0) + mobileQueued;
     if (typeof ws.bufferedAmount === "number") return ws.bufferedAmount + queued;
     return queued > 0 ? queued : null;
   }
@@ -1648,7 +1666,7 @@ export class VoiceAssistantWebSocketServer {
     const prepared = this.prepareJsonDelivery([ws], message, true)?.[0];
     if (!prepared) throw new Error("Source message delivery unavailable");
     try {
-      await this.sendSocketFrame(ws, prepared.payload, prepared.bytes, true);
+      await this.mobileTransport.send(ws, prepared.payload, prepared.bytes, true, message);
       this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");
@@ -1675,7 +1693,7 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
     try {
-      await this.sendSocketFrame(ws, frame, frame.byteLength, true);
+      await this.mobileTransport.send(ws, frame, frame.byteLength, true);
       this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");
@@ -1688,11 +1706,11 @@ export class VoiceAssistantWebSocketServer {
     frame: string | Uint8Array,
     frameBytes: number,
     recordSent: () => void,
+    message?: WSOutboundMessage,
   ): void {
     try {
-      void this.sendSocketFrame(ws, frame, frameBytes).then(recordSent, (err) => {
-        this.logger.warn({ err }, "ws_send_failed");
-      });
+      const send = this.mobileTransport.send(ws, frame, frameBytes, false, message);
+      void send.then(recordSent, (err) => this.logger.warn({ err }, "ws_send_failed"));
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");
     }
@@ -1726,6 +1744,7 @@ export class VoiceAssistantWebSocketServer {
   private closePhysicalSocket(params: ClosePhysicalSocketParams): void {
     const { ws, logMessage, logFields } = params;
     this.applicationSocketLease.release(ws);
+    this.mobileTransport.detach(ws, logFields?.err);
     if (ws.readyState !== 1) {
       return;
     }
@@ -1828,26 +1847,6 @@ export class VoiceAssistantWebSocketServer {
       "Client connected; awaiting hello",
     );
     if (initialHello) await this.handleHelloSafely({ ws, message: initialHello, pending });
-  }
-
-  private inferMobileClient(params: {
-    capabilities?: Record<string, unknown> | null;
-    origin?: string;
-    userAgent?: string;
-    transport?: string;
-  }): boolean {
-    if (params.capabilities && "browser_host" in params.capabilities) return false;
-    if (params.origin === "paseo://app") return false;
-    const ua = params.userAgent ?? "";
-    if (/\bElectron\b/i.test(ua)) return false;
-    if (/\b(iPhone|iPad|Android|CFNetwork|okhttp)\b/i.test(ua)) return true;
-    if (
-      params.transport === "relay" &&
-      !/\b(Macintosh|Windows NT|X11|Chrome\/|Firefox\/|Safari\/)\b/i.test(ua)
-    ) {
-      return true;
-    }
-    return false;
   }
 
   private createSessionConnection(params: {
@@ -1984,7 +1983,10 @@ export class VoiceAssistantWebSocketServer {
       connectedHosts: this.connectedHosts,
       tunnelManager: this.tunnelManager ?? undefined,
       getSourceLocalEndpoint: (source) => this.socketLocalEndpoints.get(source),
-      getConnectedHostBufferedAmount: (source) => source instanceof VirtualHostSocket ? 0 : (options.getTransportBufferedAmount?.(source) ?? null),
+      getConnectedHostBufferedAmount: (source) =>
+        source instanceof VirtualHostSocket
+          ? 0
+          : (options.getTransportBufferedAmount?.(source) ?? null),
       sourceId: options.sourceId,
       browserToolsBroker: this.browserToolsBroker,
       clientId: options.clientId,
@@ -2023,6 +2025,8 @@ export class VoiceAssistantWebSocketServer {
       agentMessages: this.agentMessages,
       agentQueue: this.agentQueue,
       finishSubscriptions: this.finishSubscriptions,
+      activityCoordinator: this.activityCoordinator,
+      stopCoordinator: this.stopCoordinator,
       sessionRecallIndex: this.sessionRecallIndex,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
@@ -2240,6 +2244,7 @@ export class VoiceAssistantWebSocketServer {
 
     const connectionLogger = pending.connectionLogger.child({ clientId });
     this.incrementRuntimeCounter("helloNew");
+    const isMobile = inferMobileHello(message, pending.identity);
     const connection = this.createSessionConnection({
       ws,
       clientId,
@@ -2247,12 +2252,7 @@ export class VoiceAssistantWebSocketServer {
       clientInfo: message.clientInfo ?? null,
       servesHostLink: message.hostLink === true,
       appVersion: message.appVersion ?? null,
-      inferredMobile: this.inferMobileClient({
-        capabilities: message.capabilities ?? null,
-        origin: pending.identity.origin,
-        userAgent: pending.identity.userAgent,
-        transport: pending.identity.transport,
-      }),
+      inferredMobile: isMobile,
       clientCapabilities: message.capabilities ?? null,
       connectionLogger,
       lifecycle: pluginId ? { kind: "ephemeral-plugin", pluginId } : { kind: "reconnectable" },
@@ -2267,7 +2267,7 @@ export class VoiceAssistantWebSocketServer {
       this.externalSessionsByKey.set(sessionKey, connection);
     }
     pending.identity.sessionId = connection.session.getSessionId();
-    this.sendHelloResponse(ws, connection, message);
+    this.sendHelloResponse(ws, connection, message, isMobile);
     this.connectedClientsNotifier.notify();
     connection.connectionLogger.info(
       {
@@ -2428,17 +2428,8 @@ export class VoiceAssistantWebSocketServer {
     // COMPAT(selectiveAgentTimeline): added in v0.1.106. Every capable resumed
     // hello resets membership before server_info so stale retained-session
     // state cannot leak. Remove after 2027-01-12.
-    existing.session.updateClientCapabilities(
-      newClientCapabilities,
-      ws,
-      newAppVersion,
-      this.inferMobileClient({
-        capabilities: newClientCapabilities,
-        origin: pending.identity.origin,
-        userAgent: pending.identity.userAgent,
-        transport: pending.identity.transport,
-      }),
-    );
+    const isMobile = inferMobileHello(message, pending.identity);
+    existing.session.updateClientCapabilities(newClientCapabilities, ws, newAppVersion, isMobile);
     if (
       JSON.stringify(existing.clientCapabilities ?? null) !==
       JSON.stringify(newClientCapabilities ?? null)
@@ -2448,7 +2439,7 @@ export class VoiceAssistantWebSocketServer {
     existing.sockets.add(ws);
     this.sessions.set(ws, existing);
     pending.identity.sessionId = existing.session.getSessionId();
-    this.sendHelloResponse(ws, existing, message);
+    this.sendHelloResponse(ws, existing, message, isMobile);
     this.connectedClientsNotifier.notify();
     pending.connectionLogger.info(
       {
@@ -2624,7 +2615,6 @@ export class VoiceAssistantWebSocketServer {
         providerSwitching: true,
         // COMPAT(agentTimelinePromptIndex): added in v0.2.X, drop the gate when floor >= v0.2.X.
         agentTimelinePromptIndex: true,
-        agentExtensions: true,
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: true,
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
@@ -2651,6 +2641,10 @@ export class VoiceAssistantWebSocketServer {
         fileByteWrites: true,
         // COMPAT(providerUsageList): added in v0.1.98, drop the gate when daemon floor >= v0.1.98.
         providerUsageList: true,
+        // COMPAT(agentActivity): added after v0.19.2; remove gate once daemon floor includes agentActivity.
+        agentActivity: true,
+        // COMPAT(agentActivityStop): added after v0.19.2; remove gate once daemon floor includes agentActivityStop.
+        agentActivityStop: Boolean(this.stopCoordinator),
         // COMPAT(agentDetach): added in v0.1.98, remove gate after 2026-12-19 once daemon floor >= v0.1.98.
         agentDetach: true,
         // COMPAT(agentThinkingUpdate): added in v0.2.4, remove gate after 2027-01-28.
@@ -2725,6 +2719,7 @@ export class VoiceAssistantWebSocketServer {
         nonAgentMessageQueue: true,
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: true,
+        agentMessageQueueReorder: true,
         // COMPAT(stableProjectIdentity): added in v0.1.109, remove gate after 2027-01-15.
         stableProjectIdentity: true,
         // COMPAT(workspaceScriptManagement): added in v0.1.105, remove gate after 2027-01-10.
@@ -3003,6 +2998,7 @@ export class VoiceAssistantWebSocketServer {
     this.hostLinks.delete(ws);
 
     this.applicationSocketLease.release(ws);
+    this.mobileTransport.detach(ws, details.error);
     const identity = this.socketIdentities.get(ws);
     const identityFields = identity ? toConnectionLogFields(identity) : {};
     const pending = this.clearPendingConnection(ws);
@@ -3314,6 +3310,7 @@ export class VoiceAssistantWebSocketServer {
     // binary frames (including pipelined frames on EncryptedRelaySocket) bypass
     // WebSocketServer and ChunkedTransport completely.
     this.handedOffTunnelSockets.add(ws);
+    this.mobileTransport.detach(ws, "Socket handed off to tunnel");
     this.chunkedSockets.delete(ws);
     this.networkTunnel.attachTunnelSocket(ws, {
       principalId: redeemed.principalId,

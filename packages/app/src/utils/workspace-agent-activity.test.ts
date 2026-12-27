@@ -15,6 +15,8 @@ function agent(input: {
   archivedAt?: string | null;
   parentAgentId?: string | null;
   background?: boolean;
+  backgroundWork?: Agent["backgroundWork"];
+  activity?: Agent["activity"];
 }): Agent {
   return {
     serverId: "host-a",
@@ -63,6 +65,8 @@ function agent(input: {
     archivedAt: input.archivedAt ? new Date(input.archivedAt) : null,
     parentAgentId: input.parentAgentId ?? null,
     background: input.background ?? false,
+    backgroundWork: input.backgroundWork,
+    activity: input.activity,
     labels: {},
   };
 }
@@ -404,5 +408,110 @@ describe("workspace agent activity index", () => {
       status: "needs_input",
       enteredAt: new Date("2026-06-01T10:05:00.000Z"),
     });
+  });
+
+  it("prioritizes higher-urgency root agents over newer lower-urgency root agents", () => {
+    const index = buildWorkspaceAgentActivityIndex(
+      new Map([
+        [
+          "earlier-needs-input",
+          agent({
+            id: "earlier-needs-input",
+            workspaceId: "workspace-a",
+            updatedAt: "2026-06-01T10:00:00.000Z",
+            pendingPermissionCount: 1,
+          }),
+        ],
+        [
+          "newer-done",
+          agent({
+            id: "newer-done",
+            workspaceId: "workspace-a",
+            updatedAt: "2026-06-01T10:05:00.000Z",
+          }),
+        ],
+        [
+          "earlier-running",
+          agent({
+            id: "earlier-running",
+            workspaceId: "workspace-b",
+            status: "running",
+            updatedAt: "2026-06-01T10:00:00.000Z",
+          }),
+        ],
+        [
+          "newer-attention",
+          agent({
+            id: "newer-attention",
+            workspaceId: "workspace-b",
+            updatedAt: "2026-06-01T10:05:00.000Z",
+            attentionTimestamp: "2026-06-01T10:05:00.000Z",
+            requiresAttention: true,
+            attentionReason: "finished",
+          }),
+        ],
+      ]),
+    );
+
+    expect(index.get("workspace-a")).toEqual({
+      agentId: "earlier-needs-input",
+      status: "needs_input",
+      enteredAt: new Date("2026-06-01T10:00:00.000Z"),
+    });
+    expect(index.get("workspace-b")).toEqual({
+      agentId: "earlier-running",
+      status: "running",
+      enteredAt: new Date("2026-06-01T10:00:00.000Z"),
+    });
+  });
+
+  it("derives workspace status from root agent delegated and plugin activity", () => {
+    const index = buildWorkspaceAgentActivityIndex(
+      new Map([
+        [
+          "delegated-running",
+          agent({
+            id: "delegated-running",
+            workspaceId: "workspace-a",
+            updatedAt: "2026-06-01T10:00:00.000Z",
+            activity: {
+              delegated: { running: 1, needsInput: 0, waitingCallbacks: 0 },
+              plugins: { running: 0, needsInput: 0 },
+              stoppableCount: 1,
+            },
+          }),
+        ],
+        [
+          "delegated-needs-input",
+          agent({
+            id: "delegated-needs-input",
+            workspaceId: "workspace-b",
+            updatedAt: "2026-06-01T10:00:00.000Z",
+            activity: {
+              delegated: { running: 0, needsInput: 1, waitingCallbacks: 0 },
+              plugins: { running: 0, needsInput: 0 },
+              stoppableCount: 0,
+            },
+          }),
+        ],
+        [
+          "plugin-running",
+          agent({
+            id: "plugin-running",
+            workspaceId: "workspace-c",
+            updatedAt: "2026-06-01T10:00:00.000Z",
+            activity: {
+              delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+              plugins: { running: 1, needsInput: 0 },
+              stoppableCount: 1,
+            },
+          }),
+        ],
+      ]),
+    );
+
+    expect(index.get("workspace-a")?.status).toBe("running");
+    expect(index.get("workspace-b")?.status).toBe("needs_input");
+    expect(index.get("workspace-c")?.status).toBe("running");
   });
 });

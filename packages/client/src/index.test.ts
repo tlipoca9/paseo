@@ -2236,7 +2236,11 @@ test("agent handle switchProvider forwards allowSameProvider and optional text",
   await client.close();
 });
 
-const AGENT_QUEUE_FEATURES = { ownedSubscriptions: true, agentMessageQueue: true };
+const AGENT_QUEUE_FEATURES = {
+  ownedSubscriptions: true,
+  agentMessageQueue: true,
+  agentMessageQueueReorder: true,
+};
 const QUEUED_ITEM = {
   id: "msg-1",
   seq: 1,
@@ -2327,6 +2331,27 @@ test("agent handles list, withdraw, and promote queue items", async () => {
     }),
   );
   await expect(promoted).resolves.toEqual({ promoted: false, reason: "already_dispatching" });
+
+  const reordered = queue.reorder(["msg-2", "msg-1"]);
+  const reorderReq = parseSentSessionMessage(ws.sent.at(-1));
+  expect(reorderReq).toMatchObject({
+    type: "agent.queue.reorder.request",
+    agentId: "agent-a",
+    orderedIds: ["msg-2", "msg-1"],
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.queue.reorder.response",
+      payload: {
+        requestId: reorderReq.requestId,
+        agentId: "agent-a",
+        reordered: true,
+        reason: null,
+        error: null,
+      },
+    }),
+  );
+  await expect(reordered).resolves.toEqual({ reordered: true });
   await client.close();
 });
 
@@ -2587,5 +2612,76 @@ test("agents.finishSubscriptions asks for a host update when the daemon lacks ag
 
   await expect(client.agents.finishSubscriptions.list()).rejects.toThrow("Update the host");
   expect(() => client.agents.finishSubscriptions.subscribe(() => {})).toThrow("Update the host");
+  await client.close();
+});
+
+test("agent handle stopActivity defaults to scope all and forwards scoped options", async () => {
+  const { client, ws } = await connectClient({
+    agentActivity: true,
+    agentActivityStop: true,
+  });
+
+  const stopDefault = client.agents.ref("agent-a").stopActivity();
+  const req1 = parseSentSessionMessage(ws.sent.at(-1));
+  expect(req1).toEqual({
+    type: "agent.activity.stop.request",
+    requestId: expect.any(String),
+    agentId: "agent-a",
+    scope: "all",
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.activity.stop.response",
+      payload: {
+        requestId: req1.requestId,
+        agentId: "agent-a",
+        stoppedCount: 3,
+        failedCount: 1,
+        error: null,
+      },
+    }),
+  );
+  await expect(stopDefault).resolves.toEqual({
+    agentId: "agent-a",
+    stoppedCount: 3,
+    failedCount: 1,
+  });
+
+  const stopPlugin = client.agents.ref("agent-a").stopActivity({
+    scope: "plugins",
+    pluginId: "paseo-bg-shell",
+    itemId: "bg-1",
+    requestId: "sdk-stop-1",
+  });
+  expect(parseSentSessionMessage(ws.sent.at(-1))).toEqual({
+    type: "agent.activity.stop.request",
+    requestId: "sdk-stop-1",
+    agentId: "agent-a",
+    scope: "plugins",
+    pluginId: "paseo-bg-shell",
+    itemId: "bg-1",
+  });
+  ws.message(
+    sessionMessage({
+      type: "agent.activity.stop.response",
+      payload: {
+        requestId: "sdk-stop-1",
+        agentId: "agent-a",
+        stoppedCount: 0,
+        failedCount: 1,
+        error: "plugin rejected stop",
+      },
+    }),
+  );
+  await expect(stopPlugin).rejects.toThrow("plugin rejected stop");
+  await client.close();
+});
+
+test("agent handle stopActivity rejects without sending when host lacks agentActivityStop", async () => {
+  const { client, ws } = await connectClient({ agentActivity: true });
+  const sentBefore = ws.sent.length;
+
+  await expect(client.agents.ref("agent-a").stopActivity()).rejects.toThrow("Update the host");
+  expect(ws.sent).toHaveLength(sentBefore);
   await client.close();
 });

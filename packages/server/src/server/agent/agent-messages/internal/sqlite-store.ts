@@ -1,3 +1,4 @@
+import { planQueueReorder } from "@getpaseo/protocol/agent-queue-reorder";
 import type { AgentAttachment, QueuedProviderSwitch } from "@getpaseo/protocol/messages";
 import type { DaemonDatabase, SchemaModule, WriteSql } from "../../../database/index.js";
 import type { AgentPromptSource } from "../envelope.js";
@@ -10,6 +11,7 @@ import {
   type PromoteStoreResult,
   type QueuedMessageState,
   type QueuedMessageUrgency,
+  type ReorderStoreResult,
   type WithdrawStoreResult,
 } from "../store.js";
 import { assertValidRecipientId, cloneQueuedMessage, sortQueuedMessages } from "./queue-state.js";
@@ -480,6 +482,54 @@ export function createSqliteAgentMessageQueueStore(
           encodeText(id),
         );
         return { status: "withdrawn", item: deserializeRow(candidate) };
+      });
+    },
+
+    async reorder(recipientId: string, orderedIds: readonly string[]): Promise<ReorderStoreResult> {
+      assertValidRecipientId(recipientId);
+      return database.write((sql) => {
+        const current = sql
+          .all<QueueItemRow>(
+            `SELECT ${ITEM_COLUMNS} FROM agent_message_queue_items WHERE recipient_id = ? ORDER BY seq ASC`,
+            recipientId,
+          )
+          .map(deserializeRow);
+        const plan = planQueueReorder(current, orderedIds);
+        if (plan.status !== "reordered") {
+          return plan;
+        }
+        if (!plan.changed) {
+          return { status: "reordered", items: plan.items.map(cloneQueuedMessage), changed: false };
+        }
+        const currentSeqById = new Map(current.map((item) => [item.id, item.seq]));
+        const updates = plan.items
+          .filter((item) => currentSeqById.get(item.id) !== item.seq)
+          .map((item) => ({ idJson: encodeText(item.id), targetSeq: item.seq }));
+        const recipientRow = sql.get<{ next_seq: number }>(
+          "SELECT next_seq FROM agent_message_queue_recipients WHERE recipient_id = ?",
+          recipientId,
+        );
+        const maxSeq = current.reduce((max, item) => Math.max(max, item.seq), 0);
+        const tempBase = Math.max(recipientRow?.next_seq ?? 1, maxSeq + 1);
+        // Two-phase swap via tempBase satisfies UNIQUE (recipient_id, seq) and CHECK (seq >= 1)
+        // without advancing next_seq.
+        for (let index = 0; index < updates.length; index += 1) {
+          sql.run(
+            "UPDATE agent_message_queue_items SET seq = ? WHERE recipient_id = ? AND id_json = ?",
+            tempBase + index,
+            recipientId,
+            updates[index]!.idJson,
+          );
+        }
+        for (const update of updates) {
+          sql.run(
+            "UPDATE agent_message_queue_items SET seq = ? WHERE recipient_id = ? AND id_json = ?",
+            update.targetSeq,
+            recipientId,
+            update.idJson,
+          );
+        }
+        return { status: "reordered", items: plan.items.map(cloneQueuedMessage), changed: true };
       });
     },
 

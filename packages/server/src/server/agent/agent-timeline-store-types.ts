@@ -39,8 +39,12 @@ export type AgentTimelineFetchDirection = "tail" | "before" | "after";
  *   collapsed rows (`tool_call`, `plugin`) as lightweight skeletons until hydrated on demand.
  * - `skeleton`: return lightweight skeletons without decompressing externalized blobs, except for
  *   any anchors listed in `expandedSeqStarts`.
+ * - `mobile_digest`: server-internal lightweight digest mode that hydrates user-visible items,
+ *   spilled envelopes, failed tool calls, and running tool calls matching `hydrateToolNames`,
+ *   leaving other tool calls and reasoning as skeletons without decompressing blobs or reading
+ *   reasoning text chunks.
  */
-export type TimelinePayloadMode = "full" | "expanded" | "skeleton";
+export type TimelinePayloadMode = "full" | "expanded" | "skeleton" | "mobile_digest";
 
 export interface TimelineDeferredPayloadMeta {
   seqStart: number;
@@ -62,6 +66,15 @@ export interface AgentTimelineFetchOptions {
   payloadMode?: TimelinePayloadMode;
   /** Row `seqStart` anchors to force-hydrate when `payloadMode` is `"expanded"` or `"skeleton"`. */
   expandedSeqStarts?: readonly number[];
+  /** Tool names to hydrate while `status === "running"` in `"mobile_digest"` mode. */
+  hydrateToolNames?: ReadonlySet<string>;
+  /**
+   * Minimum number of visible messages to collect on `"tail"` or `"before"` pages when `limit > 0`,
+   * expanding older past `limit` up to `maxRawRows`.
+   */
+  targetVisibleMessages?: number;
+  /** Maximum active rows scanned when expanding a page for `targetVisibleMessages` (default 400). */
+  maxRawRows?: number;
 }
 
 export interface AgentTimelineWindow {

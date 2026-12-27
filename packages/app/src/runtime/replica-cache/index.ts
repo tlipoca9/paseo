@@ -1,6 +1,7 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { findMountedWindowStart } from "@/agent-stream/history-window";
 import { z } from "zod";
+import { AgentActivitySummarySchema } from "@getpaseo/protocol/agent-activity";
 import {
   AgentBackgroundWorkSummarySchema,
   AgentMetricSchema,
@@ -270,6 +271,7 @@ const StoredAgentSnapshotSchema = z.strictObject({
   lastUserMessageAt: IsoDateSchema.nullable(),
   status: AgentStatusSchema,
   backgroundWork: AgentBackgroundWorkSummarySchema.optional(),
+  activity: AgentActivitySummarySchema.optional(),
   activeTurn: z
     .strictObject({
       turnId: z.string(),
@@ -803,6 +805,7 @@ function serializeAgent(agent: Agent): StoredAgent {
     ...(agent.background ? { background: true } : {}),
     requiresAttention: agent.requiresAttention ?? false,
     backgroundWork: agent.backgroundWork,
+    ...(agent.activity ? { activity: agent.activity } : {}),
     attentionReason: agent.attentionReason ?? null,
     attentionTimestamp: agent.attentionTimestamp?.toISOString() ?? null,
     archivedAt: agent.archivedAt?.toISOString() ?? null,

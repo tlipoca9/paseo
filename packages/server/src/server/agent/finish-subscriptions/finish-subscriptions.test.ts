@@ -29,6 +29,7 @@ import {
 } from "../agent-messages/index.js";
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
 import { buildStoredAgentPayload } from "../agent-projections.js";
+import { PluginActivityRegistry } from "../../agent-activity/plugin-registry.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
   createFinishObservation,
@@ -1246,6 +1247,7 @@ describe("reciprocal finish subscriptions and finish-notice origin tracking", ()
     options: {
       canSteer?: boolean;
       manualTimers?: boolean;
+      pluginRegistry?: PluginActivityRegistry;
       waitForResume?: (agentId: string) => Promise<void>;
       onTurnStart?: (
         agentId: string,
@@ -1358,12 +1360,22 @@ describe("reciprocal finish subscriptions and finish-notice origin tracking", ()
     });
 
     const store = createJsonFinishSubscriptionStore(home);
+    const pluginRegistry = options.pluginRegistry;
     const observation = createFinishObservation({
       agentManager: manager,
       agentStorage: storage,
       waitForResume: options.waitForResume
         ? async (agentId) => options.waitForResume!(agentId)
         : async () => {},
+      ...(pluginRegistry
+        ? {
+            hasPluginWakingWork: (agentId: string) => pluginRegistry.hasWakingWork(agentId),
+            subscribePluginWakingWork: (listener: (agentIds: readonly string[]) => void) =>
+              pluginRegistry.onChange((event) => {
+                if (event.affectedAgentIds.length > 0) listener(event.affectedAgentIds);
+              }),
+          }
+        : {}),
       messages: () => delivery,
       hosts: () => {
         throw new Error("Remote hosts not configured");
@@ -1988,6 +2000,134 @@ describe("reciprocal finish subscriptions and finish-notice origin tracking", ()
       await second.close();
     }
   });
+
+  test("follows a child with wakesAgent plugin work until the plugin wakes the child and the child settles", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-plugin-wake-"));
+    homes.push(home);
+    const pluginRegistry = new PluginActivityRegistry();
+    const daemon = await openIntegratedDaemon(home, { pluginRegistry });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const child = await daemon.createAgent("Child");
+
+      await daemon.sendAgentPrompt(parent.id, child.id, "Run build with plugin");
+      await until(() => child.session.turns.length === 1);
+
+      pluginRegistry.upsert("paseo-bg-shell", "inst-1", {
+        id: "bg-job-1",
+        agentId: child.id,
+        state: "running",
+        label: "Building project",
+        wakesAgent: true,
+        countsAsRunning: true,
+        hasStopHandler: true,
+      });
+
+      // Child finishes Turn 1 while plugin waking work is still active.
+      child.session.completeTurn("Started build in background");
+
+      // Parent gets an interim notice mentioning background work and subscription stays following.
+      await until(() => daemon.notificationsReceived(parent.session) === 1);
+      expect(parent.session.turns[0]!.prompt).toContain("background work");
+      expect(daemon.finishSubscriptions.list()).toEqual([
+        expect.objectContaining({
+          callerAgentId: parent.id,
+          childAgentId: child.id,
+          followingSince: expect.any(String),
+        }),
+      ]);
+      parent.session.completeTurn("Waiting for child to finish");
+
+      // Plugin wakes Child (enqueues message BEFORE removing activity per wake-ordering contract).
+      await daemon.sendHumanPrompt(child.id, "Build completed successfully");
+      pluginRegistry.remove("paseo-bg-shell", "inst-1", child.id, "bg-job-1");
+      await until(() => child.session.turns.length === 2);
+
+      // Child completes Turn 2 with final answer -> Parent receives final finish notification.
+      child.session.completeTurn("Build succeeded and tests passed");
+      await until(() => daemon.notificationsReceived(parent.session) === 2);
+      expect(parent.session.turns[1]!.prompt).toContain("Build succeeded and tests passed");
+      expect(parent.session.turns[1]!.prompt).not.toContain("background work");
+      await until(() => daemon.finishSubscriptions.list().length === 0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("rechecks and settles a followed child when plugin waking work clears without starting another turn", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-plugin-clear-"));
+    homes.push(home);
+    const pluginRegistry = new PluginActivityRegistry();
+    const daemon = await openIntegratedDaemon(home, { pluginRegistry });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const child = await daemon.createAgent("Child");
+
+      await daemon.sendAgentPrompt(parent.id, child.id, "Run detached task");
+      await until(() => child.session.turns.length === 1);
+
+      pluginRegistry.upsert("paseo-bg-shell", "inst-1", {
+        id: "bg-job-2",
+        agentId: child.id,
+        state: "running",
+        label: "Long job",
+        wakesAgent: true,
+        countsAsRunning: true,
+        hasStopHandler: true,
+      });
+
+      child.session.completeTurn("Waiting on detached task");
+      await until(() => daemon.notificationsReceived(parent.session) === 1);
+      expect(parent.session.turns[0]!.prompt).toContain("background work");
+      parent.session.completeTurn("Standing by");
+
+      // Plugin clears the waking activity without waking the child (e.g. task killed or plugin crashed).
+      pluginRegistry.clearPlugin("paseo-bg-shell", "inst-1");
+
+      // FinishObservation must recheck the idle child and deliver the final completion notice.
+      await until(() => daemon.notificationsReceived(parent.session) === 2);
+      expect(parent.session.turns[1]!.prompt).toContain("Waiting on detached task");
+      expect(parent.session.turns[1]!.prompt).not.toContain("background work");
+      await until(() => daemon.finishSubscriptions.list().length === 0);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test("does not hold FinishObservation in following mode for wakesAgent: false plugin work", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-plugin-nonwaking-"));
+    homes.push(home);
+    const pluginRegistry = new PluginActivityRegistry();
+    const daemon = await openIntegratedDaemon(home, { pluginRegistry });
+
+    try {
+      const parent = await daemon.createAgent("Parent");
+      const child = await daemon.createAgent("Child");
+
+      await daemon.sendAgentPrompt(parent.id, child.id, "Start passive watcher");
+      await until(() => child.session.turns.length === 1);
+
+      pluginRegistry.upsert("paseo-bg-shell", "inst-1", {
+        id: "passive-watch",
+        agentId: child.id,
+        state: "running",
+        label: "Dev server",
+        wakesAgent: false,
+        countsAsRunning: true,
+        hasStopHandler: true,
+      });
+
+      child.session.completeTurn("Dev server is up");
+      await until(() => daemon.notificationsReceived(parent.session) === 1);
+      expect(parent.session.turns[0]!.prompt).toContain("Dev server is up");
+      expect(parent.session.turns[0]!.prompt).not.toContain("background work");
+      await until(() => daemon.finishSubscriptions.list().length === 0);
+    } finally {
+      await daemon.close();
+    }
+  });
 });
 
 describe("finishSubscriptions read-only observation API", () => {
@@ -2059,5 +2199,260 @@ describe("finishSubscriptions read-only observation API", () => {
     expect(snapshots.at(-1)).toEqual([]);
 
     unsubscribe();
+  });
+
+  test("isRecovering flips to false after start() and notifies pre-start subscribers even on an empty store", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-recovering-"));
+    homes.push(home);
+    const store = createJsonFinishSubscriptionStore(home);
+    const observation = new Observation();
+    const delivery = new Delivery();
+    const service = createFinishSubscriptions({
+      store,
+      messages: () => delivery,
+      open: observation.open.bind(observation),
+      pendingWork: observation.pendingWork.bind(observation),
+      callerIsActive: async () => true,
+      serverId: "origin",
+      logger: createTestLogger(),
+    });
+    services.push(service);
+
+    const snapshots: Array<ReturnType<FinishSubscriptions["list"]>> = [];
+    const unsubscribe = service.subscribe((items) => snapshots.push(items));
+
+    expect(service.isRecovering()).toBe(true);
+    expect(snapshots).toEqual([]);
+
+    await service.start();
+
+    expect(service.isRecovering()).toBe(false);
+    expect(service.list()).toEqual([]);
+    expect(snapshots).toEqual([[]]);
+
+    unsubscribe();
+  });
+
+  test("dispatched stays undefined during permission/retry/delivery and flips to true before store.remove completes", async () => {
+    const state = await scenario();
+    const snapshots: Array<ReturnType<FinishSubscriptions["list"]>> = [];
+    const unsubscribe = state.service.subscribe((items) => snapshots.push(items));
+
+    const savedRemove = state.store.remove.bind(state.store);
+    const removal = deferred<void>();
+    let removeStarted = false;
+    state.store.remove = async (id: string) => {
+      removeStarted = true;
+      await removal.promise;
+      await savedRemove(id);
+    };
+
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+    expect(state.service.list()[0]?.dispatched).toBeUndefined();
+
+    // Interim permission notification (done === false) must not mark the watch as dispatched.
+    const permResult = outcome("running");
+    permResult.status = "permission";
+    permResult.final!.pendingPermissions = [
+      {
+        id: "perm-1",
+        name: "Write",
+        input: { path: "file" },
+        kind: "tool",
+      } as NonNullable<typeof permResult.final>["pendingPermissions"][number],
+    ];
+    state.observation.waits[0]!.result.resolve(permResult);
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.service.list()[0]?.dispatched).toBeUndefined();
+    state.delivery.acknowledgments[0]!.resolve("steered");
+    await until(() => state.observation.waits.length === 2);
+    expect(state.service.list()[0]?.dispatched).toBeUndefined();
+
+    // Terminal outcome: dispatched remains undefined while delivery is in flight and during retry.
+    state.observation.waits[1]!.result.resolve(outcome("idle"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.service.list()[0]?.dispatched).toBeUndefined();
+
+    state.delivery.acknowledgments[1]!.reject(new Error("transient delivery failure"));
+    await until(() => state.delivery.prompts.length === 3);
+    expect(state.service.list()[0]?.dispatched).toBeUndefined();
+
+    // Once delivery resolves, dispatched flips to true immediately before store.remove finishes,
+    // while hasPendingForCaller stays true until store.remove and stop complete.
+    state.delivery.acknowledgments[2]!.resolve("steered");
+    await until(() => removeStarted);
+    expect(state.service.list()).toEqual([
+      expect.objectContaining({
+        callerAgentId: intent.callerAgentId,
+        childAgentId: intent.childAgentId,
+        pending: false,
+        dispatched: true,
+      }),
+    ]);
+    expect(snapshots.at(-1)).toEqual([
+      expect.objectContaining({
+        callerAgentId: intent.callerAgentId,
+        childAgentId: intent.childAgentId,
+        dispatched: true,
+      }),
+    ]);
+    expect(state.service.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+
+    removal.resolve();
+    await until(() => !state.service.hasPendingForCaller(intent.callerAgentId));
+    expect(state.service.list()).toEqual([]);
+    expect(snapshots.at(-1)).toEqual([]);
+
+    unsubscribe();
+  });
+
+  test("marks dispatched true before store.remove when done with notice === undefined (child already reported)", async () => {
+    const state = await scenario();
+    const snapshots: Array<ReturnType<FinishSubscriptions["list"]>> = [];
+    const unsubscribe = state.service.subscribe((items) => snapshots.push(items));
+
+    const savedRemove = state.store.remove.bind(state.store);
+    const removal = deferred<void>();
+    let removeStarted = false;
+    state.store.remove = async (id: string) => {
+      removeStarted = true;
+      await removal.promise;
+      await savedRemove(id);
+    };
+
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+
+    // Child directly reports to parent, so finish notification is omitted (done && notice === undefined).
+    await state.delivery.enqueue({
+      recipientId: intent.callerAgentId,
+      text: "Direct report from child",
+      source: { kind: "agent-message", agentId: intent.childAgentId },
+    });
+    state.observation.waits[0]!.result.resolve(outcome("idle"));
+
+    await until(() => removeStarted);
+    expect(state.delivery.prompts).toHaveLength(1); // Only the direct child report; no finish notice.
+    expect(state.service.list()).toEqual([
+      expect.objectContaining({
+        callerAgentId: intent.callerAgentId,
+        childAgentId: intent.childAgentId,
+        dispatched: true,
+      }),
+    ]);
+    expect(snapshots.at(-1)).toEqual([
+      expect.objectContaining({
+        callerAgentId: intent.callerAgentId,
+        childAgentId: intent.childAgentId,
+        dispatched: true,
+      }),
+    ]);
+    expect(state.service.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+
+    removal.resolve();
+    await until(() => state.service.list().length === 0);
+    expect(state.service.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+
+    unsubscribe();
+  });
+
+  test("prefers an undispatched pending watch over an older dispatched watch blocked in store.remove", async () => {
+    const state = await scenario();
+    const savedRemove = state.store.remove.bind(state.store);
+    const removal = deferred<void>();
+    let removeStarted = false;
+    state.store.remove = async (id: string) => {
+      removeStarted = true;
+      await removal.promise;
+      await savedRemove(id);
+    };
+
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+    state.observation.waits[0]!.result.resolve(outcome("idle"));
+    await until(() => state.delivery.prompts.length === 1);
+    state.delivery.acknowledgments[0]!.resolve("steered");
+    await until(() => removeStarted);
+    expect(state.service.list()).toEqual([
+      expect.objectContaining({
+        callerAgentId: intent.callerAgentId,
+        childAgentId: intent.childAgentId,
+        pending: false,
+        dispatched: true,
+      }),
+    ]);
+
+    // A new pending watch in the same group must not be shadowed by the old dispatched watch.
+    const next = await state.service.register({ ...intent, messageId: "msg-next" }, true);
+    const listWithPending = state.service.list();
+    expect(listWithPending).toHaveLength(1);
+    expect(listWithPending[0]).toMatchObject({
+      callerAgentId: intent.callerAgentId,
+      childAgentId: intent.childAgentId,
+      pending: true,
+    });
+    expect(listWithPending[0]?.dispatched).toBeUndefined();
+
+    removal.resolve();
+    await expect.poll(async () => (await state.store.list()).length).toBe(1);
+    next.accept();
+    expect(state.service.list()).toEqual([
+      expect.objectContaining({
+        callerAgentId: intent.callerAgentId,
+        childAgentId: intent.childAgentId,
+        pending: false,
+      }),
+    ]);
+    expect(state.service.list()[0]?.dispatched).toBeUndefined();
+  });
+
+  test("subscribePendingWorkChanges rechecks followed watches in pure FinishSubscriptions unit path", async () => {
+    const home = await mkdtemp(join(tmpdir(), "finish-sub-recheck-"));
+    homes.push(home);
+    const store = createJsonFinishSubscriptionStore(home);
+    const observation = new Observation();
+    const delivery = new Delivery();
+    const changeListeners = new Set<(agentIds: readonly string[]) => void>();
+
+    const service = createFinishSubscriptions({
+      store,
+      messages: () => delivery,
+      open: observation.open.bind(observation),
+      pendingWork: observation.pendingWork.bind(observation),
+      subscribePendingWorkChanges: (listener) => {
+        changeListeners.add(listener);
+        return () => changeListeners.delete(listener);
+      },
+      callerIsActive: async () => true,
+      serverId: "origin",
+      logger: createTestLogger(),
+      retryDelayMs: 1,
+    });
+    services.push(service);
+    await service.start();
+
+    observation.work.set("child", ["background work"]);
+    await service.register(intent);
+    await until(() => observation.waits.length === 1);
+
+    observation.waits[0]!.result.resolve(outcome("idle", "child", "Waiting on plugin"));
+    await until(() => delivery.prompts.length === 1);
+    expect(delivery.prompts[0]).toContain("background work");
+    delivery.acknowledgments[0]!.resolve("steered");
+    await until(() => Boolean(service.list()[0]?.followingSince));
+
+    // Plugin waking work clears without a new observation event; subscribePendingWorkChanges triggers recheck.
+    observation.work.set("child", []);
+    for (const listener of changeListeners) listener(["child"]);
+
+    await until(() => delivery.prompts.length === 2);
+    expect(delivery.prompts[1]).toContain("Waiting on plugin");
+    expect(delivery.prompts[1]).not.toContain("background work");
+    delivery.acknowledgments[1]!.resolve("steered");
+    await until(() => service.list().length === 0);
+
+    await service.close();
+    expect(changeListeners.size).toBe(0);
   });
 });

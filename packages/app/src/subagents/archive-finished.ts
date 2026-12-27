@@ -1,4 +1,5 @@
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
+import { hasActiveActivity } from "@getpaseo/protocol/agent-activity";
 import type { Agent } from "@/stores/session-store";
 import type { SubagentRow } from "./select";
 
@@ -21,14 +22,27 @@ export interface ArchiveFinishedOutcome {
 
 export type ManagedSubagentSnapshot = Pick<
   Agent,
-  "id" | "status" | "parentAgentId" | "archivedAt" | "backgroundWork"
->;
+  "id" | "status" | "parentAgentId" | "archivedAt" | "backgroundWork" | "activity"
+> & {
+  pendingPermissionCount?: number;
+  pendingPermissions?: Agent["pendingPermissions"];
+};
 
 export interface ArchiveFinishedSubagentsDeps {
   parentAgentId: string;
   getManagedSubagent: (address: AgentAddress) => ManagedSubagentSnapshot | undefined;
   archiveManagedSubagent: (address: AgentAddress) => Promise<void>;
   dismissProviderSubagents: (ids: string[]) => void;
+  concurrency?: number;
+  onBatchSettled?: (serverIds: ReadonlySet<string>) => void;
+}
+
+const DEFAULT_ARCHIVE_FINISHED_CONCURRENCY = 6;
+
+function resolveConcurrency(concurrency: number | undefined): number {
+  return typeof concurrency === "number" && Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : DEFAULT_ARCHIVE_FINISHED_CONCURRENCY;
 }
 
 export interface ArchiveFinishedSubagents {
@@ -44,9 +58,22 @@ function isArchivableManagedStatus(status: ManagedSubagentSnapshot["status"]): b
   return status === "idle" || status === "error" || status === "closed";
 }
 
+function hasBlockingManagedActivity(input: {
+  backgroundWork?: Agent["backgroundWork"];
+  activity?: Agent["activity"];
+  pendingPermissionCount?: number;
+  pendingPermissions?: readonly unknown[];
+}): boolean {
+  const backgroundCount = input.backgroundWork?.count ?? input.backgroundWork?.runningCount ?? 0;
+  const pendingPermissionCount =
+    input.pendingPermissionCount ?? input.pendingPermissions?.length ?? 0;
+  return backgroundCount > 0 || pendingPermissionCount > 0 || hasActiveActivity(input.activity);
+}
+
 export function isFinishedSubagent(row: SubagentRow): boolean {
-  if (row.kind === "paseo")
-    return isArchivableManagedStatus(row.status) && (row.backgroundWork?.count ?? 0) === 0;
+  if (row.kind === "paseo") {
+    return isArchivableManagedStatus(row.status) && !hasBlockingManagedActivity(row);
+  }
   return row.status === "completed" || row.status === "failed" || row.status === "canceled";
 }
 
@@ -58,7 +85,7 @@ function canArchiveManagedSubagent(
     agent &&
     !agent.archivedAt &&
     agent.parentAgentId === parentAgentId &&
-    (agent.backgroundWork?.count ?? 0) === 0 &&
+    !hasBlockingManagedActivity(agent) &&
     isArchivableManagedStatus(agent.status),
   );
 }
@@ -182,34 +209,51 @@ async function runArchiveFinished(
 ): Promise<{ outcome: ArchiveFinishedOutcome; retryableFailureIds: Set<string> }> {
   const providerIds = rows.filter((row) => row.kind === "provider").map((row) => row.id);
   const paseoAddresses = rows.filter((row) => row.kind === "paseo").map((row) => row.address);
+  const concurrency = resolveConcurrency(deps.concurrency);
   let completedCount = 0;
   const outcome = emptyOutcome();
   const retryableFailureIds = new Set<string>();
+  const attemptedServerIds = new Set<string>();
 
-  if (providerIds.length > 0) {
-    deps.dismissProviderSubagents(providerIds);
-    outcome.dismissedProviderIds.push(...providerIds);
-    completedCount += providerIds.length;
-    reportProgress(completedCount);
-  }
-
-  for (const address of paseoAddresses) {
-    const id = address.agentId;
-    if (canArchiveManagedSubagent(deps.getManagedSubagent(address), deps.parentAgentId)) {
-      try {
-        await deps.archiveManagedSubagent(address);
-        outcome.archivedPaseoIds.push(id);
-      } catch (error) {
-        outcome.failures.push({ id, error });
-        if (canArchiveManagedSubagent(deps.getManagedSubagent(address), deps.parentAgentId)) {
-          retryableFailureIds.add(managedRowIdentity(address));
-        }
-      }
-    } else {
-      outcome.skippedPaseoIds.push(id);
+  try {
+    if (providerIds.length > 0) {
+      deps.dismissProviderSubagents(providerIds);
+      outcome.dismissedProviderIds.push(...providerIds);
+      completedCount += providerIds.length;
+      reportProgress(completedCount);
     }
-    completedCount += 1;
-    reportProgress(completedCount);
+
+    let nextIndex = 0;
+    const worker = async () => {
+      while (nextIndex < paseoAddresses.length) {
+        const address = paseoAddresses[nextIndex];
+        nextIndex += 1;
+        if (!address) continue;
+
+        const id = address.agentId;
+        if (canArchiveManagedSubagent(deps.getManagedSubagent(address), deps.parentAgentId)) {
+          attemptedServerIds.add(address.serverId);
+          try {
+            await deps.archiveManagedSubagent(address);
+            outcome.archivedPaseoIds.push(id);
+          } catch (error) {
+            outcome.failures.push({ id, error });
+            if (canArchiveManagedSubagent(deps.getManagedSubagent(address), deps.parentAgentId)) {
+              retryableFailureIds.add(managedRowIdentity(address));
+            }
+          }
+        } else {
+          outcome.skippedPaseoIds.push(id);
+        }
+        completedCount += 1;
+        reportProgress(completedCount);
+      }
+    };
+
+    const workerCount = Math.min(concurrency, paseoAddresses.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    deps.onBatchSettled?.(attemptedServerIds);
   }
 
   return { outcome, retryableFailureIds };

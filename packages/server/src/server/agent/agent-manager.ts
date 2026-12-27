@@ -1,3 +1,4 @@
+import type { AgentActivityHooks } from "../agent-activity/index.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -6,7 +7,11 @@ import type {
 import { LaunchWrapUnsupportedError, ProviderOptionsValidationError } from "./provider-options.js";
 import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
-import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
+import {
+  AgentNotFoundError,
+  ensureAgentLoaded,
+  ensureUnarchivedAgentLoaded,
+} from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
@@ -78,7 +83,6 @@ import {
   type ImportedTimelineEntry,
   type ImportableProviderSession,
   type ListImportableSessionsOptions,
-  type McpServerConfig,
   type ProviderSwitchContextSummary,
   type ProviderSwitchTimelineItem,
   RewindAppliedError,
@@ -165,10 +169,7 @@ import {
   stripInternalPaseoMcpServer,
   withRuntimePaseoMcpServer,
 } from "./runtime-mcp-config.js";
-import {
-  discoverAntigravitySlashCommands,
-  type RuntimePluginMcpServerInfo,
-} from "./agent-extensions.js";
+import { discoverAntigravitySlashCommands } from "./antigravity-slash-commands.js";
 import { resolveCreateAgentTitles } from "./create-agent-title.js";
 import type { PaseoToolCatalogFactory } from "./tools/types.js";
 import {
@@ -537,9 +538,22 @@ export type AgentAttentionCallback = (params: {
 
 export type AgentArchivedCallback = (agentId: string) => Promise<void> | void;
 
+export type ArchiveWaitMode = "commit" | "settled";
+
+export interface ArchiveAgentOptions {
+  waitFor?: ArchiveWaitMode;
+}
+
+interface ArchiveLaneHandle {
+  requestedArchivedAt?: string;
+  cancelRunning: boolean;
+  committed: Promise<{ archivedAt: string }>;
+  settled: Promise<{ archivedAt: string }>;
+}
+
 interface LifecycleMutationTail {
   settled: Promise<void>;
-  archive?: { requestedArchivedAt?: string; result: Promise<{ archivedAt: string }> };
+  archive?: ArchiveLaneHandle;
 }
 
 export interface ProviderAvailability {
@@ -1223,6 +1237,47 @@ function shouldDetachFromArchivedParent(
   return isCrossWorkspace || hasOpenAgentTab(child.labels);
 }
 
+const ARCHIVE_CASCADE_CONCURRENCY = 8;
+
+async function mapWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  let hasError = false;
+
+  const runWorker = async () => {
+    while (true) {
+      if (hasError) {
+        return;
+      }
+      const index = nextIndex++;
+      if (index >= items.length) {
+        return;
+      }
+      try {
+        await worker(items[index]!);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (hasError) {
+    throw firstError;
+  }
+}
+
 function detachedAgentLabelPatch(labels: Record<string, string>): AgentLabelPatch {
   const patch: AgentLabelPatch = { [PARENT_AGENT_ID_LABEL]: null };
   for (const label of Object.keys(labels)) {
@@ -1496,6 +1551,7 @@ export class AgentManager {
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
+  private readonly archiveReapTasks = new Set<Promise<void>>();
   private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
   private readonly historySessions = new WeakSet<AgentSession>();
   private readonly reloadedSessionCloses = new WeakMap<AgentSession, Promise<void>>();
@@ -1504,6 +1560,7 @@ export class AgentManager {
     { readonly openedAt: number }
   >();
   private readonly collectingRuntimes = new Set<string>();
+  private readonly archivedLiveRuntimes = new Set<string>();
   private readonly activeProviderSwitches = new Map<
     string,
     Set<{ handedOff: boolean; waitPromise: Promise<void>; resolveWait: () => void }>
@@ -1523,7 +1580,6 @@ export class AgentManager {
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
   private mcpBaseUrl: string | null;
   private readonly mcpAuthToken: string | null;
-  private readonly attachedPluginMcpServers = new Map<string, RuntimePluginMcpServerInfo[]>();
   private readonly pluginSessions: PluginSessionsRuntime | undefined;
   private paseoToolsEnabled = true;
   private paseoToolCatalogFactory: PaseoToolCatalogFactory | null = null;
@@ -1539,6 +1595,7 @@ export class AgentManager {
   private appendSystemPrompt: string;
   private onAgentAttention?: AgentAttentionCallback;
   private onAgentArchived?: AgentArchivedCallback;
+  private agentActivityHooks?: AgentActivityHooks;
   private onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
@@ -1671,6 +1728,14 @@ export class AgentManager {
 
   setAgentArchivedCallback(callback: AgentArchivedCallback): void {
     this.onAgentArchived = callback;
+  }
+
+  setAgentActivityHooks(hooks: AgentActivityHooks | undefined): void {
+    this.agentActivityHooks = hooks;
+  }
+
+  getRunningProviderSubagentIds(parentAgentId: string): ReadonlySet<string> | undefined {
+    return this.runningProviderSubagents.get(parentAgentId);
   }
 
   setMcpBaseUrl(url: string | null): void {
@@ -1848,50 +1913,7 @@ export class AgentManager {
   }
 
   private detachPluginTools(agentId: string): void {
-    this.attachedPluginMcpServers.delete(agentId);
     this.pluginSessions?.closeSession(agentId);
-  }
-
-  getAgentRuntimeMcpInfo(
-    agentId: string,
-    config: {
-      provider: AgentProvider;
-      mcpServers?: Record<string, McpServerConfig> | null;
-    },
-  ): {
-    adapterProvider: AgentProvider;
-    paseoMcpEnabled: boolean;
-    pluginMcpServers: readonly RuntimePluginMcpServerInfo[];
-    agentMcpServers: Record<string, McpServerConfig> | undefined;
-  } {
-    const adapterProvider = this.adapterOf(config.provider);
-    const policy =
-      this.paseoToolPolicies.get(agentId) ??
-      (this.paseoToolsEnabled
-        ? resolveEffectivePaseoToolPolicy(
-            adapterProvider,
-            this.resolvePaseoToolPolicy(config.provider),
-          )
-        : { enabled: false });
-    const client = this.clients.get(config.provider);
-    const usesNativePaseoTools = Boolean(client?.capabilities.supportsNativePaseoTools);
-    const paseoMcpEnabled =
-      this.paseoToolsEnabled &&
-      isPaseoToolPolicyEnabled(policy) &&
-      (this.mcpBaseUrl !== null || usesNativePaseoTools);
-    const storedConfig = config.mcpServers
-      ? stripInternalPaseoMcpServer({
-          provider: config.provider,
-          cwd: "",
-          mcpServers: config.mcpServers,
-        })
-      : null;
-    return {
-      adapterProvider,
-      paseoMcpEnabled,
-      pluginMcpServers: this.attachedPluginMcpServers.get(agentId) ?? [],
-      agentMcpServers: storedConfig?.mcpServers,
-    };
   }
 
   getPaseoToolPolicy(agentId: string): ProviderPaseoToolsPolicy | undefined {
@@ -4359,107 +4381,329 @@ export class AgentManager {
     }
   }
 
-  async archiveAgent(agentId: string, archivedAt?: string): Promise<{ archivedAt: string }> {
-    return this.runAgentArchive(agentId, archivedAt, () =>
-      this.archiveAgentUnlocked(agentId, archivedAt),
-    );
+  async archiveAgent(
+    agentId: string,
+    archivedAt?: string,
+    options?: ArchiveAgentOptions,
+  ): Promise<{ archivedAt: string }> {
+    return this.runAgentArchive(agentId, archivedAt, {
+      cancelRunning: false,
+      waitFor: options?.waitFor ?? "settled",
+    });
   }
 
   async archiveAgentForClient(agentId: string): Promise<{ archivedAt: string }> {
-    return this.runAgentArchive(agentId, undefined, async () => {
-      if (this.getAgent(agentId)) {
-        if (this.hasInFlightRun(agentId)) await this.cancelAgentRun(agentId);
-        await this.clearAgentAttention(agentId).catch(() => undefined);
-      }
-      return this.archiveAgentUnlocked(agentId);
+    return this.runAgentArchive(agentId, undefined, {
+      cancelRunning: true,
+      waitFor: "commit",
     });
   }
 
   private async runAgentArchive(
     agentId: string,
     requestedArchivedAt: string | undefined,
-    archive: () => Promise<{ archivedAt: string }>,
+    options: { cancelRunning: boolean; waitFor: ArchiveWaitMode },
   ): Promise<{ archivedAt: string }> {
+    const { cancelRunning, waitFor } = options;
     const current = this.lifecycleMutationTails.get(agentId)?.archive;
-    if (current && current.requestedArchivedAt === requestedArchivedAt) return current.result;
+    if (
+      current &&
+      current.requestedArchivedAt === requestedArchivedAt &&
+      (current.cancelRunning || !cancelRunning)
+    ) {
+      return waitFor === "commit" ? current.committed : current.settled;
+    }
 
-    // Only consecutive archives share a result. The timestamp is visible before
-    // the child cascade finishes, so duplicates must also wait for that outcome.
-    const { result, tail } = this.enqueueLifecycleMutation(agentId, archive);
-    tail.archive = { requestedArchivedAt, result };
-    return result;
+    let resolveCommitDeferred!: (result: { archivedAt: string }) => void;
+    let rejectCommitDeferred!: (error: unknown) => void;
+    const committed = new Promise<{ archivedAt: string }>((resolvePromise, rejectPromise) => {
+      resolveCommitDeferred = resolvePromise;
+      rejectCommitDeferred = rejectPromise;
+    });
+    // Prevent unhandled rejections when callers only await `settled`.
+    void committed.catch(() => undefined);
+
+    let commitSettled = false;
+    let stage1Committed = false;
+    const resolveCommit = (result: { archivedAt: string }) => {
+      if (commitSettled) return;
+      commitSettled = true;
+      stage1Committed = true;
+      resolveCommitDeferred(result);
+    };
+    const rejectCommit = (error: unknown) => {
+      if (commitSettled) return;
+      commitSettled = true;
+      rejectCommitDeferred(error);
+    };
+
+    const { result: settled, tail } = this.enqueueLifecycleMutation(agentId, async () => {
+      try {
+        let requireCloseBeforeCommit = false;
+        if (cancelRunning && this.agents.has(agentId)) {
+          if (this.hasInFlightRun(agentId)) {
+            const cancel = await this.cancelAgentRun(agentId);
+            if (cancel.status === "refused") {
+              requireCloseBeforeCommit = true;
+            }
+          }
+          await this.clearAgentAttention(agentId).catch(() => undefined);
+        }
+
+        const outcome = await this.archiveAgentUnlocked(agentId, requestedArchivedAt, {
+          onCommit: resolveCommit,
+          onCommitError: rejectCommit,
+          requireCloseBeforeCommit,
+          cancelRunning,
+        });
+        resolveCommit(outcome);
+        return outcome;
+      } catch (error) {
+        rejectCommit(error);
+        throw error;
+      }
+    });
+
+    tail.archive = {
+      requestedArchivedAt,
+      cancelRunning,
+      committed,
+      settled,
+    };
+
+    const observedReap = settled.then(
+      () => undefined,
+      (error) => {
+        if (stage1Committed && waitFor === "commit") {
+          this.logger.error({ err: error, agentId }, "Background archive teardown failed");
+        }
+      },
+    );
+    this.trackArchiveReapTask(observedReap);
+
+    return waitFor === "commit" ? committed : settled;
   }
 
   private async archiveAgentUnlocked(
     agentId: string,
     requestedArchivedAt?: string,
+    options?: {
+      onCommit?: (result: { archivedAt: string }) => void;
+      onCommitError?: (error: unknown) => void;
+      requireCloseBeforeCommit?: boolean;
+      cancelRunning?: boolean;
+    },
   ): Promise<{ archivedAt: string }> {
     const agent = this.agents.get(agentId);
     if (!agent) {
-      // A concurrent archive or runtime close may have retired or unloaded the live entry
-      // while this call waited behind it in the agent's lifecycle lane.
-      const retiredInternal = this.getRetiredInternalAgent(agentId);
-      if (retiredInternal) {
-        return { archivedAt: retiredInternal.record.archivedAt };
-      }
-      if (this.registry) {
-        const stored = await this.registry.get(agentId);
-        if (stored) {
-          if (stored.archivedAt) {
-            return { archivedAt: stored.archivedAt };
-          }
-          const archived = await this.archiveSnapshotUnlocked(
-            agentId,
-            requestedArchivedAt ?? new Date().toISOString(),
-          );
-          if (!archived.archivedAt) {
-            throw new Error(`Agent missing archivedAt after archive: ${agentId}`);
-          }
-          return { archivedAt: archived.archivedAt };
-        }
-      }
-      validateAgentId(agentId, "archiveAgent");
-      throw new Error(`Unknown agent '${agentId}'`);
+      return this.archiveUnloadedAgentUnlocked(agentId, requestedArchivedAt, options);
     }
     if (agent.internal) {
-      // Nothing about an internal agent is on disk, and archiving must not put
-      // it there. Its final snapshot is kept in memory for a while (see
-      // getRetiredInternalAgent); the runtime is closed and the committed
-      // timeline dropped, so `getAgent` returns null from here on.
-      const archivedAt = requestedArchivedAt ?? new Date().toISOString();
-      const lastMessage = await this.getLastAssistantMessage(agentId);
-      const record = buildArchivedAgentRecord(
-        toStoredAgentRecord(agent, { title: agent.config.title ?? null, internal: true }),
-        { archivedAt, updatedAt: archivedAt },
-      );
-      await this.closeAgentRuntime(agentId);
-      await this.deleteAgentState(agentId);
-      this.retireInternalAgent({ record, lastMessage });
-      await this.cascadeArchiveChildren(record);
-      return { archivedAt };
+      return this.archiveInternalAgentUnlocked(agent, requestedArchivedAt, options);
     }
+    return this.archiveLiveAgentUnlocked(agent, requestedArchivedAt, options);
+  }
+
+  private async archiveUnloadedAgentUnlocked(
+    agentId: string,
+    requestedArchivedAt?: string,
+    options?: {
+      onCommit?: (result: { archivedAt: string }) => void;
+      onCommitError?: (error: unknown) => void;
+      cancelRunning?: boolean;
+    },
+  ): Promise<{ archivedAt: string }> {
+    // A concurrent archive or runtime close may have retired or unloaded the live entry
+    // while this call waited behind it in the agent's lifecycle lane.
+    const retiredInternal = this.getRetiredInternalAgent(agentId);
+    if (retiredInternal) {
+      const result = { archivedAt: retiredInternal.record.archivedAt };
+      options?.onCommit?.(result);
+      return result;
+    }
+    if (this.registry) {
+      const stored = await this.registry.get(agentId);
+      if (stored) {
+        if (stored.archivedAt) {
+          const result = { archivedAt: stored.archivedAt };
+          options?.onCommit?.(result);
+          return result;
+        }
+        const archived = await this.archiveSnapshotUnlocked(
+          agentId,
+          requestedArchivedAt ?? new Date().toISOString(),
+          {
+            onCommit: options?.onCommit,
+            onCommitError: options?.onCommitError,
+            cancelRunning: options?.cancelRunning,
+          },
+        );
+        if (!archived.archivedAt) {
+          throw new Error(`Agent missing archivedAt after archive: ${agentId}`);
+        }
+        return { archivedAt: archived.archivedAt };
+      }
+    }
+    validateAgentId(agentId, "archiveAgent");
+    throw new Error(`Unknown agent '${agentId}'`);
+  }
+
+  private async archiveInternalAgentUnlocked(
+    agent: LiveManagedAgent,
+    requestedArchivedAt?: string,
+    options?: {
+      onCommit?: (result: { archivedAt: string }) => void;
+      onCommitError?: (error: unknown) => void;
+      cancelRunning?: boolean;
+    },
+  ): Promise<{ archivedAt: string }> {
+    // Nothing about an internal agent is on disk, and archiving must not put
+    // it there. Its final snapshot is kept in memory for a while (see
+    // getRetiredInternalAgent); the runtime is closed and the committed
+    // timeline dropped, so `getAgent` returns null from here on.
+    const agentId = agent.id;
+    const archivedAt = requestedArchivedAt ?? new Date().toISOString();
+    const lastMessage = await this.getLastAssistantMessage(agentId);
+    const record = buildArchivedAgentRecord(
+      toStoredAgentRecord(agent, { title: agent.config.title ?? null, internal: true }),
+      { archivedAt, updatedAt: archivedAt },
+    );
+    await this.closeAgentRuntime(agentId);
+    await this.deleteAgentState(agentId);
+    this.retireInternalAgent({ record, lastMessage });
+    const cascade = this.cascadeArchiveChildren(record, {
+      cancelRunning: options?.cancelRunning ?? false,
+    });
+    try {
+      await cascade.committed;
+    } catch (error) {
+      options?.onCommitError?.(error);
+      await cascade.settled.catch(() => undefined);
+      throw error;
+    }
+    await cascade.settled;
+    const result = { archivedAt };
+    options?.onCommit?.(result);
+    return result;
+  }
+
+  private async commitLiveArchiveRecordUnlocked(
+    agent: LiveManagedAgent,
+    requestedArchivedAt?: string,
+  ): Promise<{ stored: StoredAgentRecord; archivedRecord: ArchivedStoredAgentRecord }> {
     if (!this.registry) {
       throw new Error("Agent storage is not configured");
     }
+    const agentId = agent.id;
 
-    await this.registry.applySnapshot(agent, {
-      internal: agent.internal,
-    });
-    const stored = await this.registry.get(agentId);
-    if (!stored) {
-      throw new Error(`Agent ${agentId} not found in storage after snapshot`);
+    // Stage 1: Durable lifecycle commit.
+    // Mark archivedLiveRuntimes and drain pending attention writes before persisting
+    // archivedAt so a concurrent markAgentUnread cannot race and write requiresAttention: true.
+    // Track pre-existing barrier state and whether archivedAt has been persisted so errors on
+    // retry (after a prior Stage 2 close failure) or post-upsert hooks never drop the barrier.
+    const wasArchivedLive = this.archivedLiveRuntimes.has(agentId);
+    let persistedInStorage = false;
+    this.archivedLiveRuntimes.add(agentId);
+    let stored: StoredAgentRecord | null = null;
+    let archivedRecord: ArchivedStoredAgentRecord;
+    try {
+      await this.awaitPendingAttentionMutations(agentId);
+      await this.registry.applySnapshot(agent, {
+        internal: agent.internal,
+      });
+      stored = await this.registry.get(agentId);
+      if (!stored) {
+        throw new Error(`Agent ${agentId} not found in storage after snapshot`);
+      }
+      if (stored.archivedAt) {
+        persistedInStorage = true;
+      }
+
+      const effectiveArchivedAt = requestedArchivedAt ?? new Date().toISOString();
+      archivedRecord = await this.persistArchivedRecord(stored, {
+        archivedAt: stored.archivedAt ?? effectiveArchivedAt,
+        updatedAt: effectiveArchivedAt,
+        onPersisted: () => {
+          persistedInStorage = true;
+        },
+      });
+    } catch (error) {
+      if (!wasArchivedLive && !persistedInStorage) {
+        this.archivedLiveRuntimes.delete(agentId);
+      }
+      throw error;
     }
 
-    const archivedRecord = await this.markRecordArchived(stored, requestedArchivedAt);
-    const { archivedAt } = archivedRecord;
     agent.updatedAt = new Date(archivedRecord.updatedAt);
-    await this.closeAgentRuntime(agentId);
-    await this.syncNativeArchiveState(stored.provider, stored.persistence, "archive");
-    // The history and provider children stay: an archived chat reads them without its provider.
-    this.paseoToolPolicies.delete(agentId);
+    agent.attention = { requiresAttention: false };
+    this.recordAttentionState(agentId, agent.attention);
+    this.emitState(agent, { persist: false });
+    await this.fireAgentArchived(agentId);
+    return { stored, archivedRecord };
+  }
 
-    await this.cascadeArchiveChildren(archivedRecord);
-    this.runs.discardAgentHistory(agentId);
+  private async archiveLiveAgentUnlocked(
+    agent: LiveManagedAgent,
+    requestedArchivedAt?: string,
+    options?: {
+      onCommit?: (result: { archivedAt: string }) => void;
+      onCommitError?: (error: unknown) => void;
+      requireCloseBeforeCommit?: boolean;
+      cancelRunning?: boolean;
+    },
+  ): Promise<{ archivedAt: string }> {
+    const agentId = agent.id;
+    const { stored, archivedRecord } = await this.commitLiveArchiveRecordUnlocked(
+      agent,
+      requestedArchivedAt,
+    );
+    const { archivedAt } = archivedRecord;
+
+    const cascade = this.cascadeArchiveChildren(archivedRecord, {
+      cancelRunning: options?.cancelRunning ?? false,
+    });
+    let cascadeCommitError: unknown;
+    let hasCascadeCommitError = false;
+    try {
+      await cascade.committed;
+    } catch (error) {
+      cascadeCommitError = error;
+      hasCascadeCommitError = true;
+      options?.onCommitError?.(error);
+    }
+    if (!hasCascadeCommitError && !options?.requireCloseBeforeCommit) {
+      options?.onCommit?.({ archivedAt });
+    }
+
+    // Stage 2: Physical teardown (still inside this agent's lifecycle lane).
+    // Runs even when cascade.committed failed, because this parent's archivedAt is
+    // already durably persisted and archivedLiveRuntimes is set.
+    try {
+      await this.closeAgentRuntime(agentId);
+      if (!hasCascadeCommitError && options?.requireCloseBeforeCommit) {
+        options?.onCommit?.({ archivedAt });
+      }
+      await this.syncNativeArchiveState(stored.provider, stored.persistence, "archive");
+      // The history and provider children stay: an archived chat reads them without its provider.
+      this.paseoToolPolicies.delete(agentId);
+      this.runs.discardAgentHistory(agentId);
+    } catch (teardownError) {
+      if (hasCascadeCommitError) {
+        this.logger.error(
+          { err: teardownError, agentId },
+          "Parent archive teardown failed after child cascade commit failure",
+        );
+      } else {
+        await cascade.settled.catch(() => undefined);
+        throw teardownError;
+      }
+    }
+
+    if (hasCascadeCommitError) {
+      await cascade.settled.catch(() => undefined);
+      throw cascadeCommitError;
+    }
+    await cascade.settled;
 
     return { archivedAt };
   }
@@ -4468,33 +4712,123 @@ export class AgentManager {
   // label pointing back at the caller. Archiving the parent cascades to those
   // children so subagent fleets don't outlive their orchestrator. Detached
   // handoff agents omit this label, so they stand outside the cascade.
-  private async cascadeArchiveChildren(
+  private cascadeArchiveChildren(
     parent: Pick<ArchivedStoredAgentRecord, "id" | "workspaceId" | "archivedAt">,
-  ): Promise<void> {
+    options?: { cancelRunning?: boolean },
+  ): { committed: Promise<void>; settled: Promise<void> } {
     const registry = this.registry;
-    if (!registry) {
-      return;
-    }
+    const cancelRunning = options?.cancelRunning ?? false;
     const parentAgentId = parent.id;
-    const records = await registry.listActive();
-    for (const record of records) {
-      if (record.archivedAt) {
-        continue;
+    const childSettled: Array<Promise<void>> = [];
+
+    const committed = (async () => {
+      const seenChildIds = new Set<string>();
+      const candidateStoredChildIds: string[] = [];
+      if (registry) {
+        const records = await registry.listActive();
+        for (const record of records) {
+          if (
+            !record.archivedAt &&
+            record.labels?.[PARENT_AGENT_ID_LABEL] === parentAgentId &&
+            !seenChildIds.has(record.id)
+          ) {
+            seenChildIds.add(record.id);
+            candidateStoredChildIds.push(record.id);
+          }
+        }
       }
-      if (record.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId) {
-        continue;
+
+      await mapWithConcurrency(
+        candidateStoredChildIds,
+        ARCHIVE_CASCADE_CONCURRENCY,
+        async (childId) => {
+          const handle = this.enqueueCascadeChild(childId, parent, { cancelRunning });
+          childSettled.push(handle.settled);
+          await handle.committed;
+        },
+      );
+
+      // Internal children never reach storage, so the scan above cannot see them.
+      // They have no tab to keep open and no listing to detach into, so they
+      // always archive with the parent.
+      const candidateInternalChildIds: string[] = [];
+      for (const child of this.agents.values()) {
+        if (
+          child.internal &&
+          getParentAgentIdFromLabels(child.labels) === parentAgentId &&
+          !seenChildIds.has(child.id)
+        ) {
+          seenChildIds.add(child.id);
+          candidateInternalChildIds.push(child.id);
+        }
       }
-      const child = await registry.get(record.id);
-      if (!child || child.archivedAt || child.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId) {
-        continue;
-      }
-      await this.runLifecycleMutation(child.id, async () => {
-        const currentChild = await registry.get(child.id);
+
+      await mapWithConcurrency(
+        candidateInternalChildIds,
+        ARCHIVE_CASCADE_CONCURRENCY,
+        async (childId) => {
+          const handle = this.enqueueCascadeInternalChild(childId, parent, { cancelRunning });
+          childSettled.push(handle.settled);
+          await handle.committed;
+        },
+      );
+    })();
+
+    const settled = committed.then(
+      async () => {
+        await Promise.all(childSettled);
+        return undefined;
+      },
+      async (error) => {
+        await Promise.allSettled(childSettled);
+        throw error;
+      },
+    );
+    void committed.catch(() => undefined);
+    void settled.catch(() => undefined);
+
+    return { committed, settled };
+  }
+
+  private enqueueCascadeChild(
+    childId: string,
+    parent: Pick<ArchivedStoredAgentRecord, "id" | "workspaceId" | "archivedAt">,
+    options: { cancelRunning: boolean },
+  ): { committed: Promise<void>; settled: Promise<void> } {
+    let resolveCommitDeferred!: () => void;
+    let rejectCommitDeferred!: (error: unknown) => void;
+    const committed = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolveCommitDeferred = resolvePromise;
+      rejectCommitDeferred = rejectPromise;
+    });
+    void committed.catch(() => undefined);
+
+    let commitSettled = false;
+    const resolveCommit = () => {
+      if (commitSettled) return;
+      commitSettled = true;
+      resolveCommitDeferred();
+    };
+    const rejectCommit = (error: unknown) => {
+      if (commitSettled) return;
+      commitSettled = true;
+      rejectCommitDeferred(error);
+    };
+
+    const { result: settled } = this.enqueueLifecycleMutation(childId, async () => {
+      try {
+        const registry = this.registry;
+        if (!registry) {
+          resolveCommit();
+          return;
+        }
+        const currentChild = await registry.get(childId);
         if (
           !currentChild ||
           currentChild.archivedAt ||
-          currentChild.labels?.[PARENT_AGENT_ID_LABEL] !== parentAgentId
+          currentChild.labels?.[PARENT_AGENT_ID_LABEL] !== parent.id
         ) {
+          resolveCommit();
           return;
         }
         if (shouldDetachFromArchivedParent(parent, currentChild)) {
@@ -4502,56 +4836,121 @@ export class AgentManager {
           if (!detached.live) {
             this.dispatchStoredAgentState(detached.record);
           }
-        } else if (this.agents.has(currentChild.id)) {
-          await this.archiveAgentUnlocked(currentChild.id, parent.archivedAt);
-        } else {
-          await this.archiveSnapshotUnlocked(currentChild.id, parent.archivedAt);
-        }
-      });
-    }
-    // Internal children never reach storage, so the scan above cannot see them.
-    // They have no tab to keep open and no listing to detach into, so they
-    // always archive with the parent.
-    for (const child of Array.from(this.agents.values())) {
-      if (!child.internal || getParentAgentIdFromLabels(child.labels) !== parentAgentId) {
-        continue;
-      }
-      await this.runLifecycleMutation(child.id, async () => {
-        const current = this.agents.get(child.id);
-        if (!current || getParentAgentIdFromLabels(current.labels) !== parentAgentId) {
+          resolveCommit();
           return;
         }
-        await this.archiveAgentUnlocked(current.id, parent.archivedAt);
-      });
-    }
-  }
 
-  private async markRecordArchived(
-    record: StoredAgentRecord,
-    archivedAt = new Date().toISOString(),
-  ): Promise<ArchivedStoredAgentRecord> {
-    const archivedRecord = await this.persistArchivedRecord(record, {
-      archivedAt: record.archivedAt ?? archivedAt,
-      updatedAt: archivedAt,
+        let requireCloseBeforeCommit = false;
+        if (options.cancelRunning && this.agents.has(currentChild.id)) {
+          if (this.hasInFlightRun(currentChild.id)) {
+            const cancel = await this.cancelAgentRun(currentChild.id);
+            if (cancel.status === "refused") {
+              requireCloseBeforeCommit = true;
+            }
+          }
+          await this.clearAgentAttention(currentChild.id).catch(() => undefined);
+        }
+
+        if (this.agents.has(currentChild.id)) {
+          await this.archiveAgentUnlocked(currentChild.id, parent.archivedAt, {
+            onCommit: () => resolveCommit(),
+            onCommitError: rejectCommit,
+            requireCloseBeforeCommit,
+            cancelRunning: options.cancelRunning,
+          });
+        } else {
+          await this.archiveSnapshotUnlocked(currentChild.id, parent.archivedAt, {
+            onCommit: () => resolveCommit(),
+            onCommitError: rejectCommit,
+            cancelRunning: options.cancelRunning,
+          });
+        }
+        resolveCommit();
+      } catch (error) {
+        rejectCommit(error);
+        throw error;
+      }
     });
 
-    if (this.agents.has(record.id)) {
-      this.notifyAgentState(record.id);
-    } else if (!archivedRecord.internal) {
-      this.dispatchStoredAgentState(archivedRecord);
-    }
+    // Intentionally omit `tail.archive`: this lane may detach or skip the child
+    // instead of archiving it, and any concurrent explicit archive queues behind
+    // `tail.settled` to observe the accurate post-lane state.
+    const observedReap = settled.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.trackArchiveReapTask(observedReap);
 
-    await this.fireAgentArchived(record.id);
+    return { committed, settled };
+  }
 
-    return archivedRecord;
+  private enqueueCascadeInternalChild(
+    childId: string,
+    parent: Pick<ArchivedStoredAgentRecord, "id" | "workspaceId" | "archivedAt">,
+    options: { cancelRunning: boolean },
+  ): { committed: Promise<void>; settled: Promise<void> } {
+    let resolveCommitDeferred!: () => void;
+    let rejectCommitDeferred!: (error: unknown) => void;
+    const committed = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolveCommitDeferred = resolvePromise;
+      rejectCommitDeferred = rejectPromise;
+    });
+    void committed.catch(() => undefined);
+
+    let commitSettled = false;
+    const resolveCommit = () => {
+      if (commitSettled) return;
+      commitSettled = true;
+      resolveCommitDeferred();
+    };
+    const rejectCommit = (error: unknown) => {
+      if (commitSettled) return;
+      commitSettled = true;
+      rejectCommitDeferred(error);
+    };
+
+    const { result: settled } = this.enqueueLifecycleMutation(childId, async () => {
+      try {
+        const current = this.agents.get(childId);
+        if (
+          !current ||
+          !current.internal ||
+          getParentAgentIdFromLabels(current.labels) !== parent.id
+        ) {
+          resolveCommit();
+          return;
+        }
+        await this.archiveAgentUnlocked(current.id, parent.archivedAt, {
+          onCommit: () => resolveCommit(),
+          onCommitError: rejectCommit,
+          cancelRunning: options.cancelRunning,
+        });
+        resolveCommit();
+      } catch (error) {
+        rejectCommit(error);
+        throw error;
+      }
+    });
+
+    const observedReap = settled.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.trackArchiveReapTask(observedReap);
+
+    return { committed, settled };
   }
 
   private async persistArchivedRecord(
     record: StoredAgentRecord,
-    options: { archivedAt: string; updatedAt: string },
+    options: { archivedAt: string; updatedAt: string; onPersisted?: () => void },
   ): Promise<ArchivedStoredAgentRecord> {
     const archivedRecord = buildArchivedAgentRecord(record, options);
     await this.requireRegistry().upsert(archivedRecord);
+    options.onPersisted?.();
+    if (!archivedRecord.internal) {
+      this.agentActivityHooks?.onArchiveStateChanged(archivedRecord.id, true);
+    }
     if (!record.archivedAt && !record.internal) {
       this.pluginLifecycle?.emit("agent.archive.after", {
         agent: describeHookAgent(archivedRecord),
@@ -5047,14 +5446,42 @@ export class AgentManager {
   }
 
   async clearAgentAttention(agentId: string): Promise<void> {
+    this.agentActivityHooks?.clearDeferredFinish(agentId);
     return this.runAttentionMutation(agentId, () => this.clearAgentAttentionInLane(agentId));
   }
 
+  raiseDeferredFinishAttention(agentId: string): void {
+    const agent = this.agents.get(agentId);
+    if (
+      !agent ||
+      !raisesAttention(agent) ||
+      this.archivedLiveRuntimes.has(agentId) ||
+      agent.lifecycle !== "idle" ||
+      this.hasInFlightRun(agentId) ||
+      agent.attention.requiresAttention
+    ) {
+      return;
+    }
+
+    agent.attention = {
+      requiresAttention: true,
+      attentionReason: "finished",
+      attentionTimestamp: new Date(),
+    };
+    this.recordAttentionState(agent.id, agent.attention);
+    this.emitState(agent);
+    this.broadcastAgentAttention(agent, "finished");
+  }
+
   private async clearAgentAttentionInLane(agentId: string): Promise<void> {
+    this.agentActivityHooks?.clearDeferredFinish(agentId);
     const agent = this.agents.get(agentId);
     if (agent) {
       if (agent.attention.requiresAttention) {
-        if ((await this.registry?.get(agentId))?.archivedAt) {
+        if (
+          this.archivedLiveRuntimes.has(agentId) ||
+          (await this.registry?.get(agentId))?.archivedAt
+        ) {
           return;
         }
         agent.attention = { requiresAttention: false };
@@ -5097,6 +5524,13 @@ export class AgentManager {
   private async markAgentUnreadInLane(agentId: string): Promise<void> {
     const liveAgent = this.agents.get(agentId);
     if (liveAgent) {
+      if (
+        this.archivedLiveRuntimes.has(agentId) ||
+        (await this.registry?.get(agentId))?.archivedAt ||
+        this.archivedLiveRuntimes.has(agentId)
+      ) {
+        throw new Error(`Agent is no longer settled and read: ${agentId}`);
+      }
       const attentionReason = unreadAttentionReason(liveAgent.lifecycle);
       const hasPendingPermissions = liveAgent.pendingPermissions.size > 0;
       const canMarkUnread =
@@ -5199,12 +5633,21 @@ export class AgentManager {
   private async archiveSnapshotUnlocked(
     agentId: string,
     archivedAt: string,
+    options?: {
+      onCommit?: (result: { archivedAt: string }) => void;
+      onCommitError?: (error: unknown) => void;
+      cancelRunning?: boolean;
+    },
   ): Promise<StoredAgentRecord> {
     const registry = this.requireRegistry();
     // A stored-only archive can have waited behind a persisted resume. Reuse the
     // live archive transition so its newly acquired runtime is closed as well.
     if (this.agents.has(agentId)) {
-      await this.archiveAgentUnlocked(agentId, archivedAt);
+      await this.archiveAgentUnlocked(agentId, archivedAt, {
+        onCommit: options?.onCommit,
+        onCommitError: options?.onCommitError,
+        cancelRunning: options?.cancelRunning,
+      });
       const archivedRecord = await registry.get(agentId);
       if (!archivedRecord) throw new Error(`Agent not found: ${agentId}`);
       return archivedRecord;
@@ -5215,13 +5658,12 @@ export class AgentManager {
       throw new Error(`Agent not found: ${agentId}`);
     }
 
-    // Archiving is the agent's latest change, as markRecordArchived records it for a loaded agent.
+    // Stage 1: Durable lifecycle commit.
+    // Archiving is the agent's latest change, matching a live archive commit.
     const nextRecord = await this.persistArchivedRecord(record, {
       archivedAt,
       updatedAt: archivedAt,
     });
-
-    await this.syncNativeArchiveState(record.provider, record.persistence, "archive");
 
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
@@ -5229,7 +5671,29 @@ export class AgentManager {
     if (!nextRecord.internal) this.dispatchStoredAgentState(nextRecord);
 
     await this.fireAgentArchived(agentId);
-    await this.cascadeArchiveChildren(nextRecord);
+    const cascade = this.cascadeArchiveChildren(nextRecord, {
+      cancelRunning: options?.cancelRunning ?? false,
+    });
+    let cascadeCommitError: unknown;
+    let hasCascadeCommitError = false;
+    try {
+      await cascade.committed;
+    } catch (error) {
+      cascadeCommitError = error;
+      hasCascadeCommitError = true;
+      options?.onCommitError?.(error);
+    }
+    if (!hasCascadeCommitError) {
+      options?.onCommit?.({ archivedAt: nextRecord.archivedAt });
+    }
+
+    // Stage 2: Best-effort provider archive mirror (still inside this agent's lifecycle lane).
+    await this.syncNativeArchiveState(record.provider, record.persistence, "archive");
+    if (hasCascadeCommitError) {
+      await cascade.settled.catch(() => undefined);
+      throw cascadeCommitError;
+    }
+    await cascade.settled;
 
     return nextRecord;
   }
@@ -5273,6 +5737,10 @@ export class AgentManager {
         updatedAt: new Date().toISOString(),
       };
       await registry.upsert(nextRecord);
+      this.archivedLiveRuntimes.delete(agentId);
+      if (!nextRecord.internal) {
+        this.agentActivityHooks?.onArchiveStateChanged(agentId, false);
+      }
     } catch (error) {
       if (closedAgent) {
         this.emitState(closedAgent, { persist: false });
@@ -5496,13 +5964,17 @@ export class AgentManager {
     return true;
   }
 
+  private isRuntimeClosingForDispatch(agentId: string): boolean {
+    return this.collectingRuntimes.has(agentId) || this.archivedLiveRuntimes.has(agentId);
+  }
+
   private async findOutOfBandRecipient(agentId: string): Promise<ActiveManagedAgent | null> {
     const live = this.agents.get(agentId);
-    const collecting = this.collectingRuntimes.has(agentId);
-    if (live?.session && !collecting && !this.historySessions.has(live.session)) {
+    const closing = this.isRuntimeClosingForDispatch(agentId);
+    if (live?.session && !closing && !this.historySessions.has(live.session)) {
       return live;
     }
-    if (collecting || !live) {
+    if (closing || !live) {
       await this.waitForAgentClose(agentId);
       const storage = this.requireRegistry();
       // Normal dispatch owns unarchiving. Decline without loading archived history.
@@ -5801,9 +6273,13 @@ export class AgentManager {
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     await this.waitForAgentClose(agentId);
-    await ensureAgentLoaded(agentId, {
+    const storage = this.requireRegistry();
+    if ((await storage.get(agentId))?.archivedAt) {
+      throw new Error(`Agent is archived: ${agentId}`);
+    }
+    await ensureUnarchivedAgentLoaded(agentId, {
       agentManager: this,
-      agentStorage: this.requireRegistry(),
+      agentStorage: storage,
       logger: this.logger,
     });
     yield* this.streamAgent(agentId, prompt, options, promptStart);
@@ -5815,7 +6291,7 @@ export class AgentManager {
     options?: AgentPromptSubmissionOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
-    if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
+    if (this.isRuntimeClosingForDispatch(agentId) || (!this.agents.has(agentId) && this.registry))
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);
     if (this.historySessions.has(existingAgent.session))
@@ -5895,6 +6371,7 @@ export class AgentManager {
       this.runs.settleForegroundStart(pendingRun, { status: "started", turnId });
       agent.activeForegroundTurnId = turnId;
       this.openActiveTurn(agent, turnId, turnStartedAt);
+      this.agentActivityHooks?.clearDeferredFinish(agent.id);
       agent.attention = { requiresAttention: false };
       this.recordAttentionState(agent.id, agent.attention);
       agent.lifecycle = "running";
@@ -6503,6 +6980,7 @@ export class AgentManager {
 
   /** Stop the running turn. Nothing replaces it, so `onStop` listeners hear about it first. */
   cancelAgentRun(agentId: string): Promise<AgentRunCancellationResult> {
+    this.agentActivityHooks?.clearDeferredFinish(agentId);
     return this.cancelRun(agentId, "stop");
   }
 
@@ -6518,6 +6996,9 @@ export class AgentManager {
     try {
       return await cancellation;
     } finally {
+      if (cause === "stop") {
+        this.agentActivityHooks?.clearDeferredFinish(agentId);
+      }
       if (this.pendingCancellations.get(agentId) === cancellation) {
         this.pendingCancellations.delete(agentId);
       }
@@ -6538,6 +7019,7 @@ export class AgentManager {
         : { status: "not_running" };
     }
     if (cause === "stop") {
+      this.agentActivityHooks?.clearDeferredFinish(agentId);
       for (const listener of this.stopListeners) listener(agentId);
     }
 
@@ -6865,6 +7347,7 @@ export class AgentManager {
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
+    this.archivedLiveRuntimes.delete(agentId);
     await this.discardRetainedAgentState(agentId);
   }
 
@@ -7564,6 +8047,7 @@ export class AgentManager {
     await this.timeline.settled({ agentId: agent.id });
     this.timeline.releaseActiveBuffer(agent.id);
     this.agents.delete(agent.id);
+    this.archivedLiveRuntimes.delete(agent.id);
     this.previousStatuses.delete(agent.id);
     if (agent.unsubscribeSession) {
       agent.unsubscribeSession();
@@ -7637,6 +8121,9 @@ export class AgentManager {
   }
 
   private enqueueSessionEvent(agentId: string, event: AgentStreamEvent): void {
+    if (event.type === "turn_started") {
+      this.agentActivityHooks?.clearDeferredFinish(agentId);
+    }
     this.logger.trace(
       {
         agentId,
@@ -8011,6 +8498,9 @@ export class AgentManager {
         } else if (terminalDisposition !== "stale" && !agent.activeForegroundTurnId) {
           // Publish autonomous readiness only after the tracked run has settled.
           this.emitState(agent);
+        }
+        if (event.type === "turn_canceled" && terminalDisposition !== "stale") {
+          this.agentActivityHooks?.clearDeferredFinish(agent.id);
         }
       }
 
@@ -9005,6 +9495,7 @@ export class AgentManager {
     if (eventTurnId) {
       this.openActiveTurn(agent, eventTurnId, new Date());
     }
+    this.agentActivityHooks?.clearDeferredFinish(agent.id);
     agent.lastError = undefined;
     // Nobody read the agent, so an unread finish stays unread. Clearing it would make every
     // turn the agent starts on its own, such as a reaction to background output, notify again.
@@ -9078,7 +9569,11 @@ export class AgentManager {
     const hadPendingPermissions = agent.pendingPermissions.size > 0;
     agent.pendingPermissions.set(event.request.id, event.request);
     this.refreshSessionPersistence(agent);
-    if (!hadPendingPermissions && raisesAttention(agent)) {
+    if (
+      !hadPendingPermissions &&
+      raisesAttention(agent) &&
+      !this.archivedLiveRuntimes.has(agent.id)
+    ) {
       this.broadcastAgentAttention(agent, "permission");
     }
     this.emitState(agent);
@@ -9445,7 +9940,7 @@ export class AgentManager {
     // Track the new status
     this.previousStatuses.set(agent.id, currentStatus);
 
-    if (!raisesAttention(agent)) {
+    if (!raisesAttention(agent) || this.archivedLiveRuntimes.has(agent.id)) {
       return;
     }
 
@@ -9455,6 +9950,10 @@ export class AgentManager {
     }
 
     const finished = previousStatus === "running" && currentStatus === "idle";
+    if (finished && this.agentActivityHooks?.shouldSuppressFinishAttention(agent.id)) {
+      return;
+    }
+
     if (agent.attention.requiresAttention) {
       // The unread finish stays the same; the notifier knows whether the user was told about it.
       if (finished && agent.attention.attentionReason === "finished") {
@@ -9478,7 +9977,8 @@ export class AgentManager {
   // it, including one that keeps the lifecycle at "error". An error outranks an unread finish,
   // which would otherwise make the failure look green.
   private raiseErrorAttention(agent: ManagedAgent): void {
-    if (!raisesAttention(agent)) {
+    this.agentActivityHooks?.clearDeferredFinish(agent.id);
+    if (!raisesAttention(agent) || this.archivedLiveRuntimes.has(agent.id)) {
       return;
     }
     if (agent.attention.requiresAttention && agent.attention.attentionReason !== "finished") {
@@ -9520,37 +10020,46 @@ export class AgentManager {
     return result;
   }
 
+  private trackArchiveReapTask(task: Promise<void>): void {
+    this.archiveReapTasks.add(task);
+    void task.finally(() => {
+      this.archiveReapTasks.delete(task);
+    });
+  }
+
   /**
    * Flush any background persistence work (best-effort).
    */
   async flush(): Promise<void> {
-    await this.flushTasks({ includeAgentRegistrations: false });
+    await this.flushTasks({ includeAgentRegistrations: false, includeArchiveReaps: false });
   }
 
   /**
-   * Flush persistence and agent registrations that crossed the synchronous
-   * shutdown barrier. Those registrations own provider sessions until they
-   * either install them or close them.
+   * Flush persistence, agent registrations, and background archive reaps that crossed
+   * the synchronous shutdown barrier.
    */
   async flushForShutdown(): Promise<void> {
-    await this.flushTasks({ includeAgentRegistrations: true });
+    await this.flushTasks({ includeAgentRegistrations: true, includeArchiveReaps: true });
   }
 
-  private async flushTasks(options: { includeAgentRegistrations: boolean }): Promise<void> {
+  private async flushTasks(options: {
+    includeAgentRegistrations: boolean;
+    includeArchiveReaps: boolean;
+  }): Promise<void> {
     this.agentStreamCoalescer.flushAll();
     // Drain tasks, including tasks spawned while awaiting.
     while (
       this.attentionMutationTails.size > 0 ||
       this.backgroundTasks.size > 0 ||
-      (options.includeAgentRegistrations && this.agentRegistrationTasks.size > 0)
+      (options.includeAgentRegistrations && this.agentRegistrationTasks.size > 0) ||
+      (options.includeArchiveReaps && this.archiveReapTasks.size > 0)
     ) {
-      const pending = options.includeAgentRegistrations
-        ? [
-            ...this.attentionMutationTails.values(),
-            ...this.backgroundTasks,
-            ...this.agentRegistrationTasks,
-          ]
-        : [...this.attentionMutationTails.values(), ...this.backgroundTasks];
+      const pending = [
+        ...this.attentionMutationTails.values(),
+        ...this.backgroundTasks,
+        ...(options.includeAgentRegistrations ? this.agentRegistrationTasks : []),
+        ...(options.includeArchiveReaps ? this.archiveReapTasks : []),
+      ];
       await Promise.allSettled(pending);
     }
   }
@@ -9560,7 +10069,12 @@ export class AgentManager {
     reason: "finished" | "error" | "permission",
   ): void {
     if (isDelegatedAgent(agent)) {
-      return;
+      if (
+        reason !== "permission" ||
+        !this.agentActivityHooks?.shouldBroadcastDelegatedPermission(agent.id)
+      ) {
+        return;
+      }
     }
 
     this.onAgentAttention?.({
@@ -9822,31 +10336,6 @@ export class AgentManager {
       : next;
   }
 
-  private recordAttachedPluginMcpServers(
-    agentId: string,
-    mcpServers: AgentSessionConfig["mcpServers"],
-    mcpServerOwners: Record<string, string> | undefined,
-  ): void {
-    const entries: RuntimePluginMcpServerInfo[] = [];
-    for (const [name, serverConfig] of Object.entries(mcpServers ?? {})) {
-      const entry: RuntimePluginMcpServerInfo = {
-        name,
-        transport:
-          serverConfig.type === "stdio" ||
-          serverConfig.type === "http" ||
-          serverConfig.type === "sse"
-            ? serverConfig.type
-            : "unknown",
-      };
-      const owner = mcpServerOwners?.[name];
-      if (owner) entry.owner = owner;
-      entries.push(entry);
-    }
-    if (entries.length > 0) {
-      this.attachedPluginMcpServers.set(agentId, entries);
-    }
-  }
-
   private async buildLaunchContext(
     agentId: string,
     client: AgentClient,
@@ -9893,7 +10382,6 @@ export class AgentManager {
         appendSystemPrompt = transformed.appendSystemPrompt;
         mcpServers = transformed.mcpServers;
         mcpServerOwners = transformed.mcpServerOwners;
-        this.recordAttachedPluginMcpServers(agentId, mcpServers, mcpServerOwners);
       }
       // launchAgent discards this open when the wrap is refused, so a running session keeps its tools.
       if (wrap) await requireLaunchWrap(client);

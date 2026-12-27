@@ -23,8 +23,19 @@ export function useArchiveSubagent(): (address: AgentAddress) => void {
       void requestArchiveSubagent(
         { serverId, subagentId },
         {
-          getSubagent: (id): ResolveArchiveSubagentDialogInput | undefined =>
-            useSessionStore.getState().sessions[serverId]?.agents?.get(id),
+          getSubagent: (id): ResolveArchiveSubagentDialogInput | undefined => {
+            const session = useSessionStore.getState().sessions[serverId];
+            const agent = session?.agents?.get(id) ?? session?.agentDetails?.get(id);
+            if (!agent) return undefined;
+            return {
+              title: agent.title,
+              status: agent.status,
+              isTurnActive: agent.turn.phase === "open",
+              backgroundWork: agent.backgroundWork,
+              activity: agent.activity,
+              pendingPermissionCount: agent.pendingPermissions.length,
+            };
+          },
           confirm: confirmDialog,
           archiveAgent,
           reportError: (error) => {

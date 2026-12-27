@@ -3,9 +3,12 @@ import { describe, expect, test } from "vitest";
 
 import type { AgentTimelineRow } from "./agent-manager.js";
 import {
+  TimelineProjection,
+  isAdaptiveVisibleTimelineRow,
   projectTimelineRows,
   selectTimelineWindowByProjectedLimit,
 } from "./timeline-projection.js";
+import { resolveTimelinePagePlan } from "./timeline/internal/fetch-page.js";
 
 describe("projectTimelineRows", () => {
   test("merges adjacent assistant chunks in projected mode", () => {
@@ -1080,5 +1083,283 @@ describe("selectProjectedTimelinePage", () => {
 
     expect(page.entries.some((entry) => entry.item.type === "tool_call")).toBe(true);
     expect(page.endSeq).toBe(501);
+  });
+});
+
+describe("adaptive visible-message windowing", () => {
+  function buildHeavyToolRows(): AgentTimelineRow[] {
+    const rows: AgentTimelineRow[] = [];
+    let seq = 1;
+    for (let turn = 1; turn <= 5; turn += 1) {
+      const turnId = `t-${turn}`;
+      rows.push({
+        seq: seq++,
+        turnId,
+        timestamp: new Date(1000 + seq).toISOString(),
+        item: { type: "user_message", text: `Prompt ${turn}` },
+      });
+      // 24 process rows per turn (12 reasoning + 12 completed tool calls = 120 total across 5 turns)
+      for (let step = 1; step <= 12; step += 1) {
+        rows.push({
+          seq: seq++,
+          turnId,
+          timestamp: new Date(1000 + seq).toISOString(),
+          item: { type: "reasoning", text: `Thinking ${turn}.${step}` },
+        });
+        rows.push({
+          seq: seq++,
+          turnId,
+          timestamp: new Date(1000 + seq).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: `call-${turn}-${step}`,
+            name: "shell",
+            status: "completed",
+            error: null,
+            detail: { type: "shell", command: `echo ${turn}-${step}` },
+          },
+        });
+      }
+      // Blank/whitespace assistant_message must NOT count as a visible message.
+      rows.push({
+        seq: seq++,
+        turnId,
+        timestamp: new Date(1000 + seq).toISOString(),
+        item: { type: "assistant_message", text: "   \n\t  ", messageId: `blank-${turn}` },
+      });
+      rows.push({
+        seq: seq++,
+        turnId,
+        timestamp: new Date(1000 + seq).toISOString(),
+        item: { type: "assistant_message", text: `Reply ${turn}`, messageId: `reply-${turn}` },
+      });
+    }
+    return rows;
+  }
+
+  test("tail expands past base limit to collect targetVisibleMessages ignoring tool/reasoning/blank assistant rows", () => {
+    const rows = buildHeavyToolRows();
+    const projection = new TimelineProjection(rows);
+    const bounds = { minSeq: 1, maxSeq: rows[rows.length - 1]!.seq };
+
+    const fixedTail = projection.selectPage({ direction: "tail", bounds, limit: 40 });
+    const fixedVisible = fixedTail.entries.filter((e) =>
+      isAdaptiveVisibleTimelineRow(
+        e.item.type,
+        e.item.type === "assistant_message" ? e.item.text : undefined,
+      ),
+    );
+    expect(fixedVisible.length).toBeLessThan(8);
+
+    const adaptiveTail = projection.selectPage({
+      direction: "tail",
+      bounds,
+      limit: 40,
+      targetVisibleMessages: 8,
+      maxRawRows: 400,
+    });
+    const adaptiveVisible = adaptiveTail.entries.filter((e) =>
+      isAdaptiveVisibleTimelineRow(
+        e.item.type,
+        e.item.type === "assistant_message" ? e.item.text : undefined,
+      ),
+    );
+    expect(adaptiveVisible).toHaveLength(8);
+    expect(adaptiveTail.hasOlder).toBe(true);
+    expect(adaptiveTail.hasNewer).toBe(false);
+
+    // maxRawRows caps the scan when targetVisibleMessages cannot be satisfied within cap.
+    const cappedTail = projection.selectPage({
+      direction: "tail",
+      bounds,
+      limit: 20,
+      targetVisibleMessages: 8,
+      maxRawRows: 50,
+    });
+    expect(cappedTail.entries).toHaveLength(50);
+
+    // limit: 0 stays unlimited even if targetVisibleMessages is present.
+    const allTail = projection.selectPage({
+      direction: "tail",
+      bounds,
+      limit: 0,
+      targetVisibleMessages: 8,
+      maxRawRows: 50,
+    });
+    expect(allTail.entries).toHaveLength(projection.size);
+  });
+
+  test("tail preserves spanStart coverage for both wholeTurns modes and before preserves splicing", () => {
+    const rows: AgentTimelineRow[] = [
+      {
+        seq: 1,
+        turnId: "t1",
+        timestamp: "2026-02-13T00:00:01.000Z",
+        item: { type: "user_message", text: "u1" },
+      },
+      {
+        seq: 2,
+        turnId: "t1",
+        timestamp: "2026-02-13T00:00:02.000Z",
+        item: {
+          type: "tool_call",
+          callId: "wide-call",
+          name: "shell",
+          status: "running",
+          error: null,
+          detail: { type: "shell", command: "sleep 1" },
+        },
+      },
+      {
+        seq: 3,
+        turnId: "t1",
+        timestamp: "2026-02-13T00:00:03.000Z",
+        item: { type: "assistant_message", text: "mid" },
+      },
+      {
+        seq: 4,
+        turnId: "t1",
+        timestamp: "2026-02-13T00:00:04.000Z",
+        item: { type: "reasoning", text: "r1" },
+      },
+      {
+        seq: 5,
+        turnId: "t1",
+        timestamp: "2026-02-13T00:00:05.000Z",
+        item: {
+          type: "tool_call",
+          callId: "wide-call",
+          name: "shell",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "sleep 1", exitCode: 0 },
+        },
+      },
+      {
+        seq: 6,
+        turnId: "t2",
+        timestamp: "2026-02-13T00:00:06.000Z",
+        item: { type: "user_message", text: "u2" },
+      },
+      {
+        seq: 7,
+        turnId: "t2",
+        timestamp: "2026-02-13T00:00:07.000Z",
+        item: { type: "reasoning", text: "r2" },
+      },
+      {
+        seq: 8,
+        turnId: "t2",
+        timestamp: "2026-02-13T00:00:08.000Z",
+        item: { type: "assistant_message", text: "a2" },
+      },
+    ];
+    const projection = new TimelineProjection(rows);
+    const bounds = { minSeq: 1, maxSeq: 8 };
+
+    // Target 3 visible messages stops at seq 3 ("mid"), which sits inside wide-call's span [2..5].
+    // selectTail with wholeTurns=false MUST expand to span start (seq 2).
+    const tailNoWholeTurns = projection.selectPage({
+      direction: "tail",
+      bounds,
+      limit: 2,
+      wholeTurns: false,
+      targetVisibleMessages: 3,
+      maxRawRows: 400,
+    });
+    expect(tailNoWholeTurns.startSeq).toBe(2);
+    expect(tailNoWholeTurns.entries[0]?.seqStart).toBe(2);
+
+    // selectTail with wholeTurns=true expands further to turn trigger seq 1 ("u1").
+    const tailWholeTurns = projection.selectPage({
+      direction: "tail",
+      bounds,
+      limit: 2,
+      wholeTurns: true,
+      targetVisibleMessages: 3,
+      maxRawRows: 400,
+    });
+    expect(tailWholeTurns.startSeq).toBe(1);
+
+    // selectBefore with wholeTurns=false MUST keep exact endSeq === cursorSeq - 1 for splicing.
+    const beforePage = projection.selectPage({
+      direction: "before",
+      bounds,
+      cursorSeq: 6,
+      limit: 1,
+      wholeTurns: false,
+      targetVisibleMessages: 2,
+      maxRawRows: 400,
+    });
+    expect(beforePage.endSeq).toBe(5);
+    expect(beforePage.startSeq).toBe(1);
+  });
+
+  test("resolveTimelinePagePlan forwards adaptive options only on resolved tail/before with limit > 0", () => {
+    const history = {
+      epoch: "ep-1",
+      minSeq: 10,
+      nextSeq: 101,
+      retirementCount: 0,
+      activeSegmentStartSeq: 0,
+    };
+
+    // tail + limit > 0 -> forwarded
+    const tailPlan = resolveTimelinePagePlan(history, {
+      direction: "tail",
+      limit: 40,
+      targetVisibleMessages: 8,
+      maxRawRows: 400,
+    });
+    expect(tailPlan.pageOptions.targetVisibleMessages).toBe(8);
+    expect(tailPlan.pageOptions.maxRawRows).toBe(400);
+
+    // limit: 0 -> NOT forwarded (fetch-all preserved)
+    const fetchAllPlan = resolveTimelinePagePlan(history, {
+      direction: "tail",
+      limit: 0,
+      targetVisibleMessages: 8,
+      maxRawRows: 400,
+    });
+    expect(fetchAllPlan.pageOptions.targetVisibleMessages).toBeUndefined();
+    expect(fetchAllPlan.pageOptions.maxRawRows).toBeUndefined();
+
+    // normal after -> NOT forwarded
+    const afterPlan = resolveTimelinePagePlan(history, {
+      direction: "after",
+      cursor: { epoch: "ep-1", seq: 50 },
+      limit: 40,
+      targetVisibleMessages: 8,
+      maxRawRows: 400,
+    });
+    expect(afterPlan.reset).toBe(false);
+    expect(afterPlan.pageOptions.direction).toBe("after");
+    expect(afterPlan.pageOptions.targetVisibleMessages).toBeUndefined();
+    expect(afterPlan.pageOptions.maxRawRows).toBeUndefined();
+
+    // reset after (stale/gap) -> resolves to tail -> forwarded!
+    const resetAfterPlan = resolveTimelinePagePlan(history, {
+      direction: "after",
+      cursor: { epoch: "stale-ep", seq: 50 },
+      limit: 40,
+      targetVisibleMessages: 8,
+      maxRawRows: 400,
+    });
+    expect(resetAfterPlan.reset).toBe(true);
+    expect(resetAfterPlan.pageOptions.direction).toBe("tail");
+    expect(resetAfterPlan.pageOptions.targetVisibleMessages).toBe(8);
+    expect(resetAfterPlan.pageOptions.maxRawRows).toBe(400);
+
+    // before + limit > 0 -> forwarded
+    const beforePlan = resolveTimelinePagePlan(history, {
+      direction: "before",
+      cursor: { epoch: "ep-1", seq: 50 },
+      limit: 40,
+      targetVisibleMessages: 8,
+      maxRawRows: 250,
+    });
+    expect(beforePlan.pageOptions.direction).toBe("before");
+    expect(beforePlan.pageOptions.targetVisibleMessages).toBe(8);
+    expect(beforePlan.pageOptions.maxRawRows).toBe(250);
   });
 });

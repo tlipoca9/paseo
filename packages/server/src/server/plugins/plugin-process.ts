@@ -6,6 +6,7 @@ import type {
   PluginProcessMessage,
   PluginProcessRequest,
   PluginTunnelProviderMetadata,
+  WirePluginActivityEntry,
 } from "./plugin-process-protocol.js";
 import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
 import type {
@@ -14,6 +15,10 @@ import type {
   PluginSubscriptionContract,
 } from "@getpaseo/plugin";
 import type {
+  PluginAgentActivities,
+  PluginAgentActivityInput,
+  PluginAgentActivityRegistration,
+  PluginAgentActivityState,
   PluginHandlerContext,
   PluginServerPaseoApi,
   PluginNotificationSendInput,
@@ -46,8 +51,55 @@ import { createPluginClientId } from "./plugin-session-identity.js";
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
 
+const PLUGIN_ACTIVITY_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,128}$/;
+const MAX_PLUGIN_ACTIVITY_LABEL_CHARS = 120;
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
+}
+
+function activityEntryKey(agentId: string, id: string): string {
+  return `${agentId}\0${id}`;
+}
+
+function normalizeActivityId(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new Error(`Invalid plugin activity ID: ${String(value)}`);
+  }
+  const normalized = value.trim();
+  if (!PLUGIN_ACTIVITY_ID_PATTERN.test(normalized)) {
+    throw new Error(`Invalid plugin activity ID: ${value}`);
+  }
+  return normalized;
+}
+
+function normalizeActivityAgentId(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("Plugin activity agentId must be a non-empty string");
+  }
+  return value.trim();
+}
+
+function validateActivityState(value: unknown): PluginAgentActivityState {
+  if (value !== "running" && value !== "needs_input") {
+    throw new Error(`Invalid plugin activity state: ${String(value)}`);
+  }
+  return value;
+}
+
+function normalizeActivityLabel(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new Error("Plugin activity label must be a string");
+  }
+  return value.trim().slice(0, MAX_PLUGIN_ACTIVITY_LABEL_CHARS);
+}
+
+function validateActivityOnStop(value: unknown): (() => void | Promise<void>) | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "function") {
+    throw new Error("Plugin activity onStop must be a function");
+  }
+  return value as () => void | Promise<void>;
 }
 
 const FAST_WORKER_REQUEST_VALIDATORS: Record<string, (record: Record<string, unknown>) => boolean> =
@@ -85,6 +137,10 @@ const FAST_WORKER_REQUEST_VALIDATORS: Record<string, (record: Record<string, unk
     "tunnel.close": (record) => isNonEmptyString(record.exposureId),
     "notification.error": (record) =>
       isNonEmptyString(record.requestId) && typeof record.error === "string",
+    "activity.stop": (record) =>
+      isNonEmptyString(record.requestId) &&
+      isNonEmptyString(record.agentId) &&
+      (record.id === undefined || isNonEmptyString(record.id)),
   };
 
 function tryParseFastWorkerRequest(raw: unknown): PluginProcessRequest | null {
@@ -203,6 +259,16 @@ export function createPluginWorker(options: {
       reject: (error: Error) => void;
     }
   >();
+  interface WorkerActivityRecord {
+    id: string;
+    agentId: string;
+    state: PluginAgentActivityState;
+    label: string;
+    wakesAgent: boolean;
+    countsAsRunning: boolean;
+    onStop?: () => void | Promise<void>;
+  }
+  const activityEntries = new Map<string, WorkerActivityRecord>();
   let cleanup: (() => void | Promise<void>) | null = null;
   let daemonClient: DaemonClientCore | null = null;
   const search = createSessionSearch(channel);
@@ -443,6 +509,97 @@ export function createPluginWorker(options: {
     },
   };
 
+  function toWireActivityEntry(record: WorkerActivityRecord): WirePluginActivityEntry {
+    return {
+      id: record.id,
+      agentId: record.agentId,
+      state: record.state,
+      label: record.label,
+      wakesAgent: record.wakesAgent,
+      countsAsRunning: record.countsAsRunning,
+      hasStopHandler: typeof record.onStop === "function",
+    };
+  }
+
+  const activities: PluginAgentActivities = {
+    upsert(input: PluginAgentActivityInput): PluginAgentActivityRegistration {
+      if (typeof input !== "object" || input === null) {
+        throw new Error("Plugin activity input must be an object");
+      }
+      const id = normalizeActivityId(input.id);
+      const agentId = normalizeActivityAgentId(input.agentId);
+      const state = validateActivityState(input.state);
+      const label = normalizeActivityLabel(input.label);
+      const onStop = validateActivityOnStop(input.onStop);
+      if (stopping) {
+        return {
+          update() {},
+          remove() {},
+        };
+      }
+      const record: WorkerActivityRecord = {
+        id,
+        agentId,
+        state,
+        label,
+        wakesAgent: Boolean(input.wakesAgent),
+        countsAsRunning: input.countsAsRunning !== false,
+        onStop,
+      };
+      const key = activityEntryKey(agentId, id);
+      activityEntries.set(key, record);
+      send({ type: "activity.upsert", entry: toWireActivityEntry(record) });
+      return {
+        update(patch) {
+          if (stopping || activityEntries.get(key) !== record) return;
+          if (typeof patch !== "object" || patch === null) {
+            throw new Error("Plugin activity update patch must be an object");
+          }
+          const nextState =
+            patch.state !== undefined ? validateActivityState(patch.state) : record.state;
+          const nextLabel =
+            patch.label !== undefined ? normalizeActivityLabel(patch.label) : record.label;
+          const nextWakesAgent =
+            patch.wakesAgent !== undefined ? Boolean(patch.wakesAgent) : record.wakesAgent;
+          const nextCountsAsRunning =
+            patch.countsAsRunning !== undefined
+              ? patch.countsAsRunning !== false
+              : record.countsAsRunning;
+          const nextOnStop =
+            "onStop" in patch ? validateActivityOnStop(patch.onStop) : record.onStop;
+          record.state = nextState;
+          record.label = nextLabel;
+          record.wakesAgent = nextWakesAgent;
+          record.countsAsRunning = nextCountsAsRunning;
+          record.onStop = nextOnStop;
+          send({ type: "activity.upsert", entry: toWireActivityEntry(record) });
+        },
+        remove() {
+          if (stopping || activityEntries.get(key) !== record) return;
+          activityEntries.delete(key);
+          send({ type: "activity.remove", agentId, id });
+        },
+      };
+    },
+    remove(agentId: string, id: string): void {
+      const normalizedAgentId = normalizeActivityAgentId(agentId);
+      const normalizedId = normalizeActivityId(id);
+      if (stopping) return;
+      activityEntries.delete(activityEntryKey(normalizedAgentId, normalizedId));
+      send({ type: "activity.remove", agentId: normalizedAgentId, id: normalizedId });
+    },
+    clearAgent(agentId: string): void {
+      const normalizedAgentId = normalizeActivityAgentId(agentId);
+      if (stopping) return;
+      for (const [key, record] of activityEntries) {
+        if (record.agentId === normalizedAgentId) {
+          activityEntries.delete(key);
+        }
+      }
+      send({ type: "activity.clear_agent", agentId: normalizedAgentId });
+    },
+  };
+
   function providerMetadata(provider: ProviderRegistration) {
     return {
       id: provider.id,
@@ -668,6 +825,7 @@ export function createPluginWorker(options: {
       registerTunnelProvider,
       registerSettings,
       notifications,
+      activities,
       addHook: hooks.addHook,
       on: hooks.on,
       before: hooks.before,
@@ -736,6 +894,7 @@ export function createPluginWorker(options: {
     for (const pending of notificationRequests.values())
       pending.reject(new Error("Plugin is stopping"));
     notificationRequests.clear();
+    activityEntries.clear();
     worktreeManager = null;
     const currentCleanup = cleanup;
     cleanup = null;
@@ -811,6 +970,12 @@ export function createPluginWorker(options: {
       });
     } else if (message.type === "provider.close") {
       send({ type: "provider.closed", connectionId: message.connectionId });
+    } else if (message.type === "activity.stop") {
+      send({
+        type: "activity.stop.error",
+        requestId: message.requestId,
+        error: "Plugin is stopping",
+      });
     }
   }
 
@@ -899,6 +1064,59 @@ export function createPluginWorker(options: {
       return true;
     }
     return handleInstallationMessage(message);
+  }
+
+  function handleActivityStopMessage(
+    message: Extract<PluginProcessRequest, { type: "activity.stop" }>,
+  ): void {
+    if (message.id !== undefined) {
+      const record = activityEntries.get(activityEntryKey(message.agentId, message.id));
+      if (!record?.onStop) {
+        send({
+          type: "activity.stop.error",
+          requestId: message.requestId,
+          error: `No stop handler registered for activity ${message.agentId}/${message.id}`,
+        });
+        return;
+      }
+      const onStop = record.onStop;
+      void Promise.resolve()
+        .then(() => onStop())
+        .then(
+          () => send({ type: "activity.stop.result", requestId: message.requestId }),
+          (error) =>
+            send({
+              type: "activity.stop.error",
+              requestId: message.requestId,
+              error: describeError(error),
+            }),
+        );
+      return;
+    }
+
+    const targets = [...activityEntries.values()].filter(
+      (record) => record.agentId === message.agentId && typeof record.onStop === "function",
+    );
+    if (targets.length === 0) {
+      send({ type: "activity.stop.result", requestId: message.requestId });
+      return;
+    }
+    void Promise.allSettled(
+      targets.map((record) => Promise.resolve().then(() => record.onStop!())),
+    ).then((results) => {
+      const errors = results
+        .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+        .map((result) => describeError(result.reason));
+      if (errors.length > 0) {
+        send({
+          type: "activity.stop.error",
+          requestId: message.requestId,
+          error: errors.join("; "),
+        });
+      } else {
+        send({ type: "activity.stop.result", requestId: message.requestId });
+      }
+    });
   }
 
   function handleNotificationMessage(
@@ -1029,6 +1247,10 @@ export function createPluginWorker(options: {
     }
     if (isTunnelMessage(message)) {
       handleTunnelMessage(message);
+      return;
+    }
+    if (message.type === "activity.stop") {
+      handleActivityStopMessage(message);
       return;
     }
     if (message.type === "invoke") invoke(message);

@@ -292,6 +292,14 @@ describe.each(themes.filter(({ name }) => !name.startsWith("plugin ")))(
       },
     );
 
+    it("keeps secondary surface2 controls stepping monotonically toward foreground on hover", () => {
+      expect(contrastRatio(colors.surface2, colors.surface3)).toBeGreaterThanOrEqual(1.08);
+      expect(contrastRatio(colors.foreground, colors.surface3)).toBeLessThan(
+        contrastRatio(colors.foreground, colors.surface2),
+      );
+      expect(contrastRatio(colors.foreground, colors.surface3)).toBeGreaterThanOrEqual(4.5);
+    });
+
     it("keeps disabled controls readable and quieter than enabled controls", () => {
       const { surfaceDisabled, foregroundDisabled, borderDisabled } = colors;
       expect(contrastRatio(foregroundDisabled, surfaceDisabled)).toBeGreaterThanOrEqual(3);

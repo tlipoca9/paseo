@@ -4,6 +4,8 @@ import type {
   FetchAgentHistoryEntry,
   FetchAgentHistoryOptions,
 } from "@getpaseo/client/internal/daemon-client";
+import type { AgentActivitySummary } from "@getpaseo/protocol/agent-activity";
+import type { AgentBackgroundWorkSummary } from "@getpaseo/protocol/messages";
 import type { AgentHistoryClient, AgentHistoryHost } from "./use-agent-history";
 import { allAgentHistoryQueryKey } from "./agent-history-query-key";
 
@@ -76,12 +78,16 @@ function historyEntry(input: {
   title?: string | null;
   archivedAt?: string | null;
   searchScore?: number;
+  backgroundWork?: AgentBackgroundWorkSummary;
+  activity?: AgentActivitySummary;
 }): FetchAgentHistoryEntry {
   return {
     agent: {
       id: input.id,
       provider: "codex",
       status: "closed",
+      ...(input.backgroundWork ? { backgroundWork: input.backgroundWork } : {}),
+      ...(input.activity ? { activity: input.activity } : {}),
       createdAt: input.updatedAt,
       updatedAt: input.updatedAt,
       lastUserMessageAt: null,
@@ -191,6 +197,12 @@ describe("fetchAgentHistoryPage", () => {
   });
 
   it("maps daemon history entries into aggregated agents tagged with the requested server", async () => {
+    const backgroundWork: AgentBackgroundWorkSummary = { count: 2, runningCount: 1 };
+    const activity: AgentActivitySummary = {
+      delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+      plugins: { running: 1, needsInput: 0 },
+      stoppableCount: 2,
+    };
     const client = createClient([
       historyPayload({
         entries: [
@@ -199,6 +211,8 @@ describe("fetchAgentHistoryPage", () => {
             cwd: "/repo",
             updatedAt: "2026-04-02T10:00:00.000Z",
             title: "History one",
+            backgroundWork,
+            activity,
           }),
         ],
       }),
@@ -213,6 +227,8 @@ describe("fetchAgentHistoryPage", () => {
         serverLabel: "server-1",
         title: "History one",
         cwd: "/repo",
+        backgroundWork,
+        activity,
         provider: "codex",
         archivedAt: null,
       }),

@@ -92,6 +92,8 @@ export interface DecodeStoredRowOptions {
   blobs?: ReadonlyMap<string, Uint8Array>;
   textChunks?: readonly string[];
   hydrate: boolean;
+  /** Optional pre-parsed skeleton to avoid double-parsing `record.row`. */
+  skeleton?: V3RowSkeleton;
 }
 
 export interface DecodedStoredRow {
@@ -104,6 +106,10 @@ export interface HydrateRowDecisionInput {
   seqStart: number;
   mode: TimelinePayloadMode;
   hasBlob: boolean;
+  hasSpilledEnvelope?: boolean;
+  toolStatus?: string;
+  toolName?: string;
+  hydrateToolNames?: ReadonlySet<string>;
   expandedSeqStarts?: ReadonlySet<number>;
 }
 
@@ -117,7 +123,7 @@ interface SpilledEnvelope {
   turnMetrics?: AgentMetric[];
 }
 
-interface V3RowSkeleton {
+export interface V3RowSkeleton {
   v: 3;
   p?: AgentProvider;
   pm?: string;
@@ -150,6 +156,7 @@ interface StoredPayloadEnvelope {
   extra?: Record<string, unknown>;
   text?: string;
   providerPromptText?: string;
+  images?: Extract<AgentTimelineItem, { type: "user_message" }>["images"];
   data?: JsonValue;
   items?: Extract<AgentTimelineItem, { type: "todo" }>["items"];
   message?: string;
@@ -162,13 +169,25 @@ interface StoredPayloadEnvelope {
 
 interface ItemCodec<T extends AgentTimelineItem = AgentTimelineItem> {
   summary(item: T): string;
-  encode(row: ProjectedTimelineRow, item: T, skeleton: V3RowSkeleton, omitText: boolean): StoredPayloadEnvelope | null;
-  hydrate(record: StoredRowRecord, skeleton: V3RowSkeleton, payload: StoredPayloadEnvelope | null, chunks?: readonly string[]): T;
+  encode(
+    row: ProjectedTimelineRow,
+    item: T,
+    skeleton: V3RowSkeleton,
+    omitText: boolean,
+  ): StoredPayloadEnvelope | null;
+  hydrate(
+    record: StoredRowRecord,
+    skeleton: V3RowSkeleton,
+    payload: StoredPayloadEnvelope | null,
+    chunks?: readonly string[],
+  ): T;
   skeletonFromV3(record: StoredRowRecord, skeleton: V3RowSkeleton, summary: string): T;
   skeletonFromFull(item: T, summary: string): T;
 }
 
-const ITEM_CODECS: { [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTimelineItem, { type: K }>> } = {
+const ITEM_CODECS: {
+  [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTimelineItem, { type: K }>>;
+} = {
   tool_call: {
     summary: (item) => extractToolSummary(item),
     encode(_row, item, skeleton) {
@@ -192,7 +211,9 @@ const ITEM_CODECS: { [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTi
         name: payload?.env?.name ?? skeleton.n ?? "",
         status: (skeleton.s ?? "completed") as ToolCallTimelineItem["status"],
         error: payload?.errorUndefined ? undefined : (payload?.error ?? null),
-        detail: payload?.detail ?? buildSkeletonToolDetail(skeleton.dt ?? "unknown", record.summary ?? ""),
+        detail:
+          payload?.detail ??
+          buildSkeletonToolDetail(skeleton.dt ?? "unknown", record.summary ?? ""),
       };
       if (payload?.metadata !== undefined) item.metadata = payload.metadata;
       if (payload?.agentMessage !== undefined) item.agentMessage = payload.agentMessage;
@@ -253,7 +274,14 @@ const ITEM_CODECS: { [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTi
         data: null,
       };
     },
-    skeletonFromFull: (item) => ({ type: "plugin", id: item.id, pluginId: item.pluginId, kind: item.kind, version: item.version, data: null }),
+    skeletonFromFull: (item) => ({
+      type: "plugin",
+      id: item.id,
+      pluginId: item.pluginId,
+      kind: item.kind,
+      version: item.version,
+      data: null,
+    }),
   },
   user_message: {
     summary: (item) => item.text,
@@ -261,15 +289,18 @@ const ITEM_CODECS: { [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTi
       if (item.messageId === "") skeleton.mi = "";
       const payload: StoredPayloadEnvelope = { text: item.text };
       if (row.providerPromptText !== undefined) payload.providerPromptText = row.providerPromptText;
+      if (item.images && item.images.length > 0) payload.images = item.images;
       return payload;
     },
     hydrate(record, skeleton, payload) {
-      const messageId = identitySuffix(record.identity, "user_message:") ?? payload?.env?.messageId ?? skeleton.mi;
+      const messageId =
+        identitySuffix(record.identity, "user_message:") ?? payload?.env?.messageId ?? skeleton.mi;
       return {
         type: "user_message",
         text: payload?.text ?? "",
         ...(messageId !== undefined ? { messageId } : {}),
         ...(record.client_message_id !== null ? { clientMessageId: record.client_message_id } : {}),
+        ...(payload?.images && payload.images.length > 0 ? { images: payload.images } : {}),
       };
     },
     skeletonFromV3(record, skeleton, summary) {
@@ -316,7 +347,10 @@ const ITEM_CODECS: { [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTi
   reasoning: {
     summary: (item) => item.text,
     encode: (_row, item, _skeleton, omitText) => (omitText ? null : { text: item.text }),
-    hydrate: (_record, _skeleton, payload, chunks) => ({ type: "reasoning", text: combineText(payload?.text, chunks) }),
+    hydrate: (_record, _skeleton, payload, chunks) => ({
+      type: "reasoning",
+      text: combineText(payload?.text, chunks),
+    }),
     skeletonFromV3: (_record, _skeleton, summary) => ({ type: "reasoning", text: summary }),
     skeletonFromFull: (_item, summary) => ({ type: "reasoning", text: summary }),
   },
@@ -390,9 +424,21 @@ const ITEM_CODECS: { [K in AgentTimelineItem["type"]]: ItemCodec<Extract<AgentTi
       skeleton.nl = item.level;
       return { message: item.message };
     },
-    hydrate: (_record, skeleton, payload) => ({ type: "notification", level: skeleton.nl ?? "info", message: payload?.message ?? "" }),
-    skeletonFromV3: (_record, skeleton, summary) => ({ type: "notification", level: skeleton.nl ?? "info", message: summary }),
-    skeletonFromFull: (item, summary) => ({ type: "notification", level: item.level, message: summary }),
+    hydrate: (_record, skeleton, payload) => ({
+      type: "notification",
+      level: skeleton.nl ?? "info",
+      message: payload?.message ?? "",
+    }),
+    skeletonFromV3: (_record, skeleton, summary) => ({
+      type: "notification",
+      level: skeleton.nl ?? "info",
+      message: summary,
+    }),
+    skeletonFromFull: (item, summary) => ({
+      type: "notification",
+      level: item.level,
+      message: summary,
+    }),
   },
   todo: {
     summary: (item) => `${item.items.length} tasks`,
@@ -430,6 +476,19 @@ export function isDefaultExpandedItemType(itemType: string): boolean {
 export function shouldHydrateStoredRow(input: HydrateRowDecisionInput): boolean {
   if (input.mode === "full" || input.expandedSeqStarts?.has(input.seqStart)) return true;
   if (input.mode === "skeleton") return false;
+  if (input.mode === "mobile_digest") {
+    if (input.hasSpilledEnvelope) return true;
+    if (input.itemType === "reasoning") return false;
+    if (input.itemType === "tool_call") {
+      return (
+        input.toolStatus === "failed" ||
+        (input.toolStatus === "running" &&
+          input.toolName !== undefined &&
+          input.hydrateToolNames?.has(input.toolName) === true)
+      );
+    }
+    return true;
+  }
   return isDefaultExpandedItemType(input.itemType) || !input.hasBlob;
 }
 
@@ -437,7 +496,10 @@ export function shouldHydrateStoredRow(input: HydrateRowDecisionInput): boolean 
  * Splits a projected row into a compact `< 300 B` v3 skeleton and a content-addressed payload JSON
  * string that omits row-unique sequence numbers, callIds, and timestamps for SHA-256 deduplication.
  */
-export function encodeV3Row(row: ProjectedTimelineRow, options: EncodeV3RowOptions = {}): EncodedV3Row {
+export function encodeV3Row(
+  row: ProjectedTimelineRow,
+  options: EncodeV3RowOptions = {},
+): EncodedV3Row {
   const skeleton: V3RowSkeleton = { v: 3 };
   if (row.provider !== undefined) skeleton.p = row.provider;
   if (row.providerMessageId !== undefined) skeleton.pm = row.providerMessageId;
@@ -449,10 +511,21 @@ export function encodeV3Row(row: ProjectedTimelineRow, options: EncodeV3RowOptio
   if (row.turnMetrics !== undefined) skeleton.tm = row.turnMetrics;
   if (options.hasTextChunks) skeleton.hc = 1;
 
-  const payload = getItemCodec(row.item.type).encode(row, row.item, skeleton, options.omitPayload === true);
+  const payload = getItemCodec(row.item.type).encode(
+    row,
+    row.item,
+    skeleton,
+    options.omitPayload === true,
+  );
   const spilled = enforceSkeletonBudget(row, skeleton);
-  const finalPayload =
-    spilled === undefined ? payload : payload === null ? { env: spilled } : { ...payload, env: spilled };
+  let finalPayload: StoredPayloadEnvelope | null;
+  if (spilled === undefined) {
+    finalPayload = payload;
+  } else if (payload === null) {
+    finalPayload = { env: spilled };
+  } else {
+    finalPayload = { ...payload, env: spilled };
+  }
   const payloadJson = finalPayload === null ? null : JSON.stringify(finalPayload);
   return {
     skeletonJson: JSON.stringify(skeleton),
@@ -467,30 +540,56 @@ export function encodeV3Row(row: ProjectedTimelineRow, options: EncodeV3RowOptio
  * Decodes a v3 stored row into either a skeleton or hydrated `ProjectedTimelineRow`.
  * Strictly requires numeric `v === 3`, throwing `UnsupportedLegacyTimelineRowError` otherwise.
  */
-export function decodeStoredRow(record: StoredRowRecord, options: DecodeStoredRowOptions): DecodedStoredRow {
-  const skeleton = parseV3Skeleton(record);
+export function decodeStoredRow(
+  record: StoredRowRecord,
+  options: DecodeStoredRowOptions,
+): DecodedStoredRow {
+  const skeleton = options.skeleton ?? parseV3Skeleton(record);
   const codec = getItemCodec(record.item_type);
   const hasPayloadData =
     record.payload_blob_hash !== null || record.inline_payload !== null || skeleton.hc === 1;
   if (!options.hydrate) {
-    const row = assembleProjectedRow(record, skeleton, codec.skeletonFromV3(record, skeleton, record.summary ?? ""), undefined);
+    const row = assembleProjectedRow(
+      record,
+      skeleton,
+      codec.skeletonFromV3(record, skeleton, record.summary ?? ""),
+      undefined,
+    );
     if (!hasPayloadData) return { row };
     return {
       row,
-      deferred: { seqStart: record.seq_start, rawBytes: record.payload_raw_bytes, blobHash: record.payload_blob_hash, summary: record.summary },
+      deferred: {
+        seqStart: record.seq_start,
+        rawBytes: record.payload_raw_bytes,
+        blobHash: record.payload_blob_hash,
+        summary: record.summary,
+      },
     };
   }
   const payload = parseStoredPayload(record, options.blobs);
-  return { row: assembleProjectedRow(record, skeleton, codec.hydrate(record, skeleton, payload, options.textChunks), payload) };
+  return {
+    row: assembleProjectedRow(
+      record,
+      skeleton,
+      codec.hydrate(record, skeleton, payload, options.textChunks),
+      payload,
+    ),
+  };
 }
 
 /** Builds a lightweight skeleton projection for an in-memory row (`MemoryTimelineBackend`). */
 export function projectRowToSkeleton(row: ProjectedTimelineRow): DecodedStoredRow {
   const summary = extractRowSummary(row.item);
   const rawBytes = Buffer.byteLength(JSON.stringify(row.item), "utf8");
-  const skeletonRow: ProjectedTimelineRow = { ...row, item: getItemCodec(row.item.type).skeletonFromFull(row.item, summary) };
+  const skeletonRow: ProjectedTimelineRow = {
+    ...row,
+    item: getItemCodec(row.item.type).skeletonFromFull(row.item, summary),
+  };
   if (skeletonRow.providerPromptText !== undefined) delete skeletonRow.providerPromptText;
-  return { row: skeletonRow, deferred: { seqStart: row.seqStart, rawBytes, blobHash: null, summary } };
+  return {
+    row: skeletonRow,
+    deferred: { seqStart: row.seqStart, rawBytes, blobHash: null, summary },
+  };
 }
 
 export function extractRowSummary(item: AgentTimelineItem): string {
@@ -503,7 +602,7 @@ function getItemCodec(itemType: string): ItemCodec {
   return codec;
 }
 
-function parseV3Skeleton(record: StoredRowRecord): V3RowSkeleton {
+export function parseV3Skeleton(record: StoredRowRecord): V3RowSkeleton {
   let parsed: unknown;
   try {
     parsed = JSON.parse(record.row);
@@ -514,14 +613,29 @@ function parseV3Skeleton(record: StoredRowRecord): V3RowSkeleton {
       `invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  if (typeof parsed !== "object" || parsed === null || typeof (parsed as { v?: unknown }).v !== "number" || (parsed as { v: number }).v !== 3) {
-    const got = typeof parsed === "object" && parsed !== null && "v" in parsed ? JSON.stringify((parsed as { v: unknown }).v) : "missing";
-    throw new UnsupportedLegacyTimelineRowError(record.seq_start, record.item_type, `expected numeric v=3, got ${got}`);
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    typeof (parsed as { v?: unknown }).v !== "number" ||
+    (parsed as { v: number }).v !== 3
+  ) {
+    const got =
+      typeof parsed === "object" && parsed !== null && "v" in parsed
+        ? JSON.stringify((parsed as { v: unknown }).v)
+        : "missing";
+    throw new UnsupportedLegacyTimelineRowError(
+      record.seq_start,
+      record.item_type,
+      `expected numeric v=3, got ${got}`,
+    );
   }
   return parsed as V3RowSkeleton;
 }
 
-function parseStoredPayload(record: StoredRowRecord, blobs: ReadonlyMap<string, Uint8Array> | undefined): StoredPayloadEnvelope | null {
+function parseStoredPayload(
+  record: StoredRowRecord,
+  blobs: ReadonlyMap<string, Uint8Array> | undefined,
+): StoredPayloadEnvelope | null {
   if (record.payload_blob_hash !== null) {
     const bytes = blobs?.get(record.payload_blob_hash);
     if (bytes === undefined) {
@@ -531,9 +645,33 @@ function parseStoredPayload(record: StoredRowRecord, blobs: ReadonlyMap<string, 
         detail: `missing externalized blob for timeline row seq_start=${record.seq_start}`,
       });
     }
-    return JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8")) as StoredPayloadEnvelope;
+    return JSON.parse(
+      Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8"),
+    ) as StoredPayloadEnvelope;
   }
-  return record.inline_payload !== null ? (JSON.parse(record.inline_payload) as StoredPayloadEnvelope) : null;
+  return record.inline_payload !== null
+    ? (JSON.parse(record.inline_payload) as StoredPayloadEnvelope)
+    : null;
+}
+
+function applyOptionalProjectedRowFields(
+  row: ProjectedTimelineRow,
+  record: StoredRowRecord,
+  skeleton: V3RowSkeleton,
+  payload: StoredPayloadEnvelope | null | undefined,
+): void {
+  const env = payload?.env;
+  const provider = env?.provider ?? skeleton.p;
+  const providerMessageId = env?.providerMessageId ?? skeleton.pm;
+  const turnMetrics = env?.turnMetrics ?? skeleton.tm;
+  if (provider !== undefined) row.provider = provider;
+  if (record.turn_id !== null) row.turnId = record.turn_id;
+  if (providerMessageId !== undefined) row.providerMessageId = providerMessageId;
+  if (payload?.providerPromptText !== undefined) {
+    row.providerPromptText = payload.providerPromptText;
+  }
+  if (skeleton.rj === 1) row.rejected = true;
+  if (turnMetrics !== undefined) row.turnMetrics = turnMetrics;
 }
 
 function assembleProjectedRow(
@@ -549,72 +687,119 @@ function assembleProjectedRow(
     seqEnd: record.seq_end,
     timestamp: record.timestamp ?? "",
     item,
-    sourceSeqRanges: env?.sourceSeqRanges ?? skeleton.sr?.map(([startSeq, endSeq]) => ({ startSeq, endSeq })) ?? [{ startSeq: record.seq_start, endSeq: record.seq_end }],
+    sourceSeqRanges: env?.sourceSeqRanges ??
+      skeleton.sr?.map(([startSeq, endSeq]) => ({ startSeq, endSeq })) ?? [
+        { startSeq: record.seq_start, endSeq: record.seq_end },
+      ],
     collapsed: env?.collapsed ?? skeleton.co ?? [],
   };
-  const provider = env?.provider ?? skeleton.p;
-  const providerMessageId = env?.providerMessageId ?? skeleton.pm;
-  const turnMetrics = env?.turnMetrics ?? skeleton.tm;
-  if (provider !== undefined) row.provider = provider;
-  if (record.turn_id !== null) row.turnId = record.turn_id;
-  if (providerMessageId !== undefined) row.providerMessageId = providerMessageId;
-  if (payload?.providerPromptText !== undefined) row.providerPromptText = payload.providerPromptText;
-  if (skeleton.rj === 1) row.rejected = true;
-  if (turnMetrics !== undefined) row.turnMetrics = turnMetrics;
+  applyOptionalProjectedRowFields(row, record, skeleton, payload);
   return row;
 }
 
-function enforceSkeletonBudget(row: ProjectedTimelineRow, skeleton: V3RowSkeleton): SpilledEnvelope | undefined {
+function enforceSkeletonBudget(
+  row: ProjectedTimelineRow,
+  skeleton: V3RowSkeleton,
+): SpilledEnvelope | undefined {
   let spilled: SpilledEnvelope | undefined;
   const spill = (): SpilledEnvelope => ((skeleton.sp = 1), (spilled ??= {}));
   const fits = () => Buffer.byteLength(JSON.stringify(skeleton), "utf8") <= SKELETON_SOFT_MAX_BYTES;
-  if (skeleton.n !== undefined && Buffer.byteLength(skeleton.n, "utf8") > TOOL_NAME_SKELETON_MAX_BYTES) {
+  if (
+    skeleton.n !== undefined &&
+    Buffer.byteLength(skeleton.n, "utf8") > TOOL_NAME_SKELETON_MAX_BYTES
+  ) {
     spill().name = skeleton.n;
     skeleton.n = sanitizeSummary(skeleton.n);
   }
   if (fits()) return spilled;
-  if (skeleton.sr !== undefined) { spill().sourceSeqRanges = row.sourceSeqRanges; delete skeleton.sr; }
+  if (skeleton.sr !== undefined) {
+    spill().sourceSeqRanges = row.sourceSeqRanges;
+    delete skeleton.sr;
+  }
   if (fits()) return spilled;
-  if (skeleton.tm !== undefined) { spill().turnMetrics = row.turnMetrics; delete skeleton.tm; }
+  if (skeleton.tm !== undefined) {
+    spill().turnMetrics = row.turnMetrics;
+    delete skeleton.tm;
+  }
   if (fits()) return spilled;
-  if (skeleton.pm !== undefined) { spill().providerMessageId = row.providerMessageId; delete skeleton.pm; }
-  if (skeleton.co !== undefined) { spill().collapsed = [...row.collapsed]; delete skeleton.co; }
-  if (skeleton.mi !== undefined) { spill().messageId = skeleton.mi; delete skeleton.mi; }
-  if (skeleton.p !== undefined && Buffer.byteLength(skeleton.p, "utf8") > 24) { spill().provider = row.provider; delete skeleton.p; }
+  if (skeleton.pm !== undefined) {
+    spill().providerMessageId = row.providerMessageId;
+    delete skeleton.pm;
+  }
+  if (skeleton.co !== undefined) {
+    spill().collapsed = [...row.collapsed];
+    delete skeleton.co;
+  }
+  if (skeleton.mi !== undefined) {
+    spill().messageId = skeleton.mi;
+    delete skeleton.mi;
+  }
+  if (skeleton.p !== undefined && Buffer.byteLength(skeleton.p, "utf8") > 24) {
+    spill().provider = row.provider;
+    delete skeleton.p;
+  }
   return spilled;
 }
 
+const TOOL_SUMMARY_EXTRACTORS: {
+  [K in ToolCallDetail["type"]]: (
+    detail: Extract<ToolCallDetail, { type: K }>,
+    name: string,
+  ) => string;
+} = {
+  shell: (detail, name) => `$ ${detail.command || name}`,
+  read: (detail) => `Read ${path.basename(detail.filePath) || detail.filePath}`,
+  edit: (detail) => `Edit ${path.basename(detail.filePath) || detail.filePath}`,
+  write: (detail) => `Write ${path.basename(detail.filePath) || detail.filePath}`,
+  search: (detail, name) => `Search ${detail.query || name}`,
+  fetch: (detail, name) => `Fetch ${detail.url || name}`,
+  worktree_setup: (detail, name) => `Setup ${detail.branchName || name}`,
+  sub_agent: (detail, name) => detail.description || detail.subAgentType || name,
+  plain_text: (detail, name) => detail.label || detail.text || name,
+  plan: (detail, name) => detail.text || name,
+  unknown: (_detail, name) => name,
+};
+
 function extractToolSummary(item: ToolCallTimelineItem): string {
-  const detail = item.detail;
-  switch (detail.type) {
-    case "shell": return `$ ${detail.command || item.name}`;
-    case "read": return `Read ${path.basename(detail.filePath) || detail.filePath}`;
-    case "edit": return `Edit ${path.basename(detail.filePath) || detail.filePath}`;
-    case "write": return `Write ${path.basename(detail.filePath) || detail.filePath}`;
-    case "search": return `Search ${detail.query || item.name}`;
-    case "fetch": return `Fetch ${detail.url || item.name}`;
-    case "worktree_setup": return `Setup ${detail.branchName || item.name}`;
-    case "sub_agent": return detail.description || detail.subAgentType || item.name;
-    case "plain_text": return detail.label || detail.text || item.name;
-    case "plan": return detail.text || item.name;
-    case "unknown": return item.name;
-  }
+  const extractor = TOOL_SUMMARY_EXTRACTORS[item.detail.type] as (
+    detail: ToolCallDetail,
+    name: string,
+  ) => string;
+  return extractor(item.detail, item.name);
 }
 
 function buildSkeletonToolDetail(type: ToolCallDetail["type"], summary: string): ToolCallDetail {
-  const strip = (prefix: string) => (summary.startsWith(prefix) ? summary.slice(prefix.length) : summary);
+  const strip = (prefix: string) =>
+    summary.startsWith(prefix) ? summary.slice(prefix.length) : summary;
   switch (type) {
-    case "shell": return { type: "shell", command: strip("$ ") };
-    case "read": return { type: "read", filePath: strip("Read ") };
-    case "edit": return { type: "edit", filePath: strip("Edit ") };
-    case "write": return { type: "write", filePath: strip("Write ") };
-    case "search": return { type: "search", query: strip("Search ") };
-    case "fetch": return { type: "fetch", url: strip("Fetch ") };
-    case "worktree_setup": return { type: "worktree_setup", worktreePath: "", branchName: strip("Setup "), log: "", commands: [] };
-    case "sub_agent": return { type: "sub_agent", description: summary };
-    case "plain_text": return { type: "plain_text", label: summary };
-    case "plan": return { type: "plan", text: summary };
-    case "unknown": return { type: "unknown", input: null, output: null };
+    case "shell":
+      return { type: "shell", command: strip("$ ") };
+    case "read":
+      return { type: "read", filePath: strip("Read ") };
+    case "edit":
+      return { type: "edit", filePath: strip("Edit ") };
+    case "write":
+      return { type: "write", filePath: strip("Write ") };
+    case "search":
+      return { type: "search", query: strip("Search ") };
+    case "fetch":
+      return { type: "fetch", url: strip("Fetch ") };
+    case "worktree_setup":
+      return {
+        type: "worktree_setup",
+        worktreePath: "",
+        branchName: strip("Setup "),
+        log: "",
+        commands: [],
+      };
+    case "sub_agent":
+      return { type: "sub_agent", description: summary };
+    case "plain_text":
+      return { type: "plain_text", label: summary };
+    case "plan":
+      return { type: "plan", text: summary };
+    case "unknown":
+      return { type: "unknown", input: null, output: null };
   }
 }
 
@@ -630,14 +815,20 @@ function sanitizeSummary(raw: string): string {
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = raw.charCodeAt(i + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
-        if (pendingSpace) { cleaned += " "; pendingSpace = false; }
+        if (pendingSpace) {
+          cleaned += " ";
+          pendingSpace = false;
+        }
         cleaned += raw[i] + raw[i + 1];
         i += 1;
       }
       continue;
     }
     if (code >= 0xdc00 && code <= 0xdfff) continue;
-    if (pendingSpace) { cleaned += " "; pendingSpace = false; }
+    if (pendingSpace) {
+      cleaned += " ";
+      pendingSpace = false;
+    }
     cleaned += raw[i];
   }
   if (Buffer.byteLength(cleaned, "utf8") <= SUMMARY_MAX_BYTES) return cleaned;
@@ -645,7 +836,7 @@ function sanitizeSummary(raw: string): string {
   let index = 0;
   while (index < cleaned.length) {
     const cp = cleaned.codePointAt(index)!;
-    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    const charBytes = utf8CodePointByteLength(cp);
     if (bytes + charBytes > SUMMARY_MAX_BYTES) break;
     bytes += charBytes;
     index += cp > 0xffff ? 2 : 1;
@@ -653,11 +844,25 @@ function sanitizeSummary(raw: string): string {
   return cleaned.slice(0, index);
 }
 
-function isDefaultSingleRange(ranges: readonly TimelineSeqRange[], seqStart: number, seqEnd: number): boolean {
+function utf8CodePointByteLength(cp: number): number {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function isDefaultSingleRange(
+  ranges: readonly TimelineSeqRange[],
+  seqStart: number,
+  seqEnd: number,
+): boolean {
   return ranges.length === 1 && ranges[0]!.startSeq === seqStart && ranges[0]!.endSeq === seqEnd;
 }
 
-function extractExtraKeys(record: Record<string, unknown>, knownKeys: ReadonlySet<string>): Record<string, unknown> | undefined {
+function extractExtraKeys(
+  record: Record<string, unknown>,
+  knownKeys: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
   let extra: Record<string, unknown> | undefined;
   for (const [key, value] of Object.entries(record)) {
     if (knownKeys.has(key)) continue;
@@ -667,7 +872,9 @@ function extractExtraKeys(record: Record<string, unknown>, knownKeys: ReadonlySe
 }
 
 function identitySuffix(identity: string | null, prefix: string): string | undefined {
-  return identity !== null && identity.startsWith(prefix) ? identity.slice(prefix.length) : undefined;
+  return identity !== null && identity.startsWith(prefix)
+    ? identity.slice(prefix.length)
+    : undefined;
 }
 
 function combineText(baseText: string | undefined, chunks: readonly string[] | undefined): string {

@@ -144,11 +144,13 @@ import {
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
 import { createAgentCallerPolicy } from "../agent-caller-policy.js";
+import type { AgentActivityCoordinator } from "../../agent-activity/index.js";
 
 export interface PaseoToolHostDependencies {
   agentMessages?: () => AgentMessageDelivery;
   changeRequestWatches?: ChangeRequestWatches;
   finishSubscriptions?: () => FinishSubscriptions;
+  activityCoordinator?: Pick<AgentActivityCoordinator, "getSummary">;
   serverId?: string;
   hosts?: () => ToolHosts;
   agentManager: AgentManager;
@@ -1050,10 +1052,7 @@ function createToolCatalog(
     return parentAgent;
   };
 
-  const formatProviderModelLabel = (
-    provider: string,
-    model: string | null | undefined,
-  ): string => {
+  const formatProviderModelLabel = (provider: string, model: string | null | undefined): string => {
     const p = provider.trim();
     const m = typeof model === "string" ? model.trim() : "";
     return m ? `${p}/${m}` : p;
@@ -1133,7 +1132,10 @@ function createToolCatalog(
         `Model "${formatProviderModelLabel(normalizedProvider, normalizedModel)}" is not allowed for ${params.action}: provider "${normalizedProvider}" has an empty allowed-models list (empty allowlist denies all models).${callerHint}`,
       );
     }
-    if (!normalizedModel || !isModelInProviderAllowlist({ shownModels: allowedModels }, normalizedModel)) {
+    if (
+      !normalizedModel ||
+      !isModelInProviderAllowlist({ shownModels: allowedModels }, normalizedModel)
+    ) {
       throw new PaseoToolInputError(
         `Model "${formatProviderModelLabel(normalizedProvider, normalizedModel)}" is not in provider "${normalizedProvider}"'s allowed models list (${allowedModels.join(", ")}).${callerHint}`,
       );
@@ -1299,10 +1301,7 @@ function createToolCatalog(
     let resolvedModel: string | undefined;
     if (resolvedProviderModel?.model) {
       resolvedModel = resolvedProviderModel.model;
-    } else if (
-      callerModel &&
-      (!hasProviderOverride || resolvedProvider === callerAgent.provider)
-    ) {
+    } else if (callerModel && (!hasProviderOverride || resolvedProvider === callerAgent.provider)) {
       resolvedModel = callerModel;
     }
     return {
@@ -2505,11 +2504,19 @@ function createToolCatalog(
     },
   );
 
-  // Match the WebSocket snapshot: idle agents can still own background work.
+  // Match the WebSocket snapshot: idle agents can still own background work or delegated/plugin activity.
   async function projectLiveAgent(agent: ManagedAgent) {
     const snapshot = await serializeSnapshotWithMetadata(agentStorage, agent, childLogger);
     const backgroundWork = agentManager.getAgentBackgroundWorkSummary(agent.id);
-    return backgroundWork ? { ...snapshot, backgroundWork } : snapshot;
+    const activity =
+      !agent.internal && !agent.background && !snapshot.archivedAt
+        ? options.activityCoordinator?.getSummary(agent.id)
+        : undefined;
+    return {
+      ...snapshot,
+      ...(backgroundWork ? { backgroundWork } : {}),
+      ...(activity ? { activity } : {}),
+    };
   }
 
   function projectStoredAgent(record: StoredAgentRecord) {
@@ -2518,6 +2525,7 @@ function createToolCatalog(
       new Set(providerSnapshotManager.listRegisteredProviderIds()),
       (provider, own) => agentManager.effectiveOptionsFor(provider, own),
       agentManager.getAgentBackgroundWorkSummary(record.id),
+      options.activityCoordinator?.getSummary(record.id),
     );
   }
 
@@ -2746,14 +2754,16 @@ function createToolCatalog(
             typeof expectedModel === "string" && expectedModel.trim().length > 0
               ? expectedModel.trim()
               : null;
-          if (requestedModel === null || (normalizedExpected && requestedModel !== normalizedExpected)) {
+          if (
+            requestedModel === null ||
+            (normalizedExpected && requestedModel !== normalizedExpected)
+          ) {
             throw new PaseoToolInputError(
               `Subagents cannot switch models via update_agent; keep the inherited parent model${normalizedExpected ? ` ("${normalizedExpected}")` : ""} and adjust only settings.thinkingOptionId.`,
             );
           }
         } else if (targetAgent) {
-          const currentModel =
-            targetAgent.runtimeInfo?.model ?? targetAgent.config?.model ?? null;
+          const currentModel = targetAgent.runtimeInfo?.model ?? targetAgent.config?.model ?? null;
           const normalizedCurrent =
             typeof currentModel === "string" && currentModel.trim().length > 0
               ? currentModel.trim()
@@ -3792,7 +3802,10 @@ function createToolCatalog(
             allowlist = await resolveProviderAllowlist(profileProvider);
             allowlistCache.set(profileProvider, allowlist);
           }
-          if (profileModel && isModelInProviderAllowlist({ shownModels: allowlist }, profileModel)) {
+          if (
+            profileModel &&
+            isModelInProviderAllowlist({ shownModels: allowlist }, profileModel)
+          ) {
             filteredProfiles.push(profile);
           }
         }

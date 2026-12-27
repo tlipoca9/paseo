@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ChevronLeft } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { composerPillStyles } from "@/composer/pill-styles";
 import { ComposerTrackMark } from "@/composer/tracks";
 import type { Theme } from "@/styles/theme";
@@ -39,27 +40,43 @@ export function ParentAgentPill({
     [isHovered],
   );
   const label = parent.label ?? t("subagents.parent.backToParent");
+  const tooltipText = parent.tooltip.trim();
 
   return (
-    <PressHighlight
-      testID="composer-parent-agent-pill"
-      accessibilityRole="button"
-      accessibilityLabel={t("subagents.parent.backTo", { label })}
-      onPress={parent.open}
-      onHoverIn={handleHoverIn}
-      onHoverOut={handleHoverOut}
-      style={bodyStyle}
-      highlightStyle={composerPillStyles.bodyActive}
-    >
-      <ThemedChevronLeft
-        size={14}
-        uniProps={isHovered ? foregroundColorMapping : mutedColorMapping}
-      />
-      <ComposerTrackMark bucket={parent.statusBucket} />
-      <Text style={labelStyle} numberOfLines={1}>
-        {label}
-      </Text>
-    </PressHighlight>
+    <Tooltip delayDuration={400} enabledOnDesktop={Boolean(tooltipText)} enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          testID="composer-parent-agent-pill"
+          accessibilityRole="button"
+          accessibilityLabel={t("subagents.parent.backTo", { label })}
+          accessibilityHint={tooltipText && tooltipText !== label ? tooltipText : undefined}
+          onPress={parent.open}
+          onHoverIn={handleHoverIn}
+          onHoverOut={handleHoverOut}
+          style={bodyStyle}
+          highlightStyle={composerPillStyles.bodyActive}
+        >
+          <ThemedChevronLeft
+            size={14}
+            uniProps={isHovered ? foregroundColorMapping : mutedColorMapping}
+          />
+          <ComposerTrackMark bucket={parent.statusBucket} />
+          <Text style={labelStyle} numberOfLines={1}>
+            {label}
+          </Text>
+        </PressHighlight>
+      </TooltipTrigger>
+      {tooltipText ? (
+        <TooltipContent
+          side="top"
+          align="start"
+          offset={8}
+          testID="composer-parent-agent-pill-tooltip"
+        >
+          <Text style={styles.tooltipText}>{tooltipText}</Text>
+        </TooltipContent>
+      ) : null}
+    </Tooltip>
   );
 }
 
@@ -75,5 +92,9 @@ const styles = StyleSheet.create((theme) => ({
   label: {
     flexShrink: 1,
     maxWidth: { xs: 140, md: 240 },
+  },
+  tooltipText: {
+    fontSize: theme.fontSize.base,
+    color: theme.colors.foreground,
   },
 }));

@@ -191,7 +191,7 @@ const dragArea = {
   touchAction: "none",
   display: "grid",
   placeItems: "center",
-  height: 12,
+  height: 8,
 };
 function useResize(max?: number) {
   const stored = useBottomDrawerStore((state) => state.height);
@@ -224,6 +224,93 @@ function useResize(max?: number) {
     </div>
   );
   return { height, handle, dragging: drag !== null };
+}
+
+interface SheetHeaderProps {
+  title: string;
+  ids: readonly string[];
+  terminal?: string;
+  panels: readonly Entry[];
+  active?: Entry;
+  dock?: DockableOpenTerminal | null;
+  t: (key: string) => string;
+  onSelectTerminal: (id?: string) => void;
+  onSelectPanel: (id: string) => void;
+  onCreate: () => void;
+  onKill?: (id: string) => void;
+  onDock: (tabId: string, terminalId: string) => void;
+  onPopOut: () => void;
+  onClose: () => void;
+}
+
+function renderSheetHeader({
+  title,
+  ids,
+  terminal,
+  panels,
+  active,
+  dock,
+  t,
+  onSelectTerminal,
+  onSelectPanel,
+  onCreate,
+  onKill,
+  onDock,
+  onPopOut,
+  onClose,
+}: SheetHeaderProps) {
+  const multi = ids.length > 1;
+  const canDeleteSingle = !multi && !active && Boolean(terminal) && Boolean(onKill);
+  const canPopOut = Boolean(active ? active.panel.locations.includes("workspace") : terminal);
+
+  return (
+    <View style={[styles.row, styles.header]}>
+      <View style={[styles.row, styles.tabs]} testID="workspace-bottom-sheet-tabs">
+        {(multi ? ids : [terminal]).map((id, i) => {
+          const name = multi ? `terminal-${id}` : "terminal-tab";
+          const label = multi ? `${title} ${i + 1}` : title;
+          const selected = !active && id === terminal;
+          return (
+            <View key={name} style={[styles.row, styles.shrink]}>
+              {tab(name, Terminal, label, selected, () => onSelectTerminal(id))}
+              {multi &&
+                id &&
+                onKill &&
+                action(`close-terminal-${id}`, X, t("common.close"), () => onKill(id))}
+            </View>
+          );
+        })}
+        {action("new-terminal", Plus, t("workspace.tabs.activityDrawer.newTerminal"), onCreate)}
+        {panels.length > 0 && <View style={styles.divider} />}
+        {panels.map((entry) => {
+          const name = `plugin-${entry.plugin.id}`;
+          const icon = pluginIconComponent(entry.panel.icon);
+          return (
+            <View key={entry.id} style={styles.shrink}>
+              {tab(name, icon, entry.title, entry === active, () => onSelectPanel(entry.id))}
+            </View>
+          );
+        })}
+      </View>
+      <View style={styles.actions}>
+        {canDeleteSingle &&
+          terminal &&
+          onKill &&
+          action(`close-terminal-${terminal}`, Trash2, t("common.close"), () => {
+            onClose();
+            onKill(terminal);
+          })}
+        {!active &&
+          dock &&
+          action("dock-terminal", Minimize2, t("workspace.tabs.activityDrawer.moveHere"), () =>
+            onDock(dock.tabId, dock.terminalId),
+          )}
+        {canPopOut &&
+          action("pop-out", Maximize2, t("workspace.tabs.activityDrawer.popOut"), onPopOut)}
+        {action("close", X, t("common.close"), onClose)}
+      </View>
+    </View>
+  );
 }
 
 export const BottomActivitySheet = memo(function BottomActivitySheet(props: SheetProps) {
@@ -357,56 +444,32 @@ export const BottomActivitySheet = memo(function BottomActivitySheet(props: Shee
     }),
   } as ViewStyle;
   const title = t("workspace.tabs.activityDrawer.terminal");
-  const multi = ids.length > 1;
   const selectTerminal = (id?: string) => {
     store.setActiveTab(key, TERMINAL_DRAWER_TAB_ID);
     if (id) store.setActiveTerminal(key, id);
   };
+  const selectPanel = (id: string) => store.setActiveTab(key, id);
 
   return (
     <View testID="workspace-bottom-activity-slot" style={[styles.slot, slotStyle]}>
       <View testID="workspace-bottom-activity-sheet" style={[styles.sheet, sheetStyle]}>
         {handle}
-        <View style={[styles.row, styles.header]}>
-          <View style={[styles.row, styles.tabs]} testID="workspace-bottom-sheet-tabs">
-            {(multi ? ids : [terminal]).map((id, i) => {
-              const name = multi ? `terminal-${id}` : "terminal-tab";
-              const label = multi ? `${title} ${i + 1}` : title;
-              const selected = !active && id === terminal;
-              return (
-                <View key={name} style={[styles.row, styles.shrink]}>
-                  {tab(name, Terminal, label, selected, () => selectTerminal(id))}
-                  {id &&
-                    kill &&
-                    (multi || !active) &&
-                    action(`close-terminal-${id}`, multi ? X : Trash2, t("common.close"), () => {
-                      if (!multi) close();
-                      kill(id);
-                    })}
-                </View>
-              );
-            })}
-            {action("new-terminal", Plus, t("workspace.tabs.activityDrawer.newTerminal"), create)}
-          </View>
-          {panels.map((entry) => {
-            const name = `plugin-${entry.plugin.id}`;
-            const icon = pluginIconComponent(entry.panel.icon);
-            const select = () => store.setActiveTab(key, entry.id);
-            return (
-              <View key={entry.id} style={styles.shrink}>
-                {tab(name, icon, entry.title, entry === active, select)}
-              </View>
-            );
-          })}
-          {!active &&
-            dock &&
-            action("dock-terminal", Minimize2, t("workspace.tabs.activityDrawer.moveHere"), () =>
-              props.onDockOpenTerminal(dock.tabId, dock.terminalId),
-            )}
-          {(active ? active.panel.locations.includes("workspace") : terminal) &&
-            action("pop-out", Maximize2, t("workspace.tabs.activityDrawer.popOut"), popOut)}
-          {action("close", X, t("common.close"), close)}
-        </View>
+        {renderSheetHeader({
+          title,
+          ids,
+          terminal,
+          panels,
+          active,
+          dock,
+          t,
+          onSelectTerminal: selectTerminal,
+          onSelectPanel: selectPanel,
+          onCreate: create,
+          onKill: kill,
+          onDock: props.onDockOpenTerminal,
+          onPopOut: popOut,
+          onClose: close,
+        })}
         <View style={styles.body}>{body()}</View>
       </View>
     </View>
@@ -424,17 +487,41 @@ const styles = StyleSheet.create((theme) => ({
     overflow: "hidden",
     ...theme.shadow.lg,
   },
-  grip: { width: 32, height: 3, borderRadius: 2, backgroundColor: theme.colors.borderAccent },
-  dragging: { width: 44, backgroundColor: theme.colors.foregroundExtraMuted },
+  grip: {
+    width: 28,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: theme.colors.borderAccent,
+    opacity: 0.7,
+  },
+  dragging: { width: 44, backgroundColor: theme.colors.foregroundExtraMuted, opacity: 1 },
   row,
   shrink: { minWidth: 0, flexShrink: 1 },
-  header: { paddingHorizontal: 10, paddingVertical: 4, userSelect: "none" },
-  tabs: { flex: 1, minWidth: 0 },
-  tab: { ...row, flexShrink: 1, height: 26, paddingHorizontal: 8, borderRadius: 8 },
-  action: { width: 26, height: 26, borderRadius: 8 },
+  header: { paddingHorizontal: 10, paddingVertical: 5, gap: 8, userSelect: "none" },
+  tabs: { flex: 1, minWidth: 0, gap: 4 },
+  divider: {
+    width: 1,
+    height: 14,
+    marginHorizontal: 4,
+    backgroundColor: theme.colors.border,
+    flexShrink: 0,
+  },
+  actions: { flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 },
+  tab: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+    height: 26,
+    paddingHorizontal: 8,
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: "transparent",
+  },
+  action: { width: 26, height: 26, borderRadius: 7 },
   hover: { backgroundColor: theme.colors.surfaceHover },
   pressed: { backgroundColor: theme.colors.surfaceActive },
-  selected: { backgroundColor: theme.colors.surfaceSelected },
+  selected: { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
   label: { fontSize: theme.fontSize.sm, lineHeight: 18, color: theme.colors.foregroundMuted },
   bright: { color: theme.colors.foreground, fontWeight: theme.fontWeight.medium },
   body: { flex: 1, minHeight: 0, marginHorizontal: 8, marginBottom: 8 },

@@ -33,7 +33,12 @@ import type {
   TunnelTarget,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { validateBeforeRequest, validateBeforeResult, validateTurnFinishDecision, validateTurnFinishEvent } from "./lifecycle/index.js";
+import {
+  validateBeforeRequest,
+  validateBeforeResult,
+  validateTurnFinishDecision,
+  validateTurnFinishEvent,
+} from "./lifecycle/index.js";
 import { fork } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +55,16 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import type { PluginLogEntry } from "@getpaseo/protocol/messages";
 import { compileDirectoryPlugin } from "./compiler.js";
-import { PluginHostSupervisor, parsePluginProcessMessage, type CircuitBreakerStore, type ContentAddressedCompileCache, type PluginExecutionState, type PluginExecutionTier, type SharedHostInfo, type SharedHostRuntimePort } from "./host-supervisor.js";
+import {
+  PluginHostSupervisor,
+  parsePluginProcessMessage,
+  type CircuitBreakerStore,
+  type ContentAddressedCompileCache,
+  type PluginExecutionState,
+  type PluginExecutionTier,
+  type SharedHostInfo,
+  type SharedHostRuntimePort,
+} from "./host-supervisor.js";
 export type { PluginExecutionState, PluginExecutionTier };
 import type { PluginRequirements } from "@getpaseo/protocol/messages";
 import type {
@@ -70,11 +84,27 @@ import { PluginSessionSocket } from "./session-socket.js";
 import { InternalPluginChild } from "./internal-child.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
 import { PluginNotificationDispatcher, type ValidatedPluginNotification } from "./notifications.js";
+import type { PluginActivityHostPort } from "../agent-activity/plugin-registry.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const ACTIVITY_STOP_TIMEOUT_MS = 15_000;
+const MAX_BUFFERED_ACTIVITY_FRAMES = 4_096;
 const HANDOFF_HOOK_TIMEOUT_MS = 60_000;
 const WORKTREE_MANAGER_TIMEOUT_MS = 120_000;
 const TOOL_CALL_TIMEOUT_MS = 10 * 60_000;
+
+type BufferedActivityFrame = Extract<
+  PluginProcessMessage,
+  { type: "activity.upsert" | "activity.remove" | "activity.clear_agent" }
+>;
+
+function isActivityFrame(message: PluginProcessMessage): message is BufferedActivityFrame {
+  return (
+    message.type === "activity.upsert" ||
+    message.type === "activity.remove" ||
+    message.type === "activity.clear_agent"
+  );
+}
 
 const worktreeCreateResultSchema = z
   .object({ type: z.literal("created"), path: z.string().min(1) })
@@ -168,6 +198,8 @@ interface LoadedPlugin {
   tunnelExposures: Map<string, RemoteTunnelExposure>;
   sessionSocket: PluginSessionSocket | null;
   sessionClosed: Promise<void> | null;
+  published: boolean;
+  bufferedActivities: BufferedActivityFrame[];
 }
 
 /** The session socket a loaded plugin currently speaks through. */
@@ -238,6 +270,8 @@ export interface PluginRuntimeDependencies {
   onTunnelProvidersChanged?: (pluginId: string) => void;
   spawnChild?: () => PluginChild;
   sessionHost?: PluginPaseoSessionHost;
+  activityRegistry?: PluginActivityHostPort;
+  activityStopTimeoutMs?: number;
 }
 
 interface PluginLogTail {
@@ -389,6 +423,7 @@ function isWorktreeManagerRequest(message: PluginProcessRequest): boolean {
 
 function requestTimeoutMs(message: PluginProcessRequest): number | null {
   if (message.type === "tool.call") return TOOL_CALL_TIMEOUT_MS;
+  if (message.type === "activity.stop") return ACTIVITY_STOP_TIMEOUT_MS;
   if (message.type === "hook" && message.name === "agent.handoff.before") {
     return HANDOFF_HOOK_TIMEOUT_MS;
   }
@@ -418,6 +453,7 @@ class CorePluginRuntime {
   private readonly logger: pino.Logger;
   private readonly spawnChild: () => PluginChild;
   private sessionHost: PluginPaseoSessionHost | null;
+  private activityRegistry: PluginActivityHostPort | null;
   private readonly listeners = new Set<(pluginId: string, error?: string) => void>();
   private readonly notifications: PluginNotificationDispatcher;
   /** What `agent.open.before` plugins attached to each live session. */
@@ -431,33 +467,106 @@ class CorePluginRuntime {
     this.logger = logger.child({ module: "plugins" });
     this.spawnChild = dependencies.spawnChild ?? spawnPluginChild;
     this.supervisor = new PluginHostSupervisor({
-      logger: this.logger, daemonVersion, spawnChild: this.spawnChild, useCustomChildSpawner: dependencies.spawnChild !== undefined,
-      compileCacheDirectory: dependencies.compileCacheDirectory, compileCache: dependencies.compileCache,
-      circuitBreakerPath: dependencies.circuitBreakerPath, circuitBreakerStore: dependencies.circuitBreakerStore,
-      sharedHostIdleGraceMs: dependencies.sharedHostIdleGraceMs, sharedHostRuntimePort: dependencies.sharedHostRuntimePort,
+      logger: this.logger,
+      daemonVersion,
+      spawnChild: this.spawnChild,
+      useCustomChildSpawner: dependencies.spawnChild !== undefined,
+      compileCacheDirectory: dependencies.compileCacheDirectory,
+      compileCache: dependencies.compileCache,
+      circuitBreakerPath: dependencies.circuitBreakerPath,
+      circuitBreakerStore: dependencies.circuitBreakerStore,
+      sharedHostIdleGraceMs: dependencies.sharedHostIdleGraceMs,
+      sharedHostRuntimePort: dependencies.sharedHostRuntimePort,
       host: {
         hasActivePlugin: (id) => this.plugins.has(id),
         activePluginIds: () => new Set(this.plugins.keys()),
         getActivePid: (id) => this.plugins.get(id)?.child?.pid ?? null,
-        getActiveTierHint: (id) => { const p = this.plugins.get(id); return !p ? null : p.child === null ? "client_only" : p.child instanceof InternalPluginChild ? "builtin" : "process"; },
-        getActiveHookPlugins: (h) => [...this.plugins.values()].filter((p) => p.hooks.includes(h)).map((p) => p.id).sort((a, b) => a.localeCompare(b)),
-        dispatchHook: (id, name, input, signal) => { const p = this.plugins.get(id); return p ? this.request(p, { type: "hook", requestId: randomUUID(), name, input }, { signal }) : Promise.resolve(undefined); },
-        isPluginBusy: (id) => { const p = this.plugins.get(id); return p !== undefined && (p.pending.size > 0 || p.subscriptions.size > 0 || p.providerConnections.size > 0 || p.tunnelExposures.size > 0 || this.sessionAttachments.hasAttachedPlugin(id)); },
+        getActiveTierHint: (id) => {
+          const p = this.plugins.get(id);
+          return !p
+            ? null
+            : p.child === null
+              ? "client_only"
+              : p.child instanceof InternalPluginChild
+                ? "builtin"
+                : "process";
+        },
+        getActiveHookPlugins: (h) =>
+          [...this.plugins.values()]
+            .filter((p) => p.hooks.includes(h))
+            .map((p) => p.id)
+            .sort((a, b) => a.localeCompare(b)),
+        dispatchHook: (id, name, input, signal) => {
+          const p = this.plugins.get(id);
+          return p
+            ? this.request(p, { type: "hook", requestId: randomUUID(), name, input }, { signal })
+            : Promise.resolve(undefined);
+        },
+        isPluginBusy: (id) => {
+          const p = this.plugins.get(id);
+          return (
+            p !== undefined &&
+            (p.pending.size > 0 ||
+              p.subscriptions.size > 0 ||
+              p.providerConnections.size > 0 ||
+              p.tunnelExposures.size > 0 ||
+              this.sessionAttachments.hasAttachedPlugin(id) ||
+              (this.activityRegistry?.hasBusyEntries(id) ?? false))
+          );
+        },
         launchWithLease: async ({ spec, child, lease }) => {
-          const loaded = await this.launchPlugin({ pluginId: spec.pluginId, pluginDirectory: spec.directory, requirements: spec.manifest.requirements, child, bundle: spec.serverBundle, clientBundle: spec.clientBundle });
-          if (!lease.canCommit()) { await this.stopPlugin(loaded); return false; }
-          this.plugins.set(spec.pluginId, loaded);
+          const loaded = await this.launchPlugin({
+            pluginId: spec.pluginId,
+            pluginDirectory: spec.directory,
+            requirements: spec.manifest.requirements,
+            child,
+            bundle: spec.serverBundle,
+            clientBundle: spec.clientBundle,
+          });
+          if (!lease.canCommit()) {
+            await this.stopPlugin(loaded);
+            return false;
+          }
+          this.publishPlugin(loaded);
           return true;
         },
-        unloadIdlePlugin: async (id) => { const p = this.plugins.get(id); if (!p) return; this.plugins.delete(id); this.notifications.clearPlugin(id); this.appendLog(id, "stdout", "[paseo] Unloading idle plugin"); await this.stopPlugin(p); },
-        prepareRecovery: (id) => { const p = this.plugins.get(id); if (!p?.child) return null; p.sessionSocket?.peerClosed(); return { child: p.child, waitForSessionClose: async () => { await p.sessionClosed; } }; },
-        failRecovery: (id, err) => { this.plugins.delete(id); this.appendLog(id, "stderr", `[paseo] Plugin recovery failed: ${describeError(err)}`); this.notify(id, `Plugin recovery failed: ${describeError(err)}`); },
+        unloadIdlePlugin: async (id) => {
+          const p = this.plugins.get(id);
+          if (!p) return;
+          this.plugins.delete(id);
+          this.notifications.clearPlugin(id);
+          this.activityRegistry?.clearPlugin(p.id, p.instanceId);
+          this.appendLog(id, "stdout", "[paseo] Unloading idle plugin");
+          await this.stopPlugin(p);
+        },
+        prepareRecovery: (id) => {
+          const p = this.plugins.get(id);
+          if (!p?.child) return null;
+          p.sessionSocket?.peerClosed();
+          return {
+            child: p.child,
+            waitForSessionClose: async () => {
+              await p.sessionClosed;
+            },
+          };
+        },
+        failRecovery: (id, err) => {
+          const p = this.plugins.get(id);
+          this.plugins.delete(id);
+          this.activityRegistry?.clearPlugin(id, p?.instanceId);
+          this.appendLog(id, "stderr", `[paseo] Plugin recovery failed: ${describeError(err)}`);
+          this.notify(id, `Plugin recovery failed: ${describeError(err)}`);
+        },
         appendLog: (id, s, m) => this.appendLog(id, s, m),
-        trackPendingEvent: (p) => { this.pendingEvents.add(p); void p.finally(() => this.pendingEvents.delete(p)); },
+        trackPendingEvent: (p) => {
+          this.pendingEvents.add(p);
+          void p.finally(() => this.pendingEvents.delete(p));
+        },
         onRegistrationsChanged: dependencies.onRegistrationsChanged,
       },
     });
     this.sessionHost = dependencies.sessionHost ?? null;
+    this.activityRegistry = dependencies.activityRegistry ?? null;
     this.notifications = new PluginNotificationDispatcher({
       deliver: (notification) => this.sessionHost?.sendPluginNotification?.(notification),
     });
@@ -475,6 +584,12 @@ class CorePluginRuntime {
     if (this.plugins.size > 0)
       throw new Error("Cannot replace the plugin session host while running");
     this.sessionHost = sessionHost;
+  }
+
+  bindActivityRegistry(registry: PluginActivityHostPort): void {
+    if (this.plugins.size > 0)
+      throw new Error("Cannot replace the plugin activity registry while running");
+    this.activityRegistry = registry;
   }
 
   subscribe(listener: (pluginId: string, error?: string) => void): () => void {
@@ -499,12 +614,15 @@ class CorePluginRuntime {
         throw error;
       },
     );
-    if (!loaded) { this.appendLog(pluginId, "stdout", "[paseo] Plugin ready"); return; }
+    if (!loaded) {
+      this.appendLog(pluginId, "stdout", "[paseo] Plugin ready");
+      return;
+    }
     if (!canPublish()) {
       await this.stopPlugin(loaded);
       throw new Error(`Plugin start cancelled: ${pluginId}`);
     }
-    this.plugins.set(pluginId, loaded);
+    this.publishPlugin(loaded);
     this.appendLog(pluginId, "stdout", "[paseo] Plugin ready");
   }
 
@@ -523,7 +641,7 @@ class CorePluginRuntime {
       bundle: "",
       clientBundle: bundles.clientBundle ?? "",
     });
-    this.plugins.set(input.id, loaded);
+    this.publishPlugin(loaded);
     this.appendLog(input.id, "stdout", "[paseo] Plugin ready");
   }
 
@@ -536,9 +654,34 @@ class CorePluginRuntime {
     if (!loaded) return false;
     this.plugins.delete(pluginId);
     this.notifications.clearPlugin(pluginId);
+    this.activityRegistry?.clearPlugin(loaded.id, loaded.instanceId);
     this.rejectPending(loaded, `Plugin stopped: ${pluginId}`);
     await this.stopPlugin(loaded);
     return true;
+  }
+
+  async stopPluginActivity(
+    pluginId: string,
+    agentId: string,
+    itemId?: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<void> {
+    const loaded = this.plugins.get(pluginId);
+    if (!loaded?.child) throw new Error(`Plugin is not available: ${pluginId}`);
+    await this.request(
+      loaded,
+      {
+        type: "activity.stop",
+        requestId: randomUUID(),
+        agentId,
+        ...(itemId !== undefined ? { id: itemId } : {}),
+      },
+      {
+        signal: options?.signal,
+        timeoutMs:
+          options?.timeoutMs ?? this.dependencies.activityStopTimeoutMs ?? ACTIVITY_STOP_TIMEOUT_MS,
+      },
+    );
   }
 
   catalog(): Array<{
@@ -1219,9 +1362,35 @@ class CorePluginRuntime {
     this.plugins.clear();
     this.notifications.clearAll();
     for (const plugin of loaded) {
+      this.activityRegistry?.clearPlugin(plugin.id, plugin.instanceId);
       this.rejectPending(plugin, `Plugin stopped: ${plugin.id}`);
     }
     await Promise.all(loaded.map((plugin) => this.stopPlugin(plugin)));
+  }
+
+  private publishPlugin(loaded: LoadedPlugin): void {
+    this.plugins.set(loaded.id, loaded);
+    loaded.published = true;
+    const buffered = loaded.bufferedActivities.splice(0);
+    if (this.activityRegistry) {
+      this.activityRegistry.activateInstance(loaded.id, loaded.instanceId);
+      for (const frame of buffered) {
+        if (this.plugins.get(loaded.id) !== loaded) break;
+        this.applyActivityFrame(loaded, frame);
+      }
+    }
+  }
+
+  private applyActivityFrame(loaded: LoadedPlugin, message: BufferedActivityFrame): void {
+    const registry = this.activityRegistry;
+    if (!registry) return;
+    if (message.type === "activity.upsert") {
+      registry.upsert(loaded.id, loaded.instanceId, message.entry);
+    } else if (message.type === "activity.remove") {
+      registry.remove(loaded.id, loaded.instanceId, message.agentId, message.id);
+    } else {
+      registry.clearAgent(loaded.id, loaded.instanceId, message.agentId);
+    }
   }
 
   private async loadDirectoryPlugin(
@@ -1258,6 +1427,8 @@ class CorePluginRuntime {
         tunnelExposures: new Map(),
         sessionSocket: null,
         sessionClosed: null,
+        published: false,
+        bufferedActivities: [],
       };
     }
     return this.supervisor.startServerBundle({ pluginId, directory, bundles, canPublish });
@@ -1289,6 +1460,8 @@ class CorePluginRuntime {
         terminatePluginChild(child);
         throw error;
       });
+    const instanceId = randomUUID();
+    const preReadyActivityBuffer: BufferedActivityFrame[] = [];
     let loaded: LoadedPlugin | null = null;
     let ready: Extract<PluginProcessMessage, { type: "ready" }>;
     try {
@@ -1336,11 +1509,16 @@ class CorePluginRuntime {
               fail(new Error(message.error));
             } else if (loaded) {
               this.handleChildMessage(loaded, message);
+            } else if (isActivityFrame(message)) {
+              if (preReadyActivityBuffer.length < MAX_BUFFERED_ACTIVITY_FRAMES) {
+                preReadyActivityBuffer.push(message);
+              }
             }
           });
           child.on("close", () => {
             session.socket.peerClosed();
             if (!loaded) {
+              preReadyActivityBuffer.length = 0;
               fail(new Error(`Plugin ${pluginId} exited during initialization`));
               return;
             }
@@ -1359,6 +1537,7 @@ class CorePluginRuntime {
         },
       );
     } catch (error) {
+      preReadyActivityBuffer.length = 0;
       session.socket.close();
       await sessionAttachment.closed;
       terminatePluginChild(child);
@@ -1366,7 +1545,7 @@ class CorePluginRuntime {
     }
     loaded = {
       id: pluginId,
-      instanceId: randomUUID(),
+      instanceId,
       clientBundle,
       clientBundleHash: hashClientBundle(clientBundle),
       requirements,
@@ -1386,6 +1565,8 @@ class CorePluginRuntime {
       tunnelExposures: new Map(),
       sessionSocket: session.socket,
       sessionClosed: sessionAttachment.closed,
+      published: false,
+      bufferedActivities: preReadyActivityBuffer,
     };
     session.plugin = loaded;
     this.logger.info(
@@ -1492,6 +1673,26 @@ class CorePluginRuntime {
     }
     if (message.type === "notification.send") {
       void this.handleNotificationSend(loaded, message);
+      return;
+    }
+    if (isActivityFrame(message)) {
+      if (!loaded.published) {
+        if (loaded.bufferedActivities.length < MAX_BUFFERED_ACTIVITY_FRAMES) {
+          loaded.bufferedActivities.push(message);
+        }
+        return;
+      }
+      if (this.plugins.get(loaded.id) !== loaded) return;
+      this.applyActivityFrame(loaded, message);
+      return;
+    }
+    if (message.type === "activity.stop.result" || message.type === "activity.stop.error") {
+      const pending = loaded.pending.get(message.requestId);
+      if (!pending) return;
+      loaded.pending.delete(message.requestId);
+      clearTimeout(pending.timeout);
+      if (message.type === "activity.stop.result") pending.resolve(undefined);
+      else pending.reject(new Error(message.error));
       return;
     }
     if (message.type !== "result" && message.type !== "error") return;
@@ -1860,9 +2061,14 @@ class CorePluginRuntime {
 
   private async handleChildClose(loaded: LoadedPlugin): Promise<void> {
     loaded.sessionSocket?.peerClosed();
+    loaded.bufferedActivities.length = 0;
+    this.activityRegistry?.clearPlugin(loaded.id, loaded.instanceId);
     const recovering = this.supervisor.isRecoveringChild(loaded.child);
     const wasPublished = !recovering && this.plugins.get(loaded.id) === loaded;
-    if (wasPublished) { this.plugins.delete(loaded.id); this.supervisor.unregisterPlugin(loaded.id); }
+    if (wasPublished) {
+      this.plugins.delete(loaded.id);
+      this.supervisor.unregisterPlugin(loaded.id);
+    }
     if (!recovering) this.notifications.clearPlugin(loaded.id);
     this.rejectPending(loaded, `Plugin process exited: ${loaded.id}`);
     for (const state of loaded.providerConnections.values()) {
@@ -1882,6 +2088,8 @@ class CorePluginRuntime {
   }
 
   private async stopPlugin(loaded: LoadedPlugin): Promise<void> {
+    loaded.bufferedActivities.length = 0;
+    this.activityRegistry?.clearPlugin(loaded.id, loaded.instanceId);
     this.appendLog(loaded.id, "stdout", "[paseo] Stopping plugin");
     for (const [connectionId, state] of loaded.providerConnections) {
       if (state.connected) continue;
@@ -1990,45 +2198,139 @@ function wireEvent<Name extends keyof PluginHookEvents>(
 }
 
 export class PluginRuntime extends CorePluginRuntime {
-  getSharedHostInfo(): SharedHostInfo | null { return this.supervisor.getSharedHostInfo(); }
-  resetPluginCircuitBreaker(pluginId: string): boolean { return this.supervisor.resetCircuitBreaker(pluginId); }
-  isPluginCircuitBreakerDowngraded(pluginId: string): boolean { return this.supervisor.isCircuitBreakerDowngraded(pluginId); }
-  getPluginExecutionState(pluginId: string): PluginExecutionState { return this.supervisor.getExecutionState(pluginId); }
+  getSharedHostInfo(): SharedHostInfo | null {
+    return this.supervisor.getSharedHostInfo();
+  }
+  resetPluginCircuitBreaker(pluginId: string): boolean {
+    return this.supervisor.resetCircuitBreaker(pluginId);
+  }
+  isPluginCircuitBreakerDowngraded(pluginId: string): boolean {
+    return this.supervisor.isCircuitBreakerDowngraded(pluginId);
+  }
+  getPluginExecutionState(pluginId: string): PluginExecutionState {
+    return this.supervisor.getExecutionState(pluginId);
+  }
   override startPlugin(id: string, configuredPath: string, canPublish: () => boolean = () => true) {
-    if (this.supervisor.hasRegisteredPlugin(id)) return Promise.reject(new Error(`Plugin is already running: ${id}`));
+    if (this.supervisor.hasRegisteredPlugin(id))
+      return Promise.reject(new Error(`Plugin is already running: ${id}`));
     return super.startPlugin(id, configuredPath, canPublish);
   }
-  override validatePlugin(configuredPath: string) { return this.supervisor.compileDirectory(path.resolve(configuredPath)).then(() => undefined); }
-  override async stopPluginById(id: string) { const lazy = this.supervisor.unregisterPlugin(id); return (await super.stopPluginById(id)) || lazy; }
-  override async stopAll() { this.supervisor.clearAllState(); await super.stopAll(); await this.supervisor.dispose(); }
-  override catalog() { return this.supervisor.mergeCatalog(super.catalog()); }
-  override getProviderRegistrations(id: string) { return this.supervisor.getProviderRegistrations(id, () => super.getProviderRegistrations(id)); }
-  override getUsageSourceRegistrations(id: string) { return this.supervisor.getUsageSourceRegistrations(id, () => super.getUsageSourceRegistrations(id)); }
-  private callWithPrep<T>(id: string, kind: "rpc" | "provider" | "usage", target: string, fn: () => Promise<T>): Promise<T> {
+  override validatePlugin(configuredPath: string) {
+    return this.supervisor.compileDirectory(path.resolve(configuredPath)).then(() => undefined);
+  }
+  override async stopPluginById(id: string) {
+    const lazy = this.supervisor.unregisterPlugin(id);
+    return (await super.stopPluginById(id)) || lazy;
+  }
+  override async stopAll() {
+    this.supervisor.clearAllState();
+    await super.stopAll();
+    await this.supervisor.dispose();
+  }
+  override catalog() {
+    return this.supervisor.mergeCatalog(super.catalog());
+  }
+  override getProviderRegistrations(id: string) {
+    return this.supervisor.getProviderRegistrations(id, () => super.getProviderRegistrations(id));
+  }
+  override getUsageSourceRegistrations(id: string) {
+    return this.supervisor.getUsageSourceRegistrations(id, () =>
+      super.getUsageSourceRegistrations(id),
+    );
+  }
+  private callWithPrep<T>(
+    id: string,
+    kind: "rpc" | "provider" | "usage",
+    target: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
     const prep = this.supervisor.prepareCall(id, kind, target);
     return prep ? prep.then(fn) : fn();
   }
-  override fetchUsage(id: string, sourceId: string, input: unknown) { return this.callWithPrep(id, "usage", sourceId, () => super.fetchUsage(id, sourceId, input)); }
-  override discoverUsage(id: string, sourceId: string, scope: UsageScope) { return this.callWithPrep(id, "usage", sourceId, () => super.discoverUsage(id, sourceId, scope)); }
-  override getProviderStatus(id: string, providerId: string, req: ProviderStatusRequest) { return this.callWithPrep(id, "provider", providerId, () => super.getProviderStatus(id, providerId, req)); }
-  override inspectProviderInstallation(id: string, providerId: string, ctx: ProviderInstallationContext) { return this.callWithPrep(id, "provider", providerId, () => super.inspectProviderInstallation(id, providerId, ctx)); }
-  override checkProviderUpdates(id: string, providerId: string, ctx: ProviderUpdateCheckContext) { return this.callWithPrep(id, "provider", providerId, () => super.checkProviderUpdates(id, providerId, ctx)); }
-  override updateProvider(id: string, providerId: string, ctx: ProviderUpdateContext) { return this.callWithPrep(id, "provider", providerId, () => super.updateProvider(id, providerId, ctx)); }
-  override connectProvider(id: string, providerId: string, req: ProviderConnectRequest) { return this.callWithPrep(id, "provider", providerId, () => super.connectProvider(id, providerId, req)); }
-  override getProviderCatalogCacheKey(id: string, providerId: string, opts: ProviderCatalogOptions) { return this.callWithPrep(id, "provider", providerId, () => super.getProviderCatalogCacheKey(id, providerId, opts)); }
-  override invoke(id: string, method: string, input: unknown) { return this.callWithPrep(id, "rpc", method, () => super.invoke(id, method, input)); }
+  override fetchUsage(id: string, sourceId: string, input: unknown) {
+    return this.callWithPrep(id, "usage", sourceId, () => super.fetchUsage(id, sourceId, input));
+  }
+  override discoverUsage(id: string, sourceId: string, scope: UsageScope) {
+    return this.callWithPrep(id, "usage", sourceId, () => super.discoverUsage(id, sourceId, scope));
+  }
+  override getProviderStatus(id: string, providerId: string, req: ProviderStatusRequest) {
+    return this.callWithPrep(id, "provider", providerId, () =>
+      super.getProviderStatus(id, providerId, req),
+    );
+  }
+  override inspectProviderInstallation(
+    id: string,
+    providerId: string,
+    ctx: ProviderInstallationContext,
+  ) {
+    return this.callWithPrep(id, "provider", providerId, () =>
+      super.inspectProviderInstallation(id, providerId, ctx),
+    );
+  }
+  override checkProviderUpdates(id: string, providerId: string, ctx: ProviderUpdateCheckContext) {
+    return this.callWithPrep(id, "provider", providerId, () =>
+      super.checkProviderUpdates(id, providerId, ctx),
+    );
+  }
+  override updateProvider(id: string, providerId: string, ctx: ProviderUpdateContext) {
+    return this.callWithPrep(id, "provider", providerId, () =>
+      super.updateProvider(id, providerId, ctx),
+    );
+  }
+  override connectProvider(id: string, providerId: string, req: ProviderConnectRequest) {
+    return this.callWithPrep(id, "provider", providerId, () =>
+      super.connectProvider(id, providerId, req),
+    );
+  }
+  override getProviderCatalogCacheKey(
+    id: string,
+    providerId: string,
+    opts: ProviderCatalogOptions,
+  ) {
+    return this.callWithPrep(id, "provider", providerId, () =>
+      super.getProviderCatalogCacheKey(id, providerId, opts),
+    );
+  }
+  override invoke(id: string, method: string, input: unknown) {
+    return this.callWithPrep(id, "rpc", method, () => super.invoke(id, method, input));
+  }
   override startSubscription(id: string, method: string, input: unknown) {
-    return this.supervisor.isActivePlugin(id) ? super.startSubscription(id, method, input) : this.supervisor.startLazySubscription(id, method, () => super.startSubscription(id, method, input));
+    return this.supervisor.isActivePlugin(id)
+      ? super.startSubscription(id, method, input)
+      : this.supervisor.startLazySubscription(id, method, () =>
+          super.startSubscription(id, method, input),
+        );
   }
   override emit<Name extends keyof PluginHookEvents>(name: Name, event: PluginHookEvents[Name]) {
     const activeIds = this.supervisor.activePluginIds();
     super.emit(name, event);
     this.supervisor.emitDormantHook(name, activeIds, wireEvent(name, event));
   }
-  override async wait(name: "worktree.create.after", payload: PluginHookPayload<"worktree.create.after">) { await this.supervisor.ensureHookActivated(name); return super.wait(name, payload); }
-  override async before<Name extends PluginLifecycleBeforeName>(name: Name, input: PluginWireBeforeRequests[Name]) { await this.supervisor.ensureHookActivated(name); return super.before(name, input); }
-  hasBeforeTurnFinishHooks(): boolean { return this.supervisor.hasBeforeTurnFinishHooks(); }
-  beforeTurnFinish(input: PluginTurnFinishEvent, options?: { signal?: AbortSignal }): Promise<PluginTurnFinishDecision> {
-    return this.supervisor.runBeforeTurnFinish(validateTurnFinishEvent(input), validateTurnFinishDecision, options?.signal);
+  override async wait(
+    name: "worktree.create.after",
+    payload: PluginHookPayload<"worktree.create.after">,
+  ) {
+    await this.supervisor.ensureHookActivated(name);
+    return super.wait(name, payload);
+  }
+  override async before<Name extends PluginLifecycleBeforeName>(
+    name: Name,
+    input: PluginWireBeforeRequests[Name],
+  ) {
+    await this.supervisor.ensureHookActivated(name);
+    return super.before(name, input);
+  }
+  hasBeforeTurnFinishHooks(): boolean {
+    return this.supervisor.hasBeforeTurnFinishHooks();
+  }
+  beforeTurnFinish(
+    input: PluginTurnFinishEvent,
+    options?: { signal?: AbortSignal },
+  ): Promise<PluginTurnFinishDecision> {
+    return this.supervisor.runBeforeTurnFinish(
+      validateTurnFinishEvent(input),
+      validateTurnFinishDecision,
+      options?.signal,
+    );
   }
 }

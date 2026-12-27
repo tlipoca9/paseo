@@ -1427,13 +1427,7 @@ export function mergeAgentToolCallItem(
   timestamp: Date,
   timelineCursor?: TimelinePosition,
 ): AgentToolCallItem {
-  const mobileSummaryUpdate =
-    existing.payload.data.name === "mobile_steps" &&
-    data.name === "mobile_steps" &&
-    data.status === "running";
-  const mergedStatus = mobileSummaryUpdate
-    ? "running"
-    : mergeAgentToolCallStatus(existing.payload.data.status, data.status);
+  const mergedStatus = mergeAgentToolCallStatus(existing.payload.data.status, data.status);
   const mergedError =
     mergedStatus === "failed"
       ? (data.error ?? existing.payload.data.error ?? { message: "Tool call failed" })
@@ -1459,58 +1453,6 @@ export function mergeAgentToolCallItem(
   };
 }
 
-function mobileStepCount(label: string | undefined): number {
-  const match = label?.match(/^(\d+)\s+steps?/i);
-  return match ? Number(match[1]) : 0;
-}
-
-function mergeAdjacentMobileStepCalls(
-  existing: AgentToolCallItem,
-  incoming: AgentToolCallData,
-  timestamp: Date,
-  timelineCursor: TimelinePosition | undefined,
-  turnId: string | undefined,
-): AgentToolCallItem {
-  const previousDetail = existing.payload.data.detail;
-  const nextDetail = incoming.detail;
-  if (previousDetail.type !== "plain_text" || nextDetail.type !== "plain_text") {
-    return {
-      ...existing,
-      ...(turnId ? { turnId } : {}),
-      ...(timelineCursor ? { timelineCursor } : {}),
-      timestamp,
-      payload: { source: "agent", data: incoming },
-    };
-  }
-
-  const previousLines = previousDetail.text?.split("\n").filter(Boolean) ?? [];
-  const nextLines = nextDetail.text?.split("\n").filter(Boolean) ?? [];
-  const lines = [...new Set([...previousLines, ...nextLines])].slice(-40);
-  const count = mobileStepCount(previousDetail.label) + mobileStepCount(nextDetail.label);
-  const status: AgentToolCallStatus =
-    existing.payload.data.status === "running" || incoming.status === "running"
-      ? "running"
-      : incoming.status;
-  const data: AgentToolCallData = {
-    ...incoming,
-    callId: existing.payload.data.callId,
-    status,
-    error: status === "failed" ? incoming.error : null,
-    detail: {
-      ...nextDetail,
-      label: `${count || 1} ${count === 1 ? "step" : "steps"}`,
-      ...(lines.length > 0 ? { text: lines.join("\n") } : {}),
-    },
-  };
-  return {
-    ...existing,
-    ...(turnId ? { turnId } : {}),
-    ...(timelineCursor ? { timelineCursor } : {}),
-    timestamp,
-    payload: { source: "agent", data },
-  };
-}
-
 interface AppendAgentToolCallInput {
   state: StreamItem[];
   data: AgentToolCallData;
@@ -1523,28 +1465,6 @@ function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
   const { state, data, timestamp, turnId, timelineCursor } = input;
   const identity = agentToolCallIdentity({ callId: data.callId, turnId });
   const existingIndex = findExistingTimelineIdentityIndex(state, identity);
-
-  // A paginated mobile history window can split one contiguous compact process
-  // group into two adjacent mobile_steps items with different call ids. Merge
-  // only adjacent summaries so summaries separated by assistant messages keep
-  // their chronological order.
-  if (data.name === "mobile_steps" && existingIndex < 0) {
-    const previous = state[state.length - 1];
-    if (
-      previous &&
-      isAgentToolCallItem(previous) &&
-      previous.payload.data.name === "mobile_steps"
-    ) {
-      const merged = mergeAdjacentMobileStepCalls(
-        previous,
-        data,
-        timestamp,
-        timelineCursor,
-        turnId,
-      );
-      return [...state.slice(0, -1), merged];
-    }
-  }
 
   if (existingIndex >= 0) {
     const existing = state[existingIndex];

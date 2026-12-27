@@ -224,3 +224,157 @@ it("preserves the host-qualified parent of a remotely delegated agent", () => {
     kind: "agent",
   });
 });
+
+describe("plugin agent activity snapshot", () => {
+  const idleAgent: Agent = {
+    ...agent,
+    status: "idle",
+    requiresAttention: false,
+    attentionReason: null,
+    pendingPermissions: [],
+    backgroundWork: undefined,
+    activity: undefined,
+  };
+
+  it("populates deeply frozen zero-count defaults when agent.activity is omitted", () => {
+    const snapshot = createPluginAgentSnapshot(idleAgent, workspace.id);
+    expect(createPluginAgentSnapshot(idleAgent, workspace.id)).toBe(snapshot);
+    expect(snapshot.activity).toEqual({
+      effectiveBucket: "done",
+      delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+      plugins: { running: 0, needsInput: 0 },
+    });
+    expect(Object.isFrozen(snapshot.activity)).toBe(true);
+    expect(Object.isFrozen(snapshot.activity!.delegated)).toBe(true);
+    expect(Object.isFrozen(snapshot.activity!.plugins)).toBe(true);
+    expect(Reflect.set(snapshot.activity!, "effectiveBucket", "running")).toBe(false);
+    expect(Reflect.set(snapshot.activity!.delegated, "running", 99)).toBe(false);
+    expect(Reflect.set(snapshot.activity!.plugins, "needsInput", 99)).toBe(false);
+  });
+
+  it("maps delegated and plugin activity counts through wire normalization and isolates mutations", () => {
+    const sourceActivity = {
+      delegated: { running: 2, needsInput: 0, waitingCallbacks: 1 },
+      plugins: { running: 1, needsInput: 0 },
+      stoppableCount: 3,
+    };
+    const normalized = normalizeAgentSnapshot(
+      { ...projectAgentSnapshot(idleAgent), activity: sourceActivity },
+      idleAgent.serverId,
+    );
+    const snapshot = createPluginAgentSnapshot(normalized, workspace.id);
+
+    expect(snapshot.activity).toEqual({
+      effectiveBucket: "running",
+      delegated: { running: 2, needsInput: 0, waitingCallbacks: 1 },
+      plugins: { running: 1, needsInput: 0 },
+    });
+    expect(snapshot.activity!.delegated).not.toBe(normalized.activity!.delegated);
+    expect(snapshot.activity!.plugins).not.toBe(normalized.activity!.plugins);
+    expect(Object.isFrozen(snapshot.activity)).toBe(true);
+    expect(Object.isFrozen(snapshot.activity!.delegated)).toBe(true);
+    expect(Object.isFrozen(snapshot.activity!.plugins)).toBe(true);
+    expect(createPluginAgentSnapshot(normalized, workspace.id).activity).toBe(snapshot.activity);
+  });
+
+  it("derives effectiveBucket consistently across permissions, errors, delegated work, plugin work, and attention", () => {
+    const delegatedNeedsInput = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        activity: {
+          delegated: { running: 1, needsInput: 1, waitingCallbacks: 1 },
+          plugins: { running: 0, needsInput: 0 },
+          stoppableCount: 1,
+        },
+      },
+      workspace.id,
+    );
+    expect(delegatedNeedsInput.activity?.effectiveBucket).toBe("needs_input");
+
+    const pluginNeedsInput = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        activity: {
+          delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+          plugins: { running: 0, needsInput: 1 },
+          stoppableCount: 1,
+        },
+      },
+      workspace.id,
+    );
+    expect(pluginNeedsInput.activity?.effectiveBucket).toBe("needs_input");
+
+    const ownPermission = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        pendingPermissions: [
+          {
+            id: "perm-1",
+            provider: "codex",
+            name: "bash",
+            kind: "tool",
+            title: "Run command",
+          },
+        ],
+      },
+      workspace.id,
+    );
+    expect(ownPermission.activity?.effectiveBucket).toBe("needs_input");
+
+    const unreadError = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        status: "error",
+        requiresAttention: true,
+        attentionReason: "error",
+      },
+      workspace.id,
+    );
+    expect(unreadError.activity?.effectiveBucket).toBe("failed");
+
+    const pluginRunning = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        activity: {
+          delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+          plugins: { running: 1, needsInput: 0 },
+          stoppableCount: 1,
+        },
+      },
+      workspace.id,
+    );
+    expect(pluginRunning.activity?.effectiveBucket).toBe("running");
+
+    const waitingCallbackOnly = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        activity: {
+          delegated: { running: 0, needsInput: 0, waitingCallbacks: 2 },
+          plugins: { running: 0, needsInput: 0 },
+          stoppableCount: 0,
+        },
+      },
+      workspace.id,
+    );
+    expect(waitingCallbackOnly.activity?.effectiveBucket).toBe("running");
+
+    const backgroundRunning = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        backgroundWork: { count: 1 },
+      },
+      workspace.id,
+    );
+    expect(backgroundRunning.activity?.effectiveBucket).toBe("running");
+
+    const finishedAttention = createPluginAgentSnapshot(
+      {
+        ...idleAgent,
+        requiresAttention: true,
+        attentionReason: "finished",
+      },
+      workspace.id,
+    );
+    expect(finishedAttention.activity?.effectiveBucket).toBe("attention");
+  });
+});

@@ -80,44 +80,56 @@ export function classifyBulkClosableTabs(
   return groups;
 }
 
+export interface BulkCloseConfirmationOptions {
+  activeAgentsWarning?: string | null;
+  unsavedWarning?: string | null;
+}
+
 export function buildBulkCloseConfirmationMessage(
   input: BulkClosableTabGroups,
   labels: BulkCloseConfirmationLabels = DEFAULT_BULK_CLOSE_CONFIRMATION_LABELS,
+  options?: BulkCloseConfirmationOptions,
 ): string {
   const { archiveAgentTabs, layoutOnlyAgentTabs, terminalTabs, otherTabs } = input;
   const tabCount = layoutOnlyAgentTabs.length + otherTabs.length;
+  let baseMessage: string;
   if (archiveAgentTabs.length > 0 && terminalTabs.length > 0 && tabCount > 0) {
-    return labels.all({
+    baseMessage = labels.all({
       agents: archiveAgentTabs.length,
       terminals: terminalTabs.length,
       tabs: tabCount,
     });
-  }
-  if (archiveAgentTabs.length > 0 && terminalTabs.length > 0) {
-    return labels.agentsAndTerminals({
+  } else if (archiveAgentTabs.length > 0 && terminalTabs.length > 0) {
+    baseMessage = labels.agentsAndTerminals({
       agents: archiveAgentTabs.length,
       terminals: terminalTabs.length,
     });
-  }
-  if (terminalTabs.length > 0 && tabCount > 0) {
-    return labels.terminalsAndTabs({
+  } else if (terminalTabs.length > 0 && tabCount > 0) {
+    baseMessage = labels.terminalsAndTabs({
       terminals: terminalTabs.length,
       tabs: tabCount,
     });
-  }
-  if (archiveAgentTabs.length > 0 && tabCount > 0) {
-    return labels.agentsAndTabs({
+  } else if (archiveAgentTabs.length > 0 && tabCount > 0) {
+    baseMessage = labels.agentsAndTabs({
       agents: archiveAgentTabs.length,
       tabs: tabCount,
     });
+  } else if (terminalTabs.length > 0) {
+    baseMessage = labels.terminals({ terminals: terminalTabs.length });
+  } else if (tabCount > 0) {
+    baseMessage = labels.tabs({ tabs: tabCount });
+  } else {
+    baseMessage = labels.agents({ agents: archiveAgentTabs.length });
   }
-  if (terminalTabs.length > 0) {
-    return labels.terminals({ terminals: terminalTabs.length });
+
+  const sections = [baseMessage];
+  if (options?.activeAgentsWarning) {
+    sections.push(options.activeAgentsWarning);
   }
-  if (tabCount > 0) {
-    return labels.tabs({ tabs: tabCount });
+  if (options?.unsavedWarning) {
+    sections.push(options.unsavedWarning);
   }
-  return labels.agents({ agents: archiveAgentTabs.length });
+  return sections.join("\n\n");
 }
 
 export async function closeBulkWorkspaceTabs(input: CloseBulkWorkspaceTabsInput): Promise<void> {

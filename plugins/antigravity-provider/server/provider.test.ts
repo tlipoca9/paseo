@@ -1,8 +1,10 @@
+import type { ChildProcess } from "node:child_process";
+import diagnosticsChannel from "node:diagnostics_channel";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAntigravityProvider, isAntigravityModelNotFoundTurn } from "./provider.js";
 
 const directories: string[] = [];
@@ -2140,3 +2142,113 @@ it("steers an active Antigravity turn in flight without session/cancel while a s
     await connection.close();
   }
 });
+
+it.skipIf(process.platform === "win32")(
+  "waits 2_500ms after SIGTERM before escalating to SIGKILL on session close",
+  async () => {
+    const { directory, launch } = await launchAgent(`
+      const { createInterface } = require("node:readline");
+      let inSession = false;
+      process.on("SIGTERM", () => { if (!inSession) process.exit(0); });
+      const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+      createInterface({ input: process.stdin }).on("line", (line) => {
+        const message = JSON.parse(line);
+        if (message.method === "initialize") {
+          send({ id: message.id, result: { protocolVersion: 1 } });
+        } else if (message.method === "session/new") {
+          inSession = true;
+          send({
+            id: message.id,
+            result: {
+              sessionId: "agy-close-grace",
+              modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
+            },
+          });
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "agy-close-grace",
+              update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+            },
+          });
+        } else if (message.method === "session/close") {
+          send({ id: message.id, result: {} });
+        }
+      });
+    `);
+
+    const connection = await createAntigravityProvider().connect({
+      launch,
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    let resolveCloseCompleted!: () => void;
+    const closeCompleted = new Promise<void>((resolve) => {
+      resolveCloseCompleted = resolve;
+    });
+    connection.onEvent((event) => {
+      events.push(event);
+      if (event.type === "request.completed" && event.requestId === "close-1") {
+        resolveCloseCompleted();
+      }
+    });
+
+    const spawned: ChildProcess[] = [];
+    const onSpawn = (message: unknown) =>
+      spawned.push((message as { process: ChildProcess }).process);
+    let child: ChildProcess | undefined;
+    try {
+      diagnosticsChannel.subscribe("child_process", onSpawn);
+      await connection.send({
+        type: "session.open",
+        requestId: "open",
+        sessionId: "test",
+        history: "skip",
+        config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: false },
+      });
+      await expect.poll(() => events.find((event) => event.type === "session.ready")).toBeDefined();
+      diagnosticsChannel.unsubscribe("child_process", onSpawn);
+      expect(spawned).toHaveLength(1);
+      child = spawned[0]!;
+
+      const signals: Array<NodeJS.Signals | number | undefined> = [];
+      let resolveSigterm!: () => void;
+      const sigtermSent = new Promise<void>((resolve) => {
+        resolveSigterm = resolve;
+      });
+      const originalKill = child.kill.bind(child);
+      vi.spyOn(child, "kill").mockImplementation((signal?: NodeJS.Signals | number) => {
+        signals.push(signal);
+        if (signal === "SIGTERM") resolveSigterm();
+        return originalKill(signal);
+      });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await connection.send({
+        type: "session.close",
+        requestId: "close-1",
+        sessionId: "test",
+      });
+
+      await sigtermSent;
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(signals).toEqual(["SIGTERM"]);
+      expect(events.some((event) => event.type === "session.closed")).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+      await closeCompleted;
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "session.closed", sessionId: "test" }),
+      );
+    } finally {
+      vi.useRealTimers();
+      diagnosticsChannel.unsubscribe("child_process", onSpawn);
+      if (child && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+      await connection.close();
+    }
+  },
+);

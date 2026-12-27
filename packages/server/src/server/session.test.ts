@@ -7695,7 +7695,56 @@ describe("agent.queue RPCs and live updates in Session", () => {
         text: "First queued",
         activeTurnBehavior: "queue",
       });
+      await agentMessages.enqueue({
+        recipientId: "agent-1",
+        messageId: "m-2",
+        text: "Second queued",
+        activeTurnBehavior: "queue",
+      });
 
+      await session.handleMessage({
+        type: "agent.queue.reorder.request",
+        requestId: "reorder-ok",
+        agentId: "agent-1",
+        orderedIds: ["m-2", "m-1"],
+      });
+      expect(findByType(messages, "agent.queue.reorder.response")?.payload).toEqual({
+        requestId: "reorder-ok",
+        agentId: "agent-1",
+        reordered: true,
+        reason: null,
+        error: null,
+      });
+      expect((await agentMessages.list("agent-1")).items.map((item) => item.id)).toEqual([
+        "m-2",
+        "m-1",
+      ]);
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.reorder.request",
+        requestId: "reorder-missing",
+        agentId: "agent-1",
+        orderedIds: ["missing-msg"],
+      });
+      expect(findByType(messages, "agent.queue.reorder.response")?.payload).toEqual({
+        requestId: "reorder-missing",
+        agentId: "agent-1",
+        reordered: false,
+        reason: "not_found",
+        error: null,
+      });
+
+      // Restore original order so the promote assertions below run against m-1.
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.reorder.request",
+        requestId: "reorder-back",
+        agentId: "agent-1",
+        orderedIds: ["m-1", "m-2"],
+      });
+
+      messages.length = 0;
       await session.handleMessage({
         type: "agent.queue.promote.request",
         requestId: "promote-ok",
@@ -7712,6 +7761,21 @@ describe("agent.queue RPCs and live updates in Session", () => {
         error: null,
       });
       await expect.poll(() => dispatchedBehaviors).toEqual(["steer"]);
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "agent.queue.reorder.request",
+        requestId: "reorder-busy",
+        agentId: "agent-1",
+        orderedIds: ["m-2", "m-1"],
+      });
+      expect(findByType(messages, "agent.queue.reorder.response")?.payload).toEqual({
+        requestId: "reorder-busy",
+        agentId: "agent-1",
+        reordered: false,
+        reason: "already_dispatching",
+        error: null,
+      });
 
       messages.length = 0;
       await session.handleMessage({
@@ -7748,7 +7812,9 @@ describe("agent.queue RPCs and live updates in Session", () => {
       });
 
       inFlight.resolve("turn_started");
-      await expect.poll(async () => (await agentMessages.list("agent-1")).items.length).toBe(0);
+      await expect.poll(async () => (await agentMessages.list("agent-1")).items.length).toBe(1);
+      await agentMessages.withdraw("agent-1", "m-2");
+      expect((await agentMessages.list("agent-1")).items.length).toBe(0);
     } finally {
       inFlight.resolve("turn_started");
       await session.cleanup();

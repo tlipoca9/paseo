@@ -1,5 +1,6 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type {
+  PluginAgentActivityState,
   PluginHookAgent,
   PluginSessionSearchHit,
   PluginNotificationSendResult,
@@ -71,6 +72,28 @@ export interface PluginTunnelProviderMetadata {
   description?: string;
   docsUrl?: string;
 }
+
+export interface WirePluginActivityEntry {
+  id: string;
+  agentId: string;
+  state: PluginAgentActivityState;
+  label: string;
+  wakesAgent: boolean;
+  countsAsRunning: boolean;
+  hasStopHandler: boolean;
+}
+
+export const WirePluginActivityEntrySchema: z.ZodType<WirePluginActivityEntry> = z
+  .object({
+    id: z.string().min(1).max(128),
+    agentId: z.string().min(1),
+    state: z.enum(["running", "needs_input"]),
+    label: z.string(),
+    wakesAgent: z.boolean(),
+    countsAsRunning: z.boolean(),
+    hasStopHandler: z.boolean(),
+  })
+  .strict();
 
 export const TunnelTargetSchema: z.ZodType<TunnelTarget> = z
   .object({
@@ -213,6 +236,7 @@ export type PluginProcessRequest =
   | { type: "sessions.error"; requestId: string; error: string }
   | { type: "notification.result"; requestId: string; result: PluginNotificationSendResult }
   | { type: "notification.error"; requestId: string; error: string }
+  | { type: "activity.stop"; requestId: string; agentId: string; id?: string }
   | { type: "shutdown" }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
@@ -264,6 +288,11 @@ export type PluginProcessMessage =
   | { type: "provider.closed"; connectionId: string; error?: string }
   | { type: "sessions.search"; requestId: string; input: unknown }
   | { type: "notification.send"; requestId: string; input: unknown }
+  | { type: "activity.upsert"; entry: WirePluginActivityEntry }
+  | { type: "activity.remove"; agentId: string; id: string }
+  | { type: "activity.clear_agent"; agentId: string }
+  | { type: "activity.stop.result"; requestId: string }
+  | { type: "activity.stop.error"; requestId: string; error: string }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
 
@@ -558,6 +587,14 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         error: z.string(),
       })
       .strict(),
+    z
+      .object({
+        type: z.literal("activity.stop"),
+        requestId: z.string().min(1),
+        agentId: z.string().min(1),
+        id: z.string().min(1).optional(),
+      })
+      .strict(),
     z.object({ type: z.literal("shutdown") }).strict(),
     z.object({ type: z.literal("paseo_frame"), ...frameFields }).strict(),
     z.object({ type: z.literal("paseo_close") }).strict(),
@@ -691,6 +728,38 @@ export const PluginProcessMessageSchema: z.ZodType<PluginProcessMessage> = z.dis
         type: z.literal("notification.send"),
         requestId: z.string().min(1),
         input: z.unknown(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("activity.upsert"),
+        entry: WirePluginActivityEntrySchema,
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("activity.remove"),
+        agentId: z.string().min(1),
+        id: z.string().min(1),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("activity.clear_agent"),
+        agentId: z.string().min(1),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("activity.stop.result"),
+        requestId: z.string().min(1),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal("activity.stop.error"),
+        requestId: z.string().min(1),
+        error: z.string(),
       })
       .strict(),
     z.object({ type: z.literal("paseo_frame"), ...frameFields }).strict(),

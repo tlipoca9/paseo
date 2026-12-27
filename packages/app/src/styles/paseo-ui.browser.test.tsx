@@ -9,6 +9,7 @@ import {
   Kbd,
   Popover,
   SearchField,
+  SegmentedControl,
   StatusDot,
   Tabs,
 } from "@/plugins/react-native/primitives";
@@ -169,4 +170,97 @@ it.each(["primary", "destructive"])("retains %s label ink on hover", async (vari
   const button = page.getByRole("button", { name: "Action" });
   await button.hover();
   expect(getComputedStyle(button.element()).color).toBe("rgb(255, 255, 255)");
+});
+
+it("lifts default .paseo-btn to surface-3 on hover while ghost uses surface-hover", async () => {
+  host.style.setProperty("--paseo-surface-2", "rgb(45, 49, 66)");
+  host.style.setProperty("--paseo-surface-3", "rgb(54, 59, 78)");
+  host.style.setProperty("--paseo-surface-hover", "rgb(42, 45, 55)");
+  host.style.setProperty("--paseo-border", "rgb(39, 43, 58)");
+  host.style.setProperty("--paseo-border-strong", "rgb(54, 60, 80)");
+  host.style.setProperty("--paseo-fg", "rgb(239, 241, 247)");
+  flushSync(() =>
+    root.render(
+      <>
+        <button type="button" className="paseo-btn">
+          Solid
+        </button>
+        <button type="button" className="paseo-btn" data-variant="ghost">
+          Ghost
+        </button>
+      </>,
+    ),
+  );
+  const solid = page.getByRole("button", { name: "Solid" });
+  await solid.hover();
+  expect(getComputedStyle(solid.element()).backgroundColor).toBe("rgb(54, 59, 78)");
+  expect(getComputedStyle(solid.element()).borderTopColor).toBe("rgb(54, 60, 80)");
+
+  const ghost = page.getByRole("button", { name: "Ghost" });
+  await ghost.hover();
+  expect(getComputedStyle(ghost.element()).backgroundColor).toBe("rgb(42, 45, 55)");
+});
+
+const SEG_COLUMN_STYLE = { display: "flex", flexDirection: "column", width: 480 } as const;
+const SEG_ROW_STYLE = {
+  display: "flex",
+  flexDirection: "row",
+  alignItems: "center",
+  height: 64,
+} as const;
+const NOOP = () => {};
+
+it("fits SegmentedControl and .paseo-seg to content in flex columns without breaking row centering", () => {
+  const choices = [
+    { label: "Concise", value: "concise" },
+    { label: "Balanced", value: "balanced" },
+  ];
+  flushSync(() =>
+    root.render(
+      <>
+        <div style={SEG_COLUMN_STYLE}>
+          <SegmentedControl
+            options={choices}
+            value="concise"
+            onValueChange={NOOP}
+            testID="seg-fit"
+          />
+          <SegmentedControl
+            options={choices}
+            value="concise"
+            onValueChange={NOOP}
+            fill
+            testID="seg-fill"
+          />
+          <div className="paseo-seg" data-testid="css-seg">
+            <button type="button">One</button>
+            <button type="button">Two</button>
+          </div>
+        </div>
+        <div data-testid="row-bar" style={SEG_ROW_STYLE}>
+          <SegmentedControl
+            options={choices}
+            value="concise"
+            onValueChange={NOOP}
+            testID="seg-row"
+          />
+        </div>
+      </>,
+    ),
+  );
+  const fit = host.querySelector<HTMLElement>('[data-testid="seg-fit"]')!;
+  const fill = host.querySelector<HTMLElement>('[data-testid="seg-fill"]')!;
+  const cssSeg = host.querySelector<HTMLElement>('[data-testid="css-seg"]')!;
+  const rowBar = host.querySelector<HTMLElement>('[data-testid="row-bar"]')!;
+  const rowSeg = host.querySelector<HTMLElement>('[data-testid="seg-row"]')!;
+
+  expect(fit.getBoundingClientRect().width).toBeLessThan(300);
+  expect(cssSeg.getBoundingClientRect().width).toBeLessThan(300);
+  expect(fill.getBoundingClientRect().width).toBeGreaterThan(450);
+
+  const barRect = rowBar.getBoundingClientRect();
+  const segRect = rowSeg.getBoundingClientRect();
+  const barCenter = barRect.top + barRect.height / 2;
+  const segCenter = segRect.top + segRect.height / 2;
+  expect(Math.abs(barCenter - segCenter)).toBeLessThan(2);
 });

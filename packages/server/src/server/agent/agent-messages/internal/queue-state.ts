@@ -1,3 +1,4 @@
+import { planQueueReorder } from "@getpaseo/protocol/agent-queue-reorder";
 import {
   MAX_AGENT_QUEUE_DEPTH,
   type EnqueueStoreInput,
@@ -5,6 +6,7 @@ import {
   type PersistedQueuedMessage,
   type PromoteStoreResult,
   type QueuedMessageUrgency,
+  type ReorderStoreResult,
   type WithdrawStoreResult,
 } from "../store.js";
 
@@ -412,6 +414,26 @@ export function withdrawFromQueue(
     nextState: { nextSeq: current.nextSeq, items: nextItems },
     changed: true,
     result: { status: "withdrawn", item: cloneQueuedMessage(candidate) },
+  };
+}
+
+export function reorderInQueue(
+  current: RecipientQueueState,
+  orderedIds: readonly string[],
+): TransitionOutcome<ReorderStoreResult> {
+  const plan = planQueueReorder(current.items, orderedIds);
+  if (plan.status !== "reordered") {
+    return { nextState: current, changed: false, result: plan };
+  }
+  const items = plan.items.map(cloneQueuedMessage);
+  return {
+    nextState: plan.changed ? { nextSeq: current.nextSeq, items } : current,
+    changed: plan.changed,
+    result: {
+      status: "reordered",
+      items: items.map(cloneQueuedMessage),
+      changed: plan.changed,
+    },
   };
 }
 

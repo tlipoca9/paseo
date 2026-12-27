@@ -2675,6 +2675,201 @@ test("close_items_request continues after an archive failure", async () => {
   expect(sessionLogger.warn).toHaveBeenCalled();
 });
 
+test("close_items_request deduplicates workspace_update broadcasts per unique affected workspace", async () => {
+  const emitted: SessionOutboundMessage[] = [];
+  const archivedAt = "2026-04-01T00:00:00.000Z";
+  const project = createPersistedProjectRecord({
+    projectId: "proj-dedup",
+    rootPath: REPO_CWD,
+    kind: "non_git",
+    displayName: "repo",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  const ws1 = createPersistedWorkspaceRecord({
+    workspaceId: "ws-dedup-1",
+    projectId: project.projectId,
+    cwd: REPO_CWD,
+    kind: "directory",
+    displayName: "ws-1",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  const ws2 = createPersistedWorkspaceRecord({
+    workspaceId: "ws-dedup-2",
+    projectId: project.projectId,
+    cwd: `${REPO_CWD}/sub`,
+    kind: "directory",
+    displayName: "ws-2",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+
+  const records = new Map(
+    [
+      makeStoredAgent({
+        id: "agent-ws1-a",
+        cwd: ws1.cwd,
+        workspaceId: ws1.workspaceId,
+        updatedAt: "2026-03-01T13:00:00.000Z",
+        requiresAttention: true,
+        attentionReason: "error",
+      }),
+      makeStoredAgent({
+        id: "agent-ws1-b",
+        cwd: ws1.cwd,
+        workspaceId: ws1.workspaceId,
+        updatedAt: "2026-03-01T12:00:00.000Z",
+        requiresAttention: true,
+        attentionReason: "finished",
+      }),
+      makeStoredAgent({
+        id: "agent-ws2-a",
+        cwd: ws2.cwd,
+        workspaceId: ws2.workspaceId,
+        updatedAt: "2026-03-01T14:00:00.000Z",
+        requiresAttention: true,
+        attentionReason: "finished",
+      }),
+    ].map((record) => [record.id, record]),
+  );
+
+  // Stagger archive completion for agent-ws1-b so per-agent workspace updates
+  // would observe an intermediate ws-dedup-1 bucket ("failed" -> "attention" -> "done")
+  // if close_items_request did not deduplicate broadcasts per batch.
+  let releaseSecondArchive!: () => void;
+  const secondArchiveGate = new Promise<void>((resolve) => {
+    releaseSecondArchive = resolve;
+  });
+
+  const session = createSessionForWorkspaceTests({
+    onMessage: (message) => emitted.push(message),
+    agentManager: asAgentManager({
+      subscribe: () => () => {},
+      listAgents: () => [],
+      getAgent: (agentId: string) => (records.has(agentId) ? { id: agentId } : null),
+      archiveAgentForClient: async (agentId: string) => {
+        if (agentId === "agent-ws1-b") {
+          await secondArchiveGate;
+        }
+        const record = records.get(agentId);
+        if (record) {
+          record.archivedAt = archivedAt;
+          record.updatedAt = archivedAt;
+          record.requiresAttention = false;
+          record.attentionReason = null;
+          record.attentionTimestamp = null;
+        }
+        if (agentId === "agent-ws1-a") {
+          // Yield a turn before releasing agent-ws1-b so an un-deduplicated
+          // per-agent workspace_update for agent-ws1-a would flush first.
+          await Promise.resolve();
+          releaseSecondArchive();
+        }
+        return { archivedAt };
+      },
+      notifyAgentState: () => {},
+    }),
+    agentStorage: asAgentStorage({
+      listAll: async () => Array.from(records.values()),
+      listActive: async () => Array.from(records.values()).filter((record) => !record.archivedAt),
+      listByWorkspaces: async (workspaceIds: ReadonlySet<string>) =>
+        Array.from(records.values()).filter(
+          (record) =>
+            !record.archivedAt &&
+            record.workspaceId !== undefined &&
+            workspaceIds.has(record.workspaceId),
+        ),
+      get: async (agentId: string) => records.get(agentId) ?? null,
+    }),
+  });
+
+  const workspacesById = new Map([
+    [ws1.workspaceId, ws1],
+    [ws2.workspaceId, ws2],
+  ]);
+  session.projectRegistry.get = async (id: string) => (id === project.projectId ? project : null);
+  session.projectRegistry.list = async () => [project];
+  session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () => [ws1, ws2];
+  session.workspaceRegistry.get = async (id: string) => workspacesById.get(id) ?? null;
+  session.listAgentPayloads = async () =>
+    Array.from(records.values())
+      .filter((record) => !record.archivedAt)
+      .map((record) =>
+        makeAgent({
+          id: record.id,
+          cwd: record.cwd,
+          workspaceId: record.workspaceId,
+          status: "idle",
+          updatedAt: record.updatedAt,
+          requiresAttention: record.requiresAttention,
+          attentionReason: record.attentionReason,
+          attentionTimestamp: record.attentionTimestamp,
+        }),
+      );
+
+  const emitWorkspaceUpdatesCalls: string[][] = [];
+  const realEmitWorkspaceUpdates = session.emitWorkspaceUpdatesForWorkspaceIds.bind(session);
+  session.emitWorkspaceUpdatesForWorkspaceIds = async (
+    workspaceIds: Iterable<string>,
+    ...rest: unknown[]
+  ) => {
+    emitWorkspaceUpdatesCalls.push(Array.from(workspaceIds));
+    return realEmitWorkspaceUpdates(workspaceIds, ...rest);
+  };
+
+  await activateAgentUpdatesSubscription(session, "sub-agents", { includeArchived: true });
+  await session.handleMessage({
+    type: "fetch_workspaces_request",
+    requestId: "req-sub-workspaces",
+    subscribe: { subscriptionId: "sub-workspaces" },
+  });
+  const initialWorkspaces = findByType(emitted, "fetch_workspaces_response")?.payload.entries ?? [];
+  expect(initialWorkspaces.find((entry) => entry.id === ws1.workspaceId)?.status).toBe("failed");
+  expect(initialWorkspaces.find((entry) => entry.id === ws2.workspaceId)?.status).toBe("attention");
+  emitted.length = 0;
+  emitWorkspaceUpdatesCalls.length = 0;
+
+  await session.handleMessage({
+    type: "close_items_request",
+    agentIds: ["agent-ws1-a", "agent-ws1-b", "agent-ws2-a"],
+    terminalIds: [],
+    requestId: "req-close-dedup",
+  });
+
+  expect(findByType(emitted, "close_items_response")?.payload).toEqual({
+    agents: [
+      { agentId: "agent-ws1-a", archivedAt },
+      { agentId: "agent-ws1-b", archivedAt },
+      { agentId: "agent-ws2-a", archivedAt },
+    ],
+    terminals: [],
+    requestId: "req-close-dedup",
+  });
+
+  expect(emitWorkspaceUpdatesCalls).toHaveLength(1);
+  expect(new Set(emitWorkspaceUpdatesCalls[0])).toEqual(
+    new Set([ws1.workspaceId, ws2.workspaceId]),
+  );
+
+  await vi.waitFor(() => {
+    expect(filterByType(emitted, "workspace_update")).toHaveLength(2);
+  });
+
+  const workspaceUpdates = filterByType(emitted, "workspace_update");
+  const updatedWorkspaceIds = workspaceUpdates.map((message) =>
+    message.payload.kind === "upsert" ? message.payload.workspace.id : message.payload.id,
+  );
+  expect(updatedWorkspaceIds).toHaveLength(2);
+  expect(new Set(updatedWorkspaceIds)).toEqual(new Set([ws1.workspaceId, ws2.workspaceId]));
+  for (const message of workspaceUpdates) {
+    expect(message.payload.kind).toBe("upsert");
+    if (message.payload.kind === "upsert") {
+      expect(message.payload.workspace.status).toBe("done");
+    }
+  }
+});
+
 test("non-git workspace uses deterministic directory name and no unknown branch fallback", async () => {
   const session = createSessionForWorkspaceTests();
   session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () => [
@@ -11193,5 +11388,190 @@ test("fetch_workspaces_request pre-filters without building unrelated descriptor
   } finally {
     await session.cleanup();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mobile clients hide parentWorkspaceId child workspaces across sync, paged list, and live updates while desktop sees all", async () => {
+  const emittedBySource = new Map<object, SessionOutboundMessage[]>();
+  const session = asTestSession(
+    createSessionForWorkspaceTests({
+      onMessageToSource: (source, message) => {
+        const list = emittedBySource.get(source) ?? [];
+        list.push(message);
+        emittedBySource.set(source, list);
+      },
+    }),
+  );
+
+  const project = createPersistedProjectRecord({
+    projectId: "proj-mobile-sub",
+    rootPath: REPO_CWD,
+    kind: "git",
+    displayName: "repo",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  const rootWorkspace = createPersistedWorkspaceRecord({
+    workspaceId: "ws-root",
+    projectId: project.projectId,
+    cwd: REPO_CWD,
+    kind: "local_checkout",
+    displayName: "main",
+    createdAt: "2026-03-01T12:00:00.000Z",
+    updatedAt: "2026-03-01T12:00:00.000Z",
+  });
+  const childWorkspace = createPersistedWorkspaceRecord({
+    workspaceId: "ws-subagent",
+    projectId: project.projectId,
+    cwd: `${REPO_CWD}/.paseo/worktrees/subagent-1`,
+    kind: "worktree",
+    displayName: "subagent-1",
+    parentWorkspaceId: rootWorkspace.workspaceId,
+    createdAt: "2026-03-01T12:01:00.000Z",
+    updatedAt: "2026-03-01T12:01:00.000Z",
+  });
+  const workspaces = [rootWorkspace, childWorkspace];
+
+  session.listAgentPayloads = async () => [];
+  session.projectRegistry.list = async () => [project];
+  session.projectRegistry.get = async (id: string) => (id === project.projectId ? project : null);
+  session.workspaceRegistry.listAll = session.workspaceRegistry.listActive = async () => workspaces;
+  session.workspaceRegistry.get = async (id: string) =>
+    workspaces.find((w) => w.workspaceId === id) ?? null;
+
+  const mobileSource = { id: "mobile-socket" };
+  const desktopSource = { id: "desktop-socket" };
+  // Use the real Session method (with 4th arg isMobile) via cast.
+  const capUpdater = (
+    session.updateClientCapabilities as unknown as (
+      caps: Record<string, unknown> | null,
+      source?: object,
+      version?: string,
+      isMobile?: boolean,
+    ) => void
+  ).bind(session);
+  capUpdater({ [CLIENT_CAPS.ownedSubscriptions]: true }, mobileSource, "0.19.0", true);
+  capUpdater({ [CLIENT_CAPS.ownedSubscriptions]: true }, desktopSource, "0.19.0", false);
+
+  try {
+    // 1. Sync-mode fetch_workspaces_request: mobile excludes ws-subagent and uses isolated :mobile-root generation
+    await session.handleMessage(
+      {
+        type: "fetch_workspaces_request",
+        requestId: "req-mobile-sync",
+        subscribe: {},
+        sync: {},
+        includeBackground: true,
+      },
+      mobileSource,
+    );
+    await session.handleMessage(
+      {
+        type: "fetch_workspaces_request",
+        requestId: "req-desktop-sync",
+        subscribe: {},
+        sync: {},
+        includeBackground: true,
+      },
+      desktopSource,
+    );
+
+    const responsesFor = (source: object) => {
+      const resp = findByType(emittedBySource.get(source) ?? [], "fetch_workspaces_response");
+      expect(resp).toBeDefined();
+      return resp!.payload;
+    };
+    const clearSource = (source: object) => {
+      const list = emittedBySource.get(source);
+      if (list) list.length = 0;
+    };
+
+    const mobileSync = responsesFor(mobileSource);
+    const desktopSync = responsesFor(desktopSource);
+    expect(mobileSync.entries.map((entry) => entry.id)).toEqual(["ws-root"]);
+    expect(desktopSync.entries.map((entry) => entry.id).sort()).toEqual(["ws-root", "ws-subagent"]);
+    expect(mobileSync.sync?.generation).toContain(":mobile-root");
+    expect(desktopSync.sync?.generation).not.toContain(":mobile-root");
+
+    // 1b. Reconnecting mobile with a pre-upgrade cursor (desktop generation) forces snapshot purge,
+    // while reconnecting with its own :mobile-root cursor stays in incremental changes mode.
+    clearSource(mobileSource);
+    await session.handleMessage(
+      {
+        type: "fetch_workspaces_request",
+        requestId: "req-mobile-upgrade-reconnect",
+        sync: {
+          generation: desktopSync.sync!.generation,
+          afterSeq: desktopSync.sync!.headSeq,
+        },
+        includeBackground: true,
+      },
+      mobileSource,
+    );
+    const upgradeReconnect = responsesFor(mobileSource);
+    expect(upgradeReconnect.sync?.mode).toBe("snapshot");
+    expect(upgradeReconnect.entries.map((entry) => entry.id)).toEqual(["ws-root"]);
+
+    clearSource(mobileSource);
+    await session.handleMessage(
+      {
+        type: "fetch_workspaces_request",
+        requestId: "req-mobile-incremental-reconnect",
+        sync: {
+          generation: mobileSync.sync!.generation,
+          afterSeq: mobileSync.sync!.headSeq,
+        },
+        includeBackground: true,
+      },
+      mobileSource,
+    );
+    const incrementalReconnect = responsesFor(mobileSource);
+    expect(incrementalReconnect.sync?.mode).toBe("changes");
+    expect(incrementalReconnect.entries).toEqual([]);
+
+    // 2. Paged (non-sync) fetch_workspaces_request: mobile excludes ws-subagent, desktop includes it
+    clearSource(mobileSource);
+    clearSource(desktopSource);
+    await session.handleMessage(
+      { type: "fetch_workspaces_request", requestId: "req-mobile-paged", includeBackground: true },
+      mobileSource,
+    );
+    await session.handleMessage(
+      { type: "fetch_workspaces_request", requestId: "req-desktop-paged", includeBackground: true },
+      desktopSource,
+    );
+    expect(responsesFor(mobileSource).entries.map((entry) => entry.id)).toEqual(["ws-root"]);
+    expect(
+      responsesFor(desktopSource)
+        .entries.map((entry) => entry.id)
+        .sort(),
+    ).toEqual(["ws-root", "ws-subagent"]);
+
+    // 3. Live workspace_update for a newly created child workspace must reach desktop, NOT mobile
+    clearSource(mobileSource);
+    clearSource(desktopSource);
+    const secondChild = createPersistedWorkspaceRecord({
+      workspaceId: "ws-subagent-2",
+      projectId: project.projectId,
+      cwd: `${REPO_CWD}/.paseo/worktrees/subagent-2`,
+      kind: "worktree",
+      displayName: "subagent-2",
+      parentWorkspaceId: rootWorkspace.workspaceId,
+      createdAt: "2026-03-01T12:02:00.000Z",
+      updatedAt: "2026-03-01T12:02:00.000Z",
+    });
+    workspaces.push(secondChild);
+    await session.emitWorkspaceUpdateForWorkspaceId(secondChild.workspaceId);
+
+    const updatesFor = (source: object) =>
+      (emittedBySource.get(source) ?? []).filter((msg) => msg.type === "workspace_update");
+    expect(updatesFor(mobileSource)).toEqual([]);
+    const desktopUpdates = updatesFor(desktopSource);
+    expect(desktopUpdates).toHaveLength(1);
+    expect(desktopUpdates[0]!.type === "workspace_update" && desktopUpdates[0]!.payload.kind).toBe(
+      "upsert",
+    );
+  } finally {
+    await session.cleanup();
   }
 });

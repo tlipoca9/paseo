@@ -189,6 +189,11 @@ export const ru: TranslationResources = {
     queue: {
       title: "Сообщения в очереди",
       edit: "Изменить сообщение в очереди",
+      reorder: "Изменить порядок сообщения в очереди",
+      dragPickedUp: "Выбрано сообщение в очереди на позиции {{position}} из {{total}}",
+      dragMoved: "Перемещено на позицию {{position}} из {{total}}",
+      dragDropped: "Сообщение в очереди размещено на позиции {{position}} из {{total}}",
+      dragCancelled: "Изменение порядка отменено",
       sendNow: "Отправить сообщение из очереди сейчас",
       cancel: "Отменить сообщение в очереди",
       paused: "Очередь приостановлена, пока вы не отправите сообщение",
@@ -467,6 +472,29 @@ export const ru: TranslationResources = {
       shell: "Оболочка",
       monitor: "Монитор",
       other: "Другая задача",
+    },
+    agentActivity: {
+      delegatedRunningOne: "1 субагент выполняется",
+      delegatedRunningMany: "Выполняется субагентов: {{count}}",
+      delegatedNeedsInputOne: "1 субагент ожидает подтверждения",
+      delegatedNeedsInputMany: "Субагентов ожидают подтверждения: {{count}}",
+      waitingCallbacksOne: "Ожидание 1 субагента",
+      waitingCallbacksMany: "Ожидание субагентов: {{count}}",
+      pluginRunningOne: "1 фоновая задача выполняется",
+      pluginRunningMany: "Выполняется фоновых задач: {{count}}",
+      pluginNeedsInputOne: "1 фоновая задача ожидает подтверждения",
+      pluginNeedsInputMany: "Фоновых задач ожидают подтверждения: {{count}}",
+      permissionPendingOne: "Ожидание разрешения",
+      permissionPendingMany: "Ожидание разрешений: {{count}}",
+      stop: "Остановить",
+      stopping: "Остановка…",
+      stopAccessibilityOne: "Остановить 1 активную задачу",
+      stopAccessibilityMany: "Остановить активных задач: {{count}}",
+      stopPartialFailure: "Остановлено: {{stopped}}, не удалось остановить: {{failed}}.",
+      stopFailedOne: "Не удалось остановить 1 активную задачу.",
+      stopFailedMany: "Не удалось остановить активных задач: {{failed}}.",
+      stopError: "Не удалось остановить активные задачи.",
+      stopErrorWithReason: "Не удалось остановить активные задачи: {{message}}",
     },
     todo: {
       title: "Задачи",
@@ -888,6 +916,28 @@ export const ru: TranslationResources = {
         archiveRunningAgentTitle: "Архивировать работающего агента?",
         archiveRunningAgentMessage:
           "Этот агент всё ещё работает. При архивировании агент будет остановлен, а вкладка закрыта.",
+        archiveActiveAgentTitle: "Архивировать активного агента?",
+        archiveActiveAgentMessage:
+          "У этого агента ещё есть активные задачи ({{details}}). При архивировании эти задачи будут остановлены, а вкладка закрыта.",
+        bulkActiveAgentsOne:
+          "У 1 вкладки агента ещё есть активные задачи ({{details}}), они будут остановлены.",
+        bulkActiveAgentsMany:
+          "У {{count}} вкладок агентов ещё есть активные задачи ({{details}}), они будут остановлены.",
+        closeGuard: {
+          ownTurnRunning: "Собственный ход выполняется",
+          passiveBackgroundWork: "Фоновая задача",
+          archiveSubagentTitle: "Архивировать субагента?",
+          archiveRunningSubagentTitle: "Архивировать работающего субагента?",
+          archiveActiveSubagentTitle: "Архивировать активного субагента?",
+          archiveSubagentIdleMessage: "Удалить {{label}} из списка. Субагент будет архивирован.",
+          archiveSubagentRunningMessage:
+            "{{label}} всё ещё работает. При архивировании субагент будет остановлен и удалён из списка.",
+          archiveSubagentPassiveBackgroundMessage:
+            "При архивировании {{label}} его фоновые задачи будут остановлены, а сам он удалён из списка.",
+          archiveSubagentActiveMessage:
+            "У {{label}} ещё есть активные задачи ({{details}}). При архивировании эти задачи будут остановлены, а субагент удалён из списка.",
+          fallbackSubagentLabel: "этот субагент",
+        },
         closeTabsLeftTitle: "Закрыть вкладки слева?",
         closeTabsRightTitle: "Закрыть вкладки справа?",
         closeOtherTabsTitle: "Закрыть другие вкладки?",
@@ -3250,7 +3300,8 @@ export const ru: TranslationResources = {
         contentWidthFull: "На всю ширину",
         contentWidthCustom: "Своя ширина · {{width}} пкс",
         desktopSidebarMode: "Стиль боковой панели",
-        desktopSidebarModeHint: "Панель иконок держит основные действия под рукой и открывает список по запросу",
+        desktopSidebarModeHint:
+          "Панель иконок держит основные действия под рукой и открывает список по запросу",
         desktopSidebarModeRail: "Панель иконок",
         desktopSidebarModeDock: "Полная панель",
         startupHome: "Стартовый экран",

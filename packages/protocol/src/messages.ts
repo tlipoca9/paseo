@@ -1,3 +1,5 @@
+import { AgentActivitySummarySchema } from "./agent-activity.js";
+export * from "./agent-activity.js";
 import { AgentMessageSchema } from "./agent-message.js";
 import { AgentQueueCollection } from "./sync/resources.js";
 import {
@@ -1071,6 +1073,7 @@ export const AgentSnapshotPayloadSchema = z.object({
   lastUserMessageAt: z.string().nullable(),
   status: AgentStatusSchema,
   backgroundWork: AgentBackgroundWorkSummarySchema.optional(),
+  activity: AgentActivitySummarySchema.optional(),
   activeTurn: AgentActiveTurnPayloadSchema.nullable().optional(),
   capabilities: AgentCapabilityFlagsSchema,
   currentModeId: z.string().nullable(),
@@ -2347,6 +2350,19 @@ export const AgentBackgroundWorkStopRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
+export const AgentActivityStopScopeSchema = z.enum(["all", "delegated", "plugins"]);
+export type AgentActivityStopScope = z.infer<typeof AgentActivityStopScopeSchema>;
+
+export const AgentActivityStopRequestMessageSchema = z.object({
+  type: z.literal("agent.activity.stop.request"),
+  requestId: z.string(),
+  agentId: z.string(),
+  scope: AgentActivityStopScopeSchema,
+  pluginId: z.string().optional(),
+  itemId: z.string().optional(),
+});
+export type AgentActivityStopRequestMessage = z.infer<typeof AgentActivityStopRequestMessageSchema>;
+
 export const AgentFinishSubscriptionsListRequestMessageSchema = z.object({
   type: z.literal("agent.finish_subscriptions.list.request"),
   requestId: z.string(),
@@ -2416,6 +2432,13 @@ export const AgentQueuePromoteRequestMessageSchema = z.object({
   agentId: z.string(),
   messageId: z.string(),
   activeTurnBehavior: ActiveTurnBehaviorSchema,
+  requestId: z.string(),
+});
+
+export const AgentQueueReorderRequestMessageSchema = z.object({
+  type: z.literal("agent.queue.reorder.request"),
+  agentId: z.string(),
+  orderedIds: z.array(z.string().min(1)).min(1),
   requestId: z.string(),
 });
 
@@ -3585,12 +3608,6 @@ export const ListCommandsRequestSchema = z.object({
   requestId: z.string(),
 });
 
-export const ListAgentExtensionsRequestSchema = z.object({
-  type: z.literal("list_agent_extensions_request"),
-  agentId: z.string(),
-  requestId: z.string(),
-});
-
 export const RegisterPushTokenMessageSchema = z.object({
   type: z.literal("register_push_token"),
   token: z.string(),
@@ -4049,10 +4066,12 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProviderSubagentListRequestMessageSchema,
   AgentBackgroundWorkListRequestMessageSchema,
   AgentBackgroundWorkStopRequestMessageSchema,
+  AgentActivityStopRequestMessageSchema,
   AgentFinishSubscriptionsListRequestMessageSchema,
   AgentQueueSyncRequestMessageSchema,
   AgentQueueWithdrawRequestMessageSchema,
   AgentQueuePromoteRequestMessageSchema,
+  AgentQueueReorderRequestMessageSchema,
   ProviderSubagentTimelineRequestMessageSchema,
   SetAgentTimelineSubscriptionRequestMessageSchema,
   AgentForkContextRequestMessageSchema,
@@ -4133,7 +4152,6 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ClientHeartbeatMessageSchema,
   PingMessageSchema,
   ListCommandsRequestSchema,
-  ListAgentExtensionsRequestSchema,
   RegisterPushTokenMessageSchema,
   PushUnregisterRequestSchema,
   ListTerminalsRequestSchema,
@@ -4497,7 +4515,6 @@ export const ServerInfoStatusPayloadSchema = z
         providerSwitching: z.boolean().optional(),
         // COMPAT(agentTimelinePromptIndex): added in v0.2.X, drop the gate when floor >= v0.2.X.
         agentTimelinePromptIndex: z.boolean().optional(),
-        agentExtensions: z.boolean().optional(),
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: z.boolean().optional(),
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
@@ -4540,6 +4557,10 @@ export const ServerInfoStatusPayloadSchema = z
         agentBackgroundWork: z.boolean().optional(),
         // COMPAT(agentBackgroundWorkStop): added after v0.15.0, remove after 2027-05-03.
         agentBackgroundWorkStop: z.boolean().optional(),
+        // COMPAT(agentActivity): added after v0.19.2; remove gate once daemon floor includes agentActivity.
+        agentActivity: z.boolean().optional(),
+        // COMPAT(agentActivityStop): added after v0.19.2; remove gate once daemon floor includes agentActivityStop.
+        agentActivityStop: z.boolean().optional(),
         // COMPAT(agentFinishSubscriptions): added in v0.19.2; remove gate after 2027-06-17.
         agentFinishSubscriptions: z.boolean().optional(),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
@@ -4611,6 +4632,7 @@ export const ServerInfoStatusPayloadSchema = z
         nonAgentMessageQueue: z.boolean().optional(),
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: z.boolean().optional(),
+        agentMessageQueueReorder: z.boolean().optional(),
         // COMPAT(agentTurnIdentity): accept peers that observed pre-release v0.2.6 through 2027-01-31.
         agentTurnIdentity: z.boolean().optional(),
         // COMPAT(stableProjectIdentity): added in v0.1.109, remove gate after 2027-01-15.
@@ -5812,6 +5834,20 @@ export const AgentBackgroundWorkStopResponseMessageSchema = z.object({
   }),
 });
 
+export const AgentActivityStopResponseMessageSchema = z.object({
+  type: z.literal("agent.activity.stop.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    stoppedCount: z.number().int().nonnegative(),
+    failedCount: z.number().int().nonnegative(),
+    error: z.string().nullable(),
+  }),
+});
+export type AgentActivityStopResponseMessage = z.infer<
+  typeof AgentActivityStopResponseMessageSchema
+>;
+
 // Event push delivered through session.events.set_subscription; it has no .request/.response pair.
 // Each update replaces the agent's whole list.
 export const AgentBackgroundWorkUpdateMessageSchema = z.object({
@@ -5877,6 +5913,17 @@ export const AgentQueuePromoteResponseMessageSchema = z.object({
     agentId: z.string(),
     messageId: z.string(),
     promoted: z.boolean(),
+    reason: AgentQueueMissReasonSchema.nullable().optional(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const AgentQueueReorderResponseMessageSchema = z.object({
+  type: z.literal("agent.queue.reorder.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    reordered: z.boolean(),
     reason: AgentQueueMissReasonSchema.nullable().optional(),
     error: z.string().nullable(),
   }),
@@ -7847,49 +7894,6 @@ export const ListCommandsResponseSchema = z.object({
   }),
 });
 
-export const AgentExtensionMcpSourceSchema = z.enum([
-  "paseo",
-  "plugin",
-  "agent",
-  "workspace",
-  "global",
-]);
-
-export const AgentExtensionMcpTransportSchema = z.enum(["stdio", "http", "sse", "unknown"]);
-
-export const AgentExtensionMcpServerSchema = z.object({
-  name: z.string(),
-  source: AgentExtensionMcpSourceSchema,
-  transport: AgentExtensionMcpTransportSchema.optional(),
-  badges: z.array(z.string()).optional(),
-  detail: z.string().optional(),
-});
-
-export const AgentExtensionSkillScopeSchema = z.enum([
-  "workspace",
-  "global",
-  "builtin",
-  "provider",
-]);
-
-export const AgentExtensionSkillSchema = z.object({
-  name: z.string(),
-  description: z.string(),
-  scope: AgentExtensionSkillScopeSchema,
-  path: z.string().optional(),
-});
-
-export const ListAgentExtensionsResponseSchema = z.object({
-  type: z.literal("list_agent_extensions_response"),
-  payload: z.object({
-    agentId: z.string(),
-    mcpServers: z.array(AgentExtensionMcpServerSchema),
-    skills: z.array(AgentExtensionSkillSchema),
-    error: z.string().nullable(),
-    requestId: z.string(),
-  }),
-});
-
 // ============================================================================
 // Terminal Outbound Messages
 // ============================================================================
@@ -8583,12 +8587,14 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ProviderSubagentUpdateMessageSchema,
   AgentBackgroundWorkListResponseMessageSchema,
   AgentBackgroundWorkStopResponseMessageSchema,
+  AgentActivityStopResponseMessageSchema,
   AgentBackgroundWorkUpdateMessageSchema,
   AgentFinishSubscriptionsListResponseMessageSchema,
   AgentFinishSubscriptionsUpdateMessageSchema,
   AgentQueueSyncResponseMessageSchema,
   AgentQueueWithdrawResponseMessageSchema,
   AgentQueuePromoteResponseMessageSchema,
+  AgentQueueReorderResponseMessageSchema,
   AgentQueueUpdateMessageSchema,
   SetAgentTimelineSubscriptionResponseMessageSchema,
   AgentAttentionRequiredMessageSchema,
@@ -8713,7 +8719,6 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   UsageListReportsUpdateMessageSchema,
   UsageListReportsResponseMessageSchema,
   ListCommandsResponseSchema,
-  ListAgentExtensionsResponseSchema,
   ListTerminalsResponseSchema,
   TerminalsChangedSchema,
   CreateTerminalResponseSchema,
@@ -9243,13 +9248,6 @@ export type ClearAgentAttentionResponseMessage = z.infer<
 export type ClientHeartbeatMessage = z.infer<typeof ClientHeartbeatMessageSchema>;
 export type ListCommandsRequest = z.infer<typeof ListCommandsRequestSchema>;
 export type ListCommandsResponse = z.infer<typeof ListCommandsResponseSchema>;
-export type AgentExtensionMcpSource = z.infer<typeof AgentExtensionMcpSourceSchema>;
-export type AgentExtensionMcpTransport = z.infer<typeof AgentExtensionMcpTransportSchema>;
-export type AgentExtensionMcpServer = z.infer<typeof AgentExtensionMcpServerSchema>;
-export type AgentExtensionSkillScope = z.infer<typeof AgentExtensionSkillScopeSchema>;
-export type AgentExtensionSkill = z.infer<typeof AgentExtensionSkillSchema>;
-export type ListAgentExtensionsRequest = z.infer<typeof ListAgentExtensionsRequestSchema>;
-export type ListAgentExtensionsResponse = z.infer<typeof ListAgentExtensionsResponseSchema>;
 export type RegisterPushTokenMessage = z.infer<typeof RegisterPushTokenMessageSchema>;
 export type PushUnregisterRequest = z.infer<typeof PushUnregisterRequestSchema>;
 export type PushUnregisterResponse = z.infer<typeof PushUnregisterResponseSchema>;

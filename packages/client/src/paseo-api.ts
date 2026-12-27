@@ -96,11 +96,13 @@ export type {
 } from "./terminals/index.js";
 import type { PluginTimelineItem } from "@getpaseo/protocol/agent-types";
 import type {
+  AgentActivityStopScope,
   AgentBackgroundWorkItem,
   AgentFinishSubscriptionItem,
   AgentQueueItem,
   AgentQueueListResult,
   AgentQueuePromoteResult,
+  AgentQueueReorderResult,
   AgentQueueWithdrawResult,
   FetchAgentsEntry,
   FetchAgentsOptions,
@@ -110,6 +112,7 @@ import type {
   FetchAgentTimelinePayload,
   FetchAgentTimelineProjection,
   SendMessageOptions,
+  StopAgentActivityResult,
   WaitForFinishResult,
 } from "./daemon-client-core.js";
 
@@ -430,6 +433,19 @@ export interface PaseoAgentTimelineHandle {
 
 export type PaseoAgentBackgroundWorkItem = AgentBackgroundWorkItem;
 
+export type PaseoAgentStopActivityScope = AgentActivityStopScope;
+
+export interface PaseoAgentStopActivityOptions {
+  /** Activity categories to stop (defaults to `"all"`). */
+  scope?: PaseoAgentStopActivityScope;
+  pluginId?: string;
+  itemId?: string;
+  requestId?: string;
+  timeout?: number;
+}
+
+export type PaseoAgentStopActivityResult = StopAgentActivityResult;
+
 export interface PaseoAgentBackgroundWorkHandle {
   /** Stop one item and wait for provider confirmation. */
   stop(
@@ -489,6 +505,7 @@ export type PaseoAgentQueueItem = AgentQueueItem;
 export type PaseoAgentQueueState = AgentQueueListResult;
 export type PaseoAgentQueueWithdrawResult = AgentQueueWithdrawResult;
 export type PaseoAgentQueuePromoteResult = AgentQueuePromoteResult;
+export type PaseoAgentQueueReorderResult = AgentQueueReorderResult;
 
 export interface PaseoAgentQueueSubscribeOptions {
   /** Receives the error when reading the agent's current queue fails. */
@@ -506,6 +523,10 @@ export interface PaseoAgentQueueHandle {
     activeTurnBehavior: ActiveTurnBehavior,
     options?: { requestId?: string; timeout?: number },
   ): Promise<PaseoAgentQueuePromoteResult>;
+  reorder(
+    orderedIds: readonly string[],
+    options?: { requestId?: string; timeout?: number },
+  ): Promise<PaseoAgentQueueReorderResult>;
   subscribe(
     listener: (state: PaseoAgentQueueState) => void,
     options?: PaseoAgentQueueSubscribeOptions,
@@ -596,6 +617,11 @@ export interface PaseoAgentHandle {
    * rejecting.
    */
   commands(options?: PaseoAgentCommandsOptions): Promise<PaseoAgentCommandsResult>;
+  /**
+   * Stops active delegated or plugin work attached to this agent.
+   * Defaults to `scope: "all"`. Requires a host advertising `features.agentActivityStop`.
+   */
+  stopActivity(options?: PaseoAgentStopActivityOptions): Promise<PaseoAgentStopActivityResult>;
   archive(): Promise<{ archivedAt: string }>;
   detach(): Promise<void>;
   subscribe(handler: (update: PaseoAgentUpdate) => void): () => void;
@@ -1255,6 +1281,7 @@ function createAgentHandleFactory(
           daemonClient.withdrawAgentQueueItem(id, messageId, options),
         promote: (messageId, activeTurnBehavior, options) =>
           daemonClient.promoteAgentQueueItem(id, messageId, activeTurnBehavior, options),
+        reorder: (orderedIds, options) => daemonClient.reorderAgentQueue(id, orderedIds, options),
         subscribe: (listener, options) => {
           const store = daemonClient.agentQueue(id);
           let lastDelivered: unknown = null;
@@ -1407,6 +1434,15 @@ function createAgentHandleFactory(
         return result;
       },
       commands: (options) => daemonClient.listCommands({ agentId: id, ...options }),
+      stopActivity: (options = {}) =>
+        daemonClient.stopAgentActivity({
+          agentId: id,
+          scope: options.scope ?? "all",
+          ...(options.pluginId !== undefined ? { pluginId: options.pluginId } : {}),
+          ...(options.itemId !== undefined ? { itemId: options.itemId } : {}),
+          ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
+          ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+        }),
       archive: async () => {
         const result = await daemonClient.archiveAgent(id);
         if (current) {

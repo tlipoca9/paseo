@@ -4,6 +4,7 @@ import {
   type PaseoAgentQueueItem,
   type SyncOptimisticHandle,
 } from "@getpaseo/client";
+import { isQueueReorderSettled, planQueueReorder } from "@getpaseo/protocol/agent-queue-reorder";
 import type { SyncClient } from "@/sync";
 
 type QueueCollectionState = CollectionState<PaseoAgentQueueItem, { held: boolean }>;
@@ -85,5 +86,27 @@ export function optimisticPromoteAgentQueueItem(
       const item = authoritative.byId.get(messageId);
       return !item || item.state === "dispatching";
     },
+  });
+}
+
+/** Reorders queued rows optimistically within dispatching-anchored segments until host sync settles. */
+export function optimisticReorderAgentQueue(
+  client: Pick<SyncClient, "sync">,
+  agentId: string,
+  orderedIds: readonly string[],
+): SyncOptimisticHandle {
+  const targetIds = [...orderedIds];
+  return client.sync(AgentQueueCollection, { agentId }).optimistic({
+    apply: (state) => {
+      if (!state || state.items.length === 0) return state;
+      const plan = planQueueReorder(state.items, targetIds);
+      if (plan.status !== "reordered" || !plan.changed) return state;
+      const byId = new Map<string, PaseoAgentQueueItem>();
+      for (const item of plan.items) {
+        byId.set(item.id, item);
+      }
+      return buildQueueState(byId, state.meta);
+    },
+    settled: (authoritative) => isQueueReorderSettled(authoritative.items, targetIds),
   });
 }

@@ -1,6 +1,6 @@
 import { useShallow } from "zustand/shallow";
 import { useTranslation } from "react-i18next";
-import { i18n } from "@/i18n/i18next";
+import { formatAgentActivityDetail, formatAgentActivityTooltip } from "@/agent-activity";
 import { useProviderIcon } from "@/components/provider-icons";
 import type { PanelDescriptor } from "@/panels/panel-registry";
 import { resolveAgentLabel } from "@/panels/tab-labels";
@@ -35,6 +35,7 @@ export function useAgentDescriptor(
         title: agent?.title ?? null,
         status: agent?.status ?? null,
         backgroundWork: agent?.backgroundWork,
+        activity: agent?.activity,
         pendingPermissionCount: agent?.pendingPermissions.length ?? 0,
         requiresAttention: agent?.requiresAttention ?? false,
         attentionReason: agent?.attentionReason ?? null,
@@ -51,6 +52,7 @@ export function buildAgentDescriptor(input: {
   title: string | null;
   status: Agent["status"] | null;
   backgroundWork?: Agent["backgroundWork"];
+  activity?: Agent["activity"];
   pendingPermissionCount: number;
   requiresAttention: boolean;
   attentionReason: Agent["attentionReason"];
@@ -59,23 +61,43 @@ export function buildAgentDescriptor(input: {
 }): PanelDescriptor {
   const provider = input.provider;
   const label = resolveAgentLabel(input.title);
+  const fallbackLabel = `${formatProviderLabel(provider)} agent`;
   const statusBucket = input.status
     ? deriveSidebarStateBucket({
         status: input.isTurnActive ? "running" : input.status,
         backgroundWork: input.backgroundWork,
+        activity: input.activity,
         pendingPermissionCount: input.pendingPermissionCount,
         requiresAttention: input.requiresAttention,
         attentionReason: input.attentionReason,
       })
     : null;
 
+  const showActivityDetail = statusBucket === "running" || statusBucket === "needs_input";
+  const activityDetail = showActivityDetail
+    ? formatAgentActivityDetail({
+        status: input.status,
+        isTurnActive: input.isTurnActive,
+        pendingPermissionCount: input.pendingPermissionCount,
+        backgroundWork: input.backgroundWork,
+        activity: input.activity,
+      })
+    : null;
+  const tooltip = showActivityDetail
+    ? formatAgentActivityTooltip({
+        label: label ?? fallbackLabel,
+        status: input.status,
+        isTurnActive: input.isTurnActive,
+        pendingPermissionCount: input.pendingPermissionCount,
+        backgroundWork: input.backgroundWork,
+        activity: input.activity,
+      })
+    : (label ?? fallbackLabel);
+
   return {
     label: label ?? "",
-    subtitle:
-      statusBucket === "running" && !input.isTurnActive && input.status !== "running"
-        ? i18n.t("message.backgroundWork.running")
-        : `${formatProviderLabel(provider)} agent`,
-    tooltip: label ?? `${formatProviderLabel(provider)} agent`,
+    subtitle: activityDetail ?? fallbackLabel,
+    tooltip,
     titleState: label ? "ready" : "loading",
     icon: input.icon,
     statusBucket,

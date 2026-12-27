@@ -102,6 +102,7 @@ export function useAggregatedAgents(options?: {
           title: agent.title ?? null,
           status: agent.status,
           backgroundWork: agent.backgroundWork,
+          activity: agent.activity,
           turn: agent.turn,
           lastActivityAt: agent.lastActivityAt,
           cwd: agent.cwd,

@@ -1,47 +1,20 @@
-import { isAgentRunning } from "@getpaseo/protocol/agent-state-bucket";
+import { resolveArchiveSubagentConfirmation } from "@/agent-activity/close-guard";
 import type { Agent } from "@/stores/session-store";
 import type { ConfirmDialogInput } from "@/utils/confirm-dialog";
 
 export interface ResolveArchiveSubagentDialogInput {
   title: Agent["title"] | null | undefined;
   status: Agent["status"] | null | undefined;
+  isTurnActive?: boolean | null;
   backgroundWork?: Agent["backgroundWork"];
-}
-
-function resolveSubagentLabel(title: Agent["title"] | null | undefined): string | null {
-  if (typeof title !== "string") {
-    return null;
-  }
-  const normalized = title.trim();
-  if (!normalized) {
-    return null;
-  }
-  if (normalized.toLowerCase() === "new agent") {
-    return null;
-  }
-  return normalized;
+  activity?: Agent["activity"];
+  pendingPermissionCount?: number;
 }
 
 export function resolveArchiveSubagentDialog(
   input: ResolveArchiveSubagentDialogInput,
 ): ConfirmDialogInput {
-  const subagentLabel = resolveSubagentLabel(input.title) ?? "this subagent";
-  const isRunning = isAgentRunning(input);
-
-  let message = `Remove ${subagentLabel} from the track. The subagent will be archived.`;
-  if (isRunning) {
-    message = `${subagentLabel} is still running. Archiving it will stop the subagent and remove it from the track.`;
-  } else if (input.backgroundWork?.count) {
-    message = `Archiving ${subagentLabel} will stop its background work and remove it from the track.`;
-  }
-
-  return {
-    title: isRunning ? "Archive running subagent?" : "Archive subagent?",
-    message,
-    confirmLabel: "Archive",
-    cancelLabel: "Cancel",
-    destructive: true,
-  };
+  return resolveArchiveSubagentConfirmation(input);
 }
 
 export interface ArchiveSubagentDeps {
@@ -65,7 +38,10 @@ export async function requestArchiveSubagent(
     resolveArchiveSubagentDialog({
       title: subagent?.title,
       status: subagent?.status,
+      isTurnActive: subagent?.isTurnActive,
       backgroundWork: subagent?.backgroundWork,
+      activity: subagent?.activity,
+      pendingPermissionCount: subagent?.pendingPermissionCount,
     }),
   );
   if (!confirmed) {

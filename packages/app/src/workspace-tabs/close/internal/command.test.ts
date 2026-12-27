@@ -438,6 +438,151 @@ describe("closing an agent tab", () => {
     expect(sheetTabIds()).toEqual([]);
     expect(daemon.requests).toEqual([]);
   });
+
+  it.each<[string, Partial<Agent>, string]>([
+    [
+      "running delegated subagents",
+      {
+        activity: {
+          delegated: { running: 2, needsInput: 0, waitingCallbacks: 2 },
+          plugins: { running: 0, needsInput: 0 },
+          stoppableCount: 2,
+        },
+      },
+      "2 subagents running",
+    ],
+    [
+      "waiting delegated callbacks",
+      {
+        activity: {
+          delegated: { running: 0, needsInput: 0, waitingCallbacks: 1 },
+          plugins: { running: 0, needsInput: 0 },
+          stoppableCount: 1,
+        },
+      },
+      "Waiting on 1 subagent",
+    ],
+    [
+      "delegated subagent needing input",
+      {
+        activity: {
+          delegated: { running: 0, needsInput: 1, waitingCallbacks: 0 },
+          plugins: { running: 0, needsInput: 0 },
+          stoppableCount: 0,
+        },
+      },
+      "1 subagent needs input",
+    ],
+    [
+      "running plugin tasks",
+      {
+        activity: {
+          delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+          plugins: { running: 1, needsInput: 0 },
+          stoppableCount: 1,
+        },
+      },
+      "1 background task running",
+    ],
+    [
+      "plugin task needing input",
+      {
+        activity: {
+          delegated: { running: 0, needsInput: 0, waitingCallbacks: 0 },
+          plugins: { running: 0, needsInput: 1 },
+          stoppableCount: 0,
+        },
+      },
+      "1 background task needs input",
+    ],
+    [
+      "provider background work",
+      {
+        backgroundWork: { count: 1, runningCount: 0 },
+      },
+      "Background work",
+    ],
+    [
+      "pending permissions",
+      {
+        pendingPermissions: [
+          {
+            id: "perm-1",
+            provider: "codex",
+            name: "bash",
+            title: "Run command",
+            kind: "tool",
+          },
+        ],
+      },
+      "Waiting for permission",
+    ],
+    [
+      "open turn phase",
+      {
+        turn: {
+          phase: "open" as const,
+          turnId: "turn-1",
+          startedAt: new Date("2026-04-01T03:00:00.000Z"),
+          cancellationRequestId: null,
+        },
+      },
+      "still running",
+    ],
+  ])(
+    "asks before archiving an idle root agent tab with %s and keeps it when cancelled",
+    async (_label, overrides, expectedSnippet) => {
+      const { closeTab, dialog, daemon } = setup();
+      seedAgent("a1", overrides);
+      const tabId = open({ kind: "agent", agentId: "a1" });
+      dialog.answer(false);
+
+      await expect(closeTab(WORKSPACE_KEY, tabId)).resolves.toBe(false);
+
+      expect(dialog.prompts).toHaveLength(1);
+      expect(dialog.prompts[0]?.message).toContain(expectedSnippet);
+      expect(openTabIds()).toContain(tabId);
+      expect(daemon.requests).toEqual([]);
+    },
+  );
+
+  it("archives an idle root agent with active subagents once confirmed", async () => {
+    const { closeTab, dialog, daemon } = setup();
+    seedAgent("a1", {
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    const tabId = open({ kind: "agent", agentId: "a1" });
+    dialog.answer(true);
+
+    await expect(closeTab(WORKSPACE_KEY, tabId)).resolves.toBe(true);
+
+    expect(dialog.prompts).toHaveLength(1);
+    expect(openTabIds()).not.toContain(tabId);
+    await vi.waitFor(() => expect(daemon.requests).toEqual([["archiveAgent", "a1"]]));
+  });
+
+  it("does not prompt when closing a layout-only subagent tab even if it has active descendants", async () => {
+    const { closeTab, dialog, daemon } = setup();
+    seedAgent("child", {
+      status: "idle",
+      parentAgentId: "parent",
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+        plugins: { running: 1, needsInput: 0 },
+        stoppableCount: 2,
+      },
+    });
+    const tabId = open({ kind: "agent", agentId: "child" });
+
+    await expect(closeTab(WORKSPACE_KEY, tabId)).resolves.toBe(true);
+
+    expect(dialog.prompts).toEqual([]);
+    expect(daemon.requests).toEqual([["updateAgent", "child", ["false"]]]);
+  });
 });
 
 describe("closing a pane", () => {
@@ -485,5 +630,80 @@ describe("closing a pane", () => {
     expect(daemon.requests).toEqual([]);
     expect(paneIds()).toContain(paneId);
     expect(openTabIds()).toEqual(expect.arrayContaining(tabIds));
+  });
+});
+
+describe("bulk close active work warnings", () => {
+  it("annotates the bulk close confirmation when archive-on-close root tabs have active work", async () => {
+    const { closeTabs, dialog, daemon } = setup();
+    seedAgent("root-active", {
+      status: "idle",
+      activity: {
+        delegated: { running: 2, needsInput: 0, waitingCallbacks: 2 },
+        plugins: { running: 1, needsInput: 0 },
+        stoppableCount: 3,
+      },
+    });
+    seedAgent("root-idle", { status: "idle" });
+    const activeTab = open({ kind: "agent", agentId: "root-active" });
+    const idleTab = open({ kind: "agent", agentId: "root-idle" });
+    dialog.answer(false);
+
+    await expect(closeTabs(WORKSPACE_KEY, [activeTab, idleTab], "others")).resolves.toBe(false);
+
+    expect(dialog.prompts).toHaveLength(1);
+    expect(dialog.prompts[0]?.message).toContain("This will archive 2 agent(s).");
+    expect(dialog.prompts[0]?.message).toContain(
+      "1 agent tab still has active work (2 subagents running · 1 background task running) and will be stopped.",
+    );
+    expect(daemon.requests).toEqual([]);
+  });
+
+  it("ignores active layout-only subagent tabs when computing bulk archive active warnings", async () => {
+    const { closeTabs, dialog } = setup();
+    seedAgent("root-idle", { status: "idle" });
+    seedAgent("child-running", {
+      status: "running",
+      parentAgentId: "root-idle",
+      activity: {
+        delegated: { running: 1, needsInput: 0, waitingCallbacks: 1 },
+        plugins: { running: 0, needsInput: 0 },
+        stoppableCount: 1,
+      },
+    });
+    const rootTab = open({ kind: "agent", agentId: "root-idle" });
+    const childTab = open({ kind: "agent", agentId: "child-running" });
+    dialog.answer(false);
+
+    await expect(closeTabs(WORKSPACE_KEY, [rootTab, childTab], "others")).resolves.toBe(false);
+
+    expect(dialog.prompts).toHaveLength(1);
+    expect(dialog.prompts[0]?.message).toBe("This will archive 1 agent(s) and close 1 tab(s).");
+  });
+
+  it("combines active-agent and unsaved-tab warnings in one bulk close prompt", async () => {
+    const { closeTabs, dialog } = setup();
+    seedAgent("root-perm", {
+      status: "idle",
+      pendingPermissions: [
+        {
+          id: "perm-1",
+          provider: "codex",
+          name: "bash",
+          title: "Run command",
+          kind: "tool",
+        },
+      ],
+    });
+    const rootTab = open({ kind: "agent", agentId: "root-perm" });
+    const fileTab = open({ kind: "file", path: "src/dirty.ts" });
+    setModified(fileTab);
+    dialog.answer(false);
+
+    await expect(closeTabs(WORKSPACE_KEY, [rootTab, fileTab], "left")).resolves.toBe(false);
+
+    expect(dialog.prompts).toHaveLength(1);
+    expect(dialog.prompts[0]?.message).toContain("Waiting for permission");
+    expect(dialog.prompts[0]?.message).toContain("1 tab(s) have unsaved changes.");
   });
 });

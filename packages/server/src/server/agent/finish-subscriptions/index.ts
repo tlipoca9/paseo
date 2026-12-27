@@ -47,6 +47,8 @@ export interface FinishSubscriptionSnapshot {
   serverId?: string;
   /** True while waiting for a queued follow-up prompt to dispatch before observing. */
   pending: boolean;
+  /** True once the terminal outcome was dispatched or suppressed and only store removal remains. */
+  dispatched?: boolean;
   createdAt?: string;
   followingSince?: string;
 }
@@ -80,6 +82,8 @@ export interface FinishObservation {
   pendingWork(subscription: FinishSubscription): readonly PendingWork[];
   /** Whether the child currently has an in-flight turn (including starting turns). */
   isTurnRunning?(subscription: FinishSubscription): boolean;
+  /** Subscribes to out-of-band pending work changes (e.g. plugin waking work clearing) for local agents. */
+  subscribePendingWorkChanges?(listener: (agentIds: readonly string[]) => void): () => void;
 }
 interface Dependencies extends FinishObservation {
   store: FinishSubscriptionStore;
@@ -99,6 +103,8 @@ export interface FinishRegistration {
 }
 export interface FinishSubscriptions {
   start(): Promise<void>;
+  /** True until `start()` has finished restoring persisted subscriptions. */
+  isRecovering(): boolean;
   /** Pending notification intent, including registration, recovery and unacknowledged delivery. */
   hasPendingForCaller(agentId: string): boolean;
   /** Snapshot of active finish subscriptions, coalesced per (caller, child, serverId) pair. */
@@ -121,6 +127,7 @@ interface Watch {
   decision: Promise<boolean>;
   decide(accepted: boolean): void;
   pending: boolean;
+  dispatched?: boolean;
   finishing?: boolean;
   recheckOnStop?: Set<Watch>;
   reportTracker: ReportTracker;
@@ -158,6 +165,7 @@ function sameFinishSubscriptionSnapshots(
       a.childAgentId !== b.childAgentId ||
       a.serverId !== b.serverId ||
       a.pending !== b.pending ||
+      a.dispatched !== b.dispatched ||
       a.createdAt !== b.createdAt ||
       a.followingSince !== b.followingSince
     ) {
@@ -176,6 +184,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   let closed = false;
   let recovering = true;
   let unsubscribeEnqueued: (() => void) | undefined;
+  let unsubscribePendingWorkChanges: (() => void) | undefined;
   const registering = new Map<string, number>();
   let mutations = Promise.resolve();
   function normalizeServerId(serverId: string | undefined): string | undefined {
@@ -187,11 +196,15 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       if (!group.size) continue;
       let representative: Watch | undefined;
       for (const watch of group) {
-        if (!watch.pending) {
+        if (!watch.pending && !watch.dispatched) {
           representative = watch;
           break;
         }
-        representative ??= watch;
+        if (!watch.dispatched && (!representative || representative.dispatched)) {
+          representative = watch;
+        } else {
+          representative ??= watch;
+        }
       }
       if (!representative || !representative.records.length) continue;
       const head = representative.records[0]!;
@@ -205,6 +218,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         childAgentId: head.childAgentId,
         ...(head.serverId ? { serverId: head.serverId } : {}),
         pending: representative.pending,
+        ...(representative.dispatched ? { dispatched: true } : {}),
         ...(createdAt ? { createdAt } : {}),
         ...(followingSince ? { followingSince } : {}),
       });
@@ -218,10 +232,10 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     );
     return items;
   }
-  function emitChange(): void {
+  function emitChange(force = false): void {
     if (recovering) return;
     const next = buildSnapshot();
-    if (sameFinishSubscriptionSnapshots(lastEmittedSnapshot, next)) return;
+    if (!force && sameFinishSubscriptionSnapshots(lastEmittedSnapshot, next)) return;
     lastEmittedSnapshot = next;
     if (!listeners.size) return;
     for (const listener of listeners) {
@@ -233,21 +247,27 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     }
   }
   function ensureMessageSubscription(): void {
-    if (unsubscribeEnqueued || closed) return;
-    unsubscribeEnqueued = deps.messages().onEnqueued(({ recipientId, source }) => {
-      if (source?.kind !== "agent-message") return;
-      const group = watches.get(
-        key({
-          callerAgentId: recipientId,
-          childAgentId: source.agentId,
-          serverId: normalizeServerId(source.serverId),
-        }),
-      );
-      if (!group) return;
-      for (const watch of group) {
-        if (!watch.pending) watch.reportTracker.markReported();
-      }
-    });
+    if (!unsubscribeEnqueued && !closed) {
+      unsubscribeEnqueued = deps.messages().onEnqueued(({ recipientId, source }) => {
+        if (source?.kind !== "agent-message") return;
+        const group = watches.get(
+          key({
+            callerAgentId: recipientId,
+            childAgentId: source.agentId,
+            serverId: normalizeServerId(source.serverId),
+          }),
+        );
+        if (!group) return;
+        for (const watch of group) {
+          if (!watch.pending) watch.reportTracker.markReported();
+        }
+      });
+    }
+    if (!unsubscribePendingWorkChanges && !closed && deps.subscribePendingWorkChanges) {
+      unsubscribePendingWorkChanges = deps.subscribePendingWorkChanges((agentIds) => {
+        for (const agentId of agentIds) recheckWatchedAgent(agentId);
+      });
+    }
   }
   function serialize<T>(action: () => Promise<T>): Promise<T> {
     const result = mutations.then(action);
@@ -290,17 +310,20 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       watches.delete(key(watch.records[0]!));
     if (notify) emitChange();
   }
+  /** Rechecks all local watches observing the given child agent. */
+  function recheckWatchedAgent(agentId: string): void {
+    for (const group of watches.values())
+      for (const watcher of group) {
+        const record = watcher.records[0]!;
+        if (record.childAgentId === agentId && !record.serverId) watcher.recheck?.();
+      }
+  }
   /**
    * A watch that ends without telling its caller leaves that caller's own watchers with no event:
    * the caller may have no work left now.
    */
   function recheckCallerOf(watch: Watch): void {
-    const { callerAgentId } = watch.records[0]!;
-    for (const group of watches.values())
-      for (const watcher of group) {
-        const record = watcher.records[0]!;
-        if (record.childAgentId === callerAgentId && !record.serverId) watcher.recheck?.();
-      }
+    recheckWatchedAgent(watch.records[0]!.callerAgentId);
   }
   async function remove(watch: Watch): Promise<void> {
     // Only IDs captured by this observer are eligible; newer registrations survive.
@@ -567,6 +590,10 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }
     }
     async function end(notified: boolean): Promise<true> {
+      if (!watch.dispatched) {
+        watch.dispatched = true;
+        emitChange();
+      }
       await remove(watch);
       stop(watch, group);
       if (!notified) recheckCallerOf(watch);
@@ -642,6 +669,9 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   }
 
   return {
+    isRecovering() {
+      return recovering;
+    },
     hasPendingForCaller(agentId) {
       return recovering || delegates(agentId);
     },
@@ -665,7 +695,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         }
         for (const records of groups.values()) restore(records);
         recovering = false;
-        emitChange();
+        emitChange(true);
       }),
     register: (input, pendingDispatch = false) => {
       registering.set(input.callerAgentId, (registering.get(input.callerAgentId) ?? 0) + 1);
@@ -722,6 +752,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       listeners.clear();
       unsubscribeEnqueued?.();
       unsubscribeEnqueued = undefined;
+      unsubscribePendingWorkChanges?.();
+      unsubscribePendingWorkChanges = undefined;
       await mutations;
       for (const group of watches.values())
         for (const watch of group) {

@@ -260,7 +260,7 @@ function useWorkspaceRows(
               agents: agentsByWorkspace.get(key) ?? NO_WORKSPACE_AGENTS,
               matchedAgent: null,
               archived: false,
-              background: workspace.background,
+              background: workspace.background || Boolean(workspace.parentWorkspaceId),
               run: createWorkspaceResultAction(host.serverId, workspace.id),
               openAgent: createAgentResultAction(host.serverId),
             }),
@@ -402,9 +402,7 @@ function useCommandCenterState(
     navigateToAgent({
       serverId: input.serverId,
       agentId: input.agentId,
-      ...(input.archived && input.workspaceId
-        ? { workspaceId: input.workspaceId, pin: true }
-        : {}),
+      ...(input.archived && input.workspaceId ? { workspaceId: input.workspaceId, pin: true } : {}),
     });
   }, []);
   const [rankWorkspaces] = useState(createWorkspaceRanker);
@@ -805,6 +803,22 @@ function ResultContent({
   }
   if (result.kind === "workspace") {
     const key = result.id.slice("workspace:".length);
+    let detailLine = null;
+    if (result.matchedAgent) {
+      detailLine = (
+        <MatchedAgentLine agent={result.matchedAgent} serverId={result.serverId} query={query} />
+      );
+    } else if (result.recall?.snippet) {
+      detailLine = (
+        <QueryHighlightedText
+          query={query}
+          text={result.recall.snippet}
+          style={[styles.subtitle, styles.recallSnippetLine]}
+          numberOfLines={1}
+          testID="command-center-workspace-recall-snippet"
+        />
+      );
+    }
     return (
       <View style={styles.rowContent} testID={`command-center-workspace-${key}`}>
         <View style={styles.rowMain}>
@@ -829,21 +843,7 @@ function ResultContent({
               activityAt={result.activityAt}
               testID="command-center-workspace-subtitle"
             />
-            {result.matchedAgent ? (
-              <MatchedAgentLine
-                agent={result.matchedAgent}
-                serverId={result.serverId}
-                query={query}
-              />
-            ) : result.recall?.snippet ? (
-              <QueryHighlightedText
-                query={query}
-                text={result.recall.snippet}
-                style={[styles.subtitle, styles.recallSnippetLine]}
-                numberOfLines={1}
-                testID="command-center-workspace-recall-snippet"
-              />
-            ) : null}
+            {detailLine}
           </View>
         </View>
         {result.archived ? <ArchivedBadge /> : null}

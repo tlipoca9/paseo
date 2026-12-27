@@ -697,6 +697,48 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
     }
   });
 
+  test("reorders queued items within dispatching-anchored segments without advancing nextSeq", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ id: "h1", text: "first" }));
+    await store.enqueue(makeInput({ id: "d1", text: "mid dispatching" }));
+    await store.enqueue(makeInput({ id: "h2", text: "second" }));
+    await store.enqueue(makeInput({ id: "h3", text: "third" }));
+    await store.enqueue(makeInput({ id: "h4", text: "fourth" }));
+    await store.markDispatching("agent-1", ["d1"], "2026-11-30T07:05:00.000Z");
+
+    // Reorder inside the trailing segment behind a mid-queue dispatching anchor,
+    // leaving concurrently-present h4 unlisted so it remains at the segment tail.
+    const moved = await store.reorder("agent-1", ["h1", "d1", "h3", "h2"]);
+    expect(moved.status).toBe("reordered");
+    if (moved.status === "reordered") {
+      expect(moved.changed).toBe(true);
+      expect(moved.items.map((item) => [item.id, item.seq, item.state])).toEqual([
+        ["h1", 1, "queued"],
+        ["d1", 2, "dispatching"],
+        ["h3", 3, "queued"],
+        ["h2", 4, "queued"],
+        ["h4", 5, "queued"],
+      ]);
+    }
+
+    // Re-applying the same order is an idempotent no-op (changed: false).
+    const noop = await store.reorder("agent-1", ["h1", "d1", "h3", "h2", "h4"]);
+    expect(noop).toMatchObject({ status: "reordered", changed: false });
+
+    // Crossing a dispatching anchor in either direction is refused.
+    expect(await store.reorder("agent-1", ["d1", "h1", "h3", "h2"])).toEqual({
+      status: "already_dispatching",
+    });
+    expect(await store.reorder("agent-1", ["h3", "h1"])).toEqual({
+      status: "already_dispatching",
+    });
+    expect(await store.reorder("agent-1", ["missing"])).toEqual({ status: "not_found" });
+
+    // next_seq was untouched: next enqueue still allocates seq=6.
+    const next = await store.enqueue(makeInput({ id: "h5", text: "fifth" }));
+    expect(next).toMatchObject({ status: "inserted", record: { id: "h5", seq: 6 } });
+  });
+
   test("rejects invalid recipient ids on every recipient-scoped operation", async () => {
     const { store } = await adapter.create();
     const invalidIds = ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b", "agent.json"];
@@ -720,6 +762,9 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
         /Invalid agent queue recipient/,
       );
       await expect(store.withdraw(badId, "msg-1")).rejects.toThrow(/Invalid agent queue recipient/);
+      await expect(store.reorder(badId, ["msg-1"])).rejects.toThrow(
+        /Invalid agent queue recipient/,
+      );
       await expect(store.remove(badId, ["msg-1"])).rejects.toThrow(/Invalid agent queue recipient/);
       await expect(store.clearRecipient(badId)).rejects.toThrow(/Invalid agent queue recipient/);
     }
@@ -800,6 +845,29 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
     const afterClear = createSqliteAgentMessageQueueStore(db3);
     const fifth = await afterClear.enqueue(makeInput({ id: "m5", text: "fifth" }));
     expect(fifth).toMatchObject({ status: "inserted", record: { id: "m5", seq: 5 } });
+  });
+
+  test("persists reordered sequences across database reopen and keeps nextSeq monotonic", async () => {
+    const home = await createTempHome();
+    const db1 = openQueueDatabase(home);
+    const store1 = createSqliteAgentMessageQueueStore(db1);
+
+    await store1.enqueue(makeInput({ id: "a", text: "A" }));
+    await store1.enqueue(makeInput({ id: "b", text: "B" }));
+    await store1.enqueue(makeInput({ id: "c", text: "C" }));
+    const reordered = await store1.reorder("agent-1", ["c", "a", "b"]);
+    expect(reordered).toMatchObject({ status: "reordered", changed: true });
+    db1.close();
+
+    const db2 = openQueueDatabase(home);
+    const store2 = createSqliteAgentMessageQueueStore(db2);
+    expect((await store2.listByRecipient("agent-1")).map((item) => [item.id, item.seq])).toEqual([
+      ["c", 1],
+      ["a", 2],
+      ["b", 3],
+    ]);
+    const appended = await store2.enqueue(makeInput({ id: "d", text: "D" }));
+    expect(appended).toMatchObject({ status: "inserted", record: { id: "d", seq: 4 } });
   });
 
   test("registers agent_message_queues schema alongside timelineSchema and leaves empty recipients untouched", async () => {
