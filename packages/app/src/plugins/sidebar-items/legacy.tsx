@@ -1,6 +1,8 @@
 import { router, usePathname } from "expo-router";
 import { useCallback } from "react";
+import { DesktopRailButton } from "@/components/sidebar/desktop-rail-button";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
+import type { SidebarItemPresentation } from "./frame";
 import { rememberPluginContributionHost } from "../contribution-host";
 import { pluginIconComponent } from "../icons";
 import { buildPluginSurfaceRoute, hostIdFromPathname } from "../routes";
@@ -13,9 +15,11 @@ import { selectPluginSidebarTarget, type PluginSidebarGroup } from "../sidebar-g
  */
 export function LegacyPluginSidebarRow({
   group,
+  presentation = "row",
   onBeforeNavigate,
 }: {
   group: Extract<PluginSidebarGroup, { kind: "legacy" }>;
+  presentation?: SidebarItemPresentation;
   onBeforeNavigate?: () => void;
 }) {
   const pathname = usePathname();
@@ -31,9 +35,21 @@ export function LegacyPluginSidebarRow({
     onBeforeNavigate?.();
     router.push(route);
   }, [group.key, onBeforeNavigate, route, target.plugin.serverId]);
+  const icon = pluginIconComponent(group.icon);
+  if (presentation === "rail") {
+    return (
+      <DesktopRailButton
+        icon={icon}
+        label={group.title}
+        onPress={navigate}
+        active={isActive}
+        testID={`desktop-rail-plugin-${group.pluginId}-${group.contributionId}`}
+      />
+    );
+  }
   return (
     <SidebarHeaderRow
-      icon={pluginIconComponent(group.icon)}
+      icon={icon}
       label={group.title}
       onPress={navigate}
       isActive={isActive}

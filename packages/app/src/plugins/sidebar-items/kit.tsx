@@ -2,6 +2,7 @@ import type { SidebarRowProps } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { DesktopRailButton } from "@/components/sidebar/desktop-rail-button";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
 import { SidebarSeparator as AppSidebarSeparator } from "@/components/sidebar/sidebar-separator";
 import { parsePluginIcon, pluginIconComponent } from "../icons";
@@ -35,26 +36,47 @@ export function SidebarRow({ id, icon, label, onPress, active, trailing }: Sideb
     anchorTo(rowRef.current);
     onPress();
   }, [anchorTo, onPress]);
+  const resolvedTestID = id ? `${frame.testID}-${id}` : frame.testID;
+  const resolvedLabel = label ?? frame.title;
   return (
     <View ref={rowRef} collapsable={false} onStartShouldSetResponderCapture={anchorHere}>
-      <SidebarHeaderRow
-        icon={iconComponent}
-        label={label ?? frame.title}
-        onPress={handlePress}
-        isActive={active}
-        trailing={trailing}
-        testID={id ? `${frame.testID}-${id}` : frame.testID}
-        variant={frame.section === "footer" ? "inline" : "compact"}
-      />
+      {frame.presentation === "rail" ? (
+        <DesktopRailButton
+          icon={iconComponent}
+          label={resolvedLabel}
+          onPress={handlePress}
+          active={active}
+          attention={Boolean(trailing)}
+          testID={resolvedTestID}
+        />
+      ) : (
+        <SidebarHeaderRow
+          icon={iconComponent}
+          label={resolvedLabel}
+          onPress={handlePress}
+          isActive={active}
+          trailing={trailing}
+          testID={resolvedTestID}
+          variant={frame.section === "footer" ? "inline" : "compact"}
+        />
+      )}
     </View>
   );
+}
+
+function separatorStyle(
+  frame: Pick<ReturnType<typeof useSidebarItemFrame>, "presentation" | "section">,
+) {
+  if (frame.presentation === "rail") return styles.rail;
+  if (frame.section === "footer") return styles.footer;
+  return styles.header;
 }
 
 /** The sidebar's separator line, run edge to edge across the section like the app's own. */
 export function SidebarSeparator() {
   const frame = useSidebarItemFrame("SidebarSeparator");
   return (
-    <View style={frame.section === "footer" ? styles.footer : styles.header}>
+    <View style={separatorStyle(frame)}>
       <AppSidebarSeparator />
     </View>
   );
@@ -68,6 +90,10 @@ const styles = StyleSheet.create((theme) => ({
   // The footer pads its rows by `spacing[2]` and spaces them `spacing[1]` apart.
   footer: {
     marginHorizontal: -theme.spacing[2],
+    marginVertical: theme.spacing[0.5],
+  },
+  rail: {
+    width: "100%",
     marginVertical: theme.spacing[0.5],
   },
 }));

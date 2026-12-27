@@ -2,9 +2,12 @@ import { createContext, useContext } from "react";
 import type { View } from "react-native";
 import type { PluginSidebarSection } from "../types";
 
+export type SidebarItemPresentation = "row" | "rail";
+
 /** What the host tells the kit components about the sidebar item they render in. */
 export interface SidebarItemFrame {
   section: PluginSidebarSection;
+  presentation: SidebarItemPresentation;
   title: string;
   testID: string;
   /** A row calls this before its `onPress`, so a popover that press opens anchors to it. */

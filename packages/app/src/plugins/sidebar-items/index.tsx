@@ -37,7 +37,11 @@ import { currentPluginScreen, parsePluginOpenScreenInput } from "../surface-cont
 import { SurfaceErrorBoundary } from "../surface-error-boundary";
 import { toPluginTheme } from "../theme";
 import type { PluginSidebarSection } from "../types";
-import { SidebarItemFrameContext, type SidebarItemFrame } from "./frame";
+import {
+  SidebarItemFrameContext,
+  type SidebarItemFrame,
+  type SidebarItemPresentation,
+} from "./frame";
 import { LegacyPluginSidebarRow } from "./legacy";
 import { resolvePluginPlatform } from "../platform";
 
@@ -56,6 +60,7 @@ function renderNothing() {
 interface PluginSidebarItemEntryProps {
   group: PluginSidebarGroup;
   section: PluginSidebarSection;
+  presentation?: SidebarItemPresentation;
   /** Anchors a popover opened by an item that renders no kit component. */
   fallbackAnchorRef: RefObject<View | null>;
   onBeforeNavigate?: () => void;
@@ -70,16 +75,34 @@ type PluginSidebarItemHostProps = Omit<PluginSidebarItemEntryProps, "group"> & {
  * inside the plugin's runtime and its own error boundary: a throwing item renders nothing. A legacy
  * `addSidebarItem` group renders the app's own row.
  */
-export function PluginSidebarItem({ group, ...props }: PluginSidebarItemEntryProps) {
+export function PluginSidebarItem({
+  group,
+  presentation = "row",
+  ...props
+}: PluginSidebarItemEntryProps) {
   if (group.kind === "legacy") {
-    return <LegacyPluginSidebarRow group={group} onBeforeNavigate={props.onBeforeNavigate} />;
+    return (
+      <LegacyPluginSidebarRow
+        group={group}
+        presentation={presentation}
+        onBeforeNavigate={props.onBeforeNavigate}
+      />
+    );
   }
-  return <ThemedPluginSidebarItem {...props} group={group} uniProps={pluginThemeMapping} />;
+  return (
+    <ThemedPluginSidebarItem
+      {...props}
+      group={group}
+      presentation={presentation}
+      uniProps={pluginThemeMapping}
+    />
+  );
 }
 
 function PluginSidebarItemHost({
   group,
   section,
+  presentation = "row",
   fallbackAnchorRef,
   onBeforeNavigate,
   theme,
@@ -124,6 +147,7 @@ function PluginSidebarItemHost({
             plugin={plugin}
             item={item}
             section={section}
+            presentation={presentation}
             theme={theme}
             currentScreen={currentPluginScreen(plugin, pathname, routeParams)}
             environment={environment}
@@ -144,6 +168,7 @@ function SidebarItemContent({
   plugin,
   item,
   section,
+  presentation,
   theme,
   currentScreen,
   environment,
@@ -155,6 +180,7 @@ function SidebarItemContent({
   plugin: PluginSidebarTarget["plugin"];
   item: PluginSidebarTarget["item"];
   section: PluginSidebarSection;
+  presentation: SidebarItemPresentation;
   theme: PluginTheme;
   currentScreen: PluginScreenLocation | null;
   environment: PluginEnvironment;
@@ -208,20 +234,21 @@ function SidebarItemContent({
     [anchorToFallback, fallbackAnchorRef, showPopover],
   );
   const close = useCallback(() => showPopover(null), [showPopover]);
-  const frame = useMemo<SidebarItemFrame>(
-    () => ({
+  const frame = useMemo<SidebarItemFrame>(() => {
+    const prefix = presentation === "rail" ? "desktop-rail-plugin" : "plugin-sidebar";
+    return {
       section,
+      presentation,
       title: plugin.i18n.resolve(item.title, plugin.locale),
       testID:
         section === "header"
-          ? `plugin-sidebar-${plugin.id}-${item.id}`
-          : `plugin-sidebar-${section}-${plugin.id}-${item.id}`,
+          ? `${prefix}-${plugin.id}-${item.id}`
+          : `${prefix}-${section}-${plugin.id}-${item.id}`,
       anchorTo,
       offerAnchor,
       releaseAnchor,
-    }),
-    [anchorTo, item.id, item.title, offerAnchor, plugin, releaseAnchor, section],
-  );
+    };
+  }, [anchorTo, item.id, item.title, offerAnchor, plugin, presentation, releaseAnchor, section]);
   const itemProps = useMemo<PluginSidebarItemProps>(
     () => ({ ...hostProps, currentScreen, openScreen, closeScreen, openPopover }),
     [closeScreen, currentScreen, hostProps, openPopover, openScreen],
