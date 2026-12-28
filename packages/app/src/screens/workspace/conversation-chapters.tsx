@@ -108,7 +108,10 @@ function ChapterMenu({ title, serverId, agentId, workspaceId, client }: MenuProp
         {({ open }) => (
           <>
             {heading}
-            <View testID="workspace-header-chapters-chevron" style={open && styles.rotated}>
+            <View
+              testID="workspace-header-chapters-chevron"
+              style={[styles.chevron, open && styles.rotated]}
+            >
               <ThemedChevronDown size={14} uniProps={mutedIconColorMapping} />
             </View>
           </>
@@ -160,13 +163,15 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     alignSelf: "flex-start",
+    flexShrink: 1,
+    minWidth: 0,
     maxWidth: "100%",
     gap: theme.spacing[1],
-    marginLeft: -theme.spacing[1.5],
     paddingHorizontal: theme.spacing[1.5],
     paddingVertical: theme.spacing[0.5],
     borderRadius: theme.borderRadius.md,
   },
+  chevron: { flexShrink: 0 },
   hover: { backgroundColor: theme.colors.surfaceHover },
   pressed: { backgroundColor: theme.colors.surfaceActive },
   rotated: { transform: [{ rotate: "180deg" }] },

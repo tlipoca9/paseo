@@ -14,6 +14,27 @@ import {
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 vi.stubGlobal("React", React);
 
+const WIDE_HEADER_ROW_STYLE = {
+  width: 800,
+  flexDirection: "row" as const,
+  alignItems: "center" as const,
+  overflow: "hidden" as const,
+};
+const NARROW_HEADER_ROW_STYLE = {
+  width: 200,
+  flexDirection: "row" as const,
+  alignItems: "center" as const,
+  overflow: "hidden" as const,
+};
+const SHRINK_HEADER_GROUP_STYLE = {
+  minWidth: 0,
+  overflow: "hidden" as const,
+  flexShrink: 1,
+  flexGrow: 0,
+  flexDirection: "row" as const,
+  alignItems: "center" as const,
+};
+
 const host = document.createElement("div");
 host.style.position = "relative";
 host.style.width = "1000px";
@@ -28,7 +49,12 @@ afterEach(async () => {
 });
 
 function createStubClient(input: {
-  topics?: Array<{ seq: number; title: string; source?: "provisional" | "living" | "manual"; createdAt: string }>;
+  topics?: Array<{
+    seq: number;
+    title: string;
+    source?: "provisional" | "living" | "manual";
+    createdAt: string;
+  }>;
   prompts?: Array<{ seq: number; timestamp: string; preview: string }>;
 }): ConversationChaptersClient {
   return {
@@ -62,7 +88,9 @@ describe("ConversationChaptersDropdown", () => {
       );
     });
 
-    await expect.poll(() => singleTurnClient.listAgentTimelinePrompts).toHaveBeenCalledWith("agent-1");
+    await expect
+      .poll(() => singleTurnClient.listAgentTimelinePrompts)
+      .toHaveBeenCalledWith("agent-1");
     expect(host.querySelector('[data-testid="workspace-header-title"]')?.textContent).toBe(
       "Opening task",
     );
@@ -102,13 +130,35 @@ describe("ConversationChaptersDropdown", () => {
   it("opens the Chapters popover, marks the active reading chapter, and triggers a timeline jump on select", async () => {
     const client = createStubClient({
       prompts: [
-        { seq: 2, timestamp: "2026-12-20T10:00:00.000Z", preview: "curl https://api.internal/health" },
-        { seq: 12, timestamp: "2026-12-20T10:12:00.000Z", preview: "Switch to fixing the sidebar hover card" },
-        { seq: 24, timestamp: "2026-12-20T10:24:00.000Z", preview: "Add browser tests for chapters" },
+        {
+          seq: 2,
+          timestamp: "2026-12-20T10:00:00.000Z",
+          preview: "curl https://api.internal/health",
+        },
+        {
+          seq: 12,
+          timestamp: "2026-12-20T10:12:00.000Z",
+          preview: "Switch to fixing the sidebar hover card",
+        },
+        {
+          seq: 24,
+          timestamp: "2026-12-20T10:24:00.000Z",
+          preview: "Add browser tests for chapters",
+        },
       ],
       topics: [
-        { seq: 2, title: "Investigate health endpoint", source: "living", createdAt: "2026-12-20T10:01:00.000Z" },
-        { seq: 12, title: "Sidebar hover card fix", source: "manual", createdAt: "2026-12-20T10:13:00.000Z" },
+        {
+          seq: 2,
+          title: "Investigate health endpoint",
+          source: "living",
+          createdAt: "2026-12-20T10:01:00.000Z",
+        },
+        {
+          seq: 12,
+          title: "Sidebar hover card fix",
+          source: "manual",
+          createdAt: "2026-12-20T10:13:00.000Z",
+        },
       ],
     });
 
@@ -227,5 +277,75 @@ describe("ConversationChaptersDropdown", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     // Mount fetch + at most one silent refresh for activePromptSeq=10 (never unbounded).
     expect(failingClient.listAgentTimelinePrompts).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not truncate short titles like 'Bot' inside a shrink-wrapped desktop header group, while still clamping long titles", async () => {
+    const client = createStubClient({
+      prompts: [
+        { seq: 1, timestamp: "2026-12-20T10:00:00.000Z", preview: "First turn" },
+        { seq: 2, timestamp: "2026-12-20T10:02:00.000Z", preview: "Second turn" },
+      ],
+      topics: [
+        { seq: 1, title: "First", source: "living", createdAt: "2026-12-20T10:00:05.000Z" },
+        { seq: 2, title: "Second", source: "living", createdAt: "2026-12-20T10:02:05.000Z" },
+      ],
+    });
+
+    await act(async () => {
+      root.render(
+        <View style={WIDE_HEADER_ROW_STYLE}>
+          <View style={SHRINK_HEADER_GROUP_STYLE}>
+            <ConversationChaptersDropdown
+              title="Bot"
+              serverId="host-1"
+              agentId="agent-short"
+              workspaceId="ws-bot"
+              client={client}
+            />
+          </View>
+        </View>,
+      );
+    });
+
+    await expect
+      .poll(() => host.querySelector('[data-testid="workspace-header-chapters-trigger"]'))
+      .not.toBeNull();
+
+    const shortTitle = host.querySelector<HTMLElement>('[data-testid="workspace-header-title"]')!;
+    const shortTrigger = host.querySelector<HTMLElement>(
+      '[data-testid="workspace-header-chapters-trigger"]',
+    )!;
+    // Regression guard: negative marginLeft shrinks the parent fit-content headerTitleTextGroup
+    // below the trigger's own width, causing maxWidth: "100%" to truncate short titles like "Bot".
+    expect(getComputedStyle(shortTrigger).marginLeft).toBe("0px");
+    expect(shortTitle.scrollWidth).toBeLessThanOrEqual(shortTitle.clientWidth);
+    expect(shortTrigger.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+      shortTrigger.parentElement!.getBoundingClientRect().left,
+    );
+
+    // Long title in a narrow 200px header still shrinks cleanly without overflowing its group.
+    await act(async () => {
+      root.render(
+        <View style={NARROW_HEADER_ROW_STYLE}>
+          <View style={SHRINK_HEADER_GROUP_STYLE}>
+            <ConversationChaptersDropdown
+              title="A very long workspace title that must ellipsize inside a narrow desktop header"
+              serverId="host-1"
+              agentId="agent-long"
+              workspaceId="ws-long"
+              client={client}
+            />
+          </View>
+        </View>,
+      );
+    });
+
+    await expect
+      .poll(() => host.querySelector('[data-testid="workspace-header-chapters-trigger"]'))
+      .not.toBeNull();
+    const longTrigger = host.querySelector<HTMLElement>(
+      '[data-testid="workspace-header-chapters-trigger"]',
+    )!;
+    expect(longTrigger.getBoundingClientRect().width).toBeLessThanOrEqual(200);
   });
 });
