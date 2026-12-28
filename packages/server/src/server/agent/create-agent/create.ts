@@ -80,6 +80,10 @@ export interface CreateAgentFromSessionInput {
 export interface CreateAgentFromMcpInput {
   kind: "mcp";
   provider: string;
+  /** Whether the caller explicitly supplied `provider` rather than inheriting from a parent. */
+  providerExplicit?: boolean;
+  /** Optional runtime-only validator re-run after `agent.create.before` hooks mutate config. */
+  validateCreateConfig?: CreateAgentOptions["validateCreateConfig"];
   title: string;
   initialPrompt?: string;
   config?: Partial<AgentSessionConfig>;
@@ -285,6 +289,7 @@ async function resolveSessionCreateAgent(
       ...(sessionConfig.internal ? { persistSession: false } : {}),
       workspaceId: requireResolvedWorkspaceId(workspaceId),
       background: input.background,
+      providerExplicit: true,
     },
     prompt: hasPromptContent ? prompt : undefined,
     ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
@@ -366,6 +371,8 @@ async function resolveMcpCreateAgent(
       owner: input.owner,
       background: inheritAgentBackground(input.background, parentAgent),
       env: input.env,
+      ...(input.providerExplicit !== undefined ? { providerExplicit: input.providerExplicit } : {}),
+      ...(input.validateCreateConfig ? { validateCreateConfig: input.validateCreateConfig } : {}),
     },
     prompt: trimmedPrompt ? trimmedPrompt : undefined,
     source: input.callerAgentId

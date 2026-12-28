@@ -524,7 +524,7 @@ test("agent creation hooks change the provider and environment before the sessio
     acknowledgeClose: true,
     hooks: `
   server.addHook("agent.create.before", async ({ request }) => {
-    console.log(JSON.stringify({ hook: "agent.create.before", workspaceId: request.workspaceId, labels: request.labels }));
+    console.log(JSON.stringify({ hook: "agent.create.before", workspaceId: request.workspaceId, labels: request.labels, providerExplicit: request.providerExplicit }));
     return { ...request, config: { ...request.config, provider: "${PROVIDER_ID}", model: "shutdown-model" }, env: { ...request.env, HOOK_CREATE: "created" } };
   });
   server.addHook("agent.open.before", async ({ request }) => {
@@ -589,6 +589,7 @@ test("agent creation hooks change the provider and environment before the sessio
           hook: "agent.create.before",
           workspaceId,
           labels: { "paseo.parent-agent-id": "parent-1" },
+          providerExplicit: true,
         },
         {
           hook: "agent.open.before",

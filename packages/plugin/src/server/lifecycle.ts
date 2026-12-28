@@ -268,6 +268,11 @@ export interface PluginHookRequests {
     readonly workspaceId: string | null;
     /** Labels attached to the new agent (for example `paseo.parent-agent-id` on subagents). */
     readonly labels?: Readonly<Record<string, string>>;
+    /**
+     * Whether the caller explicitly selected `config.provider` rather than inheriting from a
+     * parent agent by omitting `provider`. Omitted when unknown.
+     */
+    readonly providerExplicit?: boolean;
   };
   "agent.open.before": PluginSessionOpenRequest;
   "agent.handoff.before": PluginAgentHandoffRequest;
@@ -287,9 +292,13 @@ type PluginHookRequestResults = Omit<
     readonly model?: string | null;
     metadata?: Readonly<Record<string, JsonValue>>;
   };
-  "agent.create.before": Omit<PluginHookRequests["agent.create.before"], "workspaceId" | "labels"> & {
+  "agent.create.before": Omit<
+    PluginHookRequests["agent.create.before"],
+    "workspaceId" | "labels" | "providerExplicit"
+  > & {
     readonly workspaceId?: string | null;
     readonly labels?: Readonly<Record<string, string>>;
+    readonly providerExplicit?: boolean;
   };
 };
 

@@ -111,6 +111,7 @@ const beforeSchemas = {
     .extend({
       workspaceId: z.string().nullable().optional(),
       labels: z.record(z.string(), z.string()).optional(),
+      providerExplicit: z.boolean().optional(),
     })
     .strict(),
   "agent.open.before": z
@@ -404,6 +405,36 @@ function validateWorktreeBeforeResult(
   return next;
 }
 
+type AgentCreateBeforeRequest = z.infer<(typeof beforeSchemas)["agent.create.before"]>;
+
+function validateAgentCreateBeforeResult(
+  previous: AgentCreateBeforeRequest,
+  next: AgentCreateBeforeRequest,
+): AgentCreateBeforeRequest {
+  if (previous.config.cwd !== next.config.cwd) {
+    throw new Error("agent.create.before hooks cannot change the workspace directory");
+  }
+  if ((next.workspaceId ?? previous.workspaceId ?? null) !== (previous.workspaceId ?? null)) {
+    throw new Error("agent.create.before hooks cannot change the workspace");
+  }
+  if (next.labels !== undefined && !isDeepStrictEqual(previous.labels ?? {}, next.labels)) {
+    throw new Error("agent.create.before hooks cannot change agent labels");
+  }
+  if (next.providerExplicit !== undefined && next.providerExplicit !== previous.providerExplicit) {
+    throw new Error("agent.create.before hooks cannot change providerExplicit");
+  }
+  // Omitted means unchanged: the next hook sees what this one was handed.
+  return {
+    ...next,
+    metadata: next.metadata ?? previous.metadata,
+    workspaceId: previous.workspaceId ?? null,
+    ...(previous.labels !== undefined ? { labels: previous.labels } : {}),
+    ...(previous.providerExplicit !== undefined
+      ? { providerExplicit: previous.providerExplicit }
+      : {}),
+  };
+}
+
 export async function validateBeforeResult<Name extends keyof PluginWireBeforeRequests>(
   name: Name,
   input: PluginWireBeforeRequests[Name],
@@ -431,22 +462,7 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
   if (name === "agent.create.before") {
     const previous = beforeSchemas["agent.create.before"].parse(input);
     const next = beforeSchemas["agent.create.before"].parse(result);
-    if (previous.config.cwd !== next.config.cwd) {
-      throw new Error("agent.create.before hooks cannot change the workspace directory");
-    }
-    if ((next.workspaceId ?? previous.workspaceId ?? null) !== (previous.workspaceId ?? null)) {
-      throw new Error("agent.create.before hooks cannot change the workspace");
-    }
-    if (next.labels !== undefined && !isDeepStrictEqual(previous.labels ?? {}, next.labels)) {
-      throw new Error("agent.create.before hooks cannot change agent labels");
-    }
-    // Omitted means unchanged: the next hook sees what this one was handed.
-    return {
-      ...result,
-      metadata: next.metadata ?? previous.metadata,
-      workspaceId: previous.workspaceId ?? null,
-      ...(previous.labels !== undefined ? { labels: previous.labels } : {}),
-    };
+    return validateAgentCreateBeforeResult(previous, next) as PluginWireBeforeRequests[Name];
   }
   if (name === "workspace.create.before") {
     const previous = beforeSchemas["workspace.create.before"].parse(input);

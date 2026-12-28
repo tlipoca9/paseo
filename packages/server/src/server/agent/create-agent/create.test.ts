@@ -468,8 +468,50 @@ test("session create with an internal config skips provider session persistence"
     1,
     expect.objectContaining({ provider: "codex", internal: true }),
     undefined,
-    expect.objectContaining({ persistSession: false }),
+    expect.objectContaining({ persistSession: false, providerExplicit: true }),
   );
   expect(createAgent.mock.calls[1]?.[0]).not.toHaveProperty("internal");
   expect(createAgent.mock.calls[1]?.[2]).not.toHaveProperty("persistSession");
+  expect(createAgent.mock.calls[1]?.[2]).toMatchObject({ providerExplicit: true });
+});
+
+test("mcp create forwards providerExplicit to agentManager.createAgent", async () => {
+  const snapshot = {
+    id: "agent-1",
+    provider: "codex",
+    cwd: "/tmp/paseo-create-test",
+    runtimeInfo: null,
+  } as ManagedAgent;
+  const createAgent = vi.fn(async () => snapshot);
+  const dependencies: Parameters<typeof createAgentCommand>[0] = {
+    agentManager: {
+      createAgent,
+      getAgent: vi.fn(() => snapshot),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentManager"],
+    agentStorage: {} as Parameters<typeof createAgentCommand>[0]["agentStorage"],
+    logger: createTestLogger(),
+    providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+  };
+
+  await createAgentCommand(dependencies, {
+    kind: "mcp",
+    provider: "codex/gpt-5.4",
+    providerExplicit: false,
+    cwd: "/tmp/paseo-create-test",
+    workspaceId: "ws-create-test",
+    title: "Inherited subagent",
+    notifyOnFinish: false,
+  });
+  await createAgentCommand(dependencies, {
+    kind: "mcp",
+    provider: "codex/gpt-5.4",
+    providerExplicit: true,
+    cwd: "/tmp/paseo-create-test",
+    workspaceId: "ws-create-test",
+    title: "Explicit subagent",
+    notifyOnFinish: false,
+  });
+
+  expect(createAgent.mock.calls[0]?.[2]).toMatchObject({ providerExplicit: false });
+  expect(createAgent.mock.calls[1]?.[2]).toMatchObject({ providerExplicit: true });
 });

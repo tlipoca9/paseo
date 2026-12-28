@@ -54,6 +54,12 @@ export type CeilingTarget =
       inheritFromSameProvider?: boolean;
       /** When true, resolves the target config under `unattended: true` before checking ceiling. */
       resolveUnattended?: boolean;
+      /**
+       * When true, validates a final post-hook config where no further mode inheritance will run:
+       * merges target provider default options and blocks omitted modes that could widen a
+       * constrained caller's ceiling.
+       */
+      resolvedFinalConfig?: boolean;
     };
 
 export interface CreateAgentCallerPolicyInput {
@@ -338,6 +344,32 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
     return { modeId: resolvedModeId, providerOptions: resolvedOptions };
   }
 
+  function resolveCeilingMode(params: {
+    target: Extract<CeilingTarget, { provider: AgentProvider }>;
+    caller: AgentRecordSummary;
+    callerPrivilege: AgentModePrivilege;
+    sameProvider: boolean;
+  }): string | undefined {
+    const { target, caller, callerPrivilege, sameProvider } = params;
+    if (target.resolvedFinalConfig) {
+      if (target.modeId === undefined && (!sameProvider || caller.modeId !== null)) {
+        throw new PaseoToolInputError(
+          `Agent caller in constrained mode '${formatModePrivilegeLabel(callerPrivilege)}' (${caller.provider}) cannot launch '${target.provider}' without an explicit mode within its ceiling`,
+        );
+      }
+      return target.modeId;
+    }
+    if (target.inheritFromSameProvider && target.modeId === undefined) {
+      if (!sameProvider) {
+        throw new PaseoToolInputError(
+          `Pass an explicit mode in settings.modeId within the caller's mode ceiling when creating an agent on provider '${target.provider}' (caller is in '${formatModePrivilegeLabel(callerPrivilege)}' on '${caller.provider}'; providers without modes require the user or an unattended caller)`,
+        );
+      }
+      return caller.modeId ?? undefined;
+    }
+    return target.modeId;
+  }
+
   async function assertWithinCeiling(target: CeilingTarget): Promise<void> {
     if ("agentId" in target) {
       await assertExistingAgentCeiling(target);
@@ -349,7 +381,6 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
 
     const sameProvider = target.provider === caller.provider;
     const cwd = target.cwd ?? caller.cwd;
-    let modeId = target.modeId;
     const requestedOwn =
       target.inheritedProviderOptions || target.providerOptions
         ? applyProviderOptionsPatch({
@@ -357,6 +388,7 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
             patch: target.providerOptions ?? {},
           })
         : undefined;
+    let modeId = target.modeId;
     let providerOptions = requestedOwn;
 
     if (target.resolveUnattended) {
@@ -367,19 +399,15 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
         modeId,
         requestedOwn,
       ));
-    } else if (target.inheritFromSameProvider && modeId === undefined) {
-      if (!sameProvider) {
-        throw new PaseoToolInputError(
-          `Pass an explicit mode in settings.modeId within the caller's mode ceiling when creating an agent on provider '${target.provider}' (caller is in '${formatModePrivilegeLabel(callerPrivilege)}' on '${caller.provider}'; providers without modes require the user or an unattended caller)`,
-        );
-      }
-      modeId = caller.modeId ?? undefined;
+    } else {
+      modeId = resolveCeilingMode({ target, caller, callerPrivilege, sameProvider });
     }
 
-    const resolvedOptions =
-      target.inheritFromSameProvider || target.resolveUnattended
-        ? effectiveOptions(target.provider, providerOptions)
-        : providerOptions;
+    const needsEffectiveOptions =
+      target.inheritFromSameProvider || target.resolveUnattended || target.resolvedFinalConfig;
+    const resolvedOptions = needsEffectiveOptions
+      ? effectiveOptions(target.provider, providerOptions)
+      : providerOptions;
 
     assertAllowed(
       callerPrivilege,
@@ -389,6 +417,7 @@ export function createAgentCallerPolicy(input: CreateAgentCallerPolicyInput): Ag
         modeId: modeId ?? null,
         providerOptions: resolvedOptions,
         availableModes: target.availableModes,
+        useDefaultModeFallback: target.resolvedFinalConfig === true,
       }),
     );
   }

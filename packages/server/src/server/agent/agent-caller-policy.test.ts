@@ -20,6 +20,7 @@ import type {
   AgentStreamEvent,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
+import { PluginHookHandlers, type PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { createHostResolver } from "./host-operations/index.js";
 import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
 import { OpenCodeAgentClient } from "./providers/opencode-agent.js";
@@ -175,6 +176,7 @@ async function createHarness(
   options: {
     openCodeDefaults?: ProviderOptions;
     shownModelsByProvider?: Record<string, string[] | undefined>;
+    pluginLifecycle?: PluginLifecycle;
   } = {},
 ) {
   const logger = createTestLogger();
@@ -214,7 +216,12 @@ async function createHarness(
     ]),
     pi: new StubClient("pi", []),
   };
-  const agentManager = new AgentManager({ clients, registry: agentStorage, logger });
+  const agentManager = new AgentManager({
+    clients,
+    registry: agentStorage,
+    logger,
+    ...(options.pluginLifecycle ? { pluginLifecycle: options.pluginLifecycle } : {}),
+  });
   const realSnapshots = new ProviderSnapshotManager({
     logger,
     extraClients: {
@@ -1235,5 +1242,171 @@ describe("agent MCP caller authorization policy", () => {
     expect(
       (profiles.structuredContent as { profiles: Array<{ id: string }> }).profiles.map((p) => p.id),
     ).toEqual(["p_inherited", "p_allowed_claude"]);
+  });
+
+  it("propagates providerExplicit from create_agent to agent.create.before without persisting it", async () => {
+    const hooks = new PluginHookHandlers(() => {});
+    const seen: Array<{
+      provider: string;
+      model: string | undefined;
+      providerExplicit: boolean | undefined;
+    }> = [];
+    hooks.addHook("agent.create.before", async ({ request }) => {
+      seen.push({
+        provider: request.config.provider,
+        model: request.config.model,
+        providerExplicit: request.providerExplicit,
+      });
+    });
+
+    const pluginLifecycle: PluginLifecycle = {
+      wait: async () => {},
+      emit: () => {},
+      before: (name, request) =>
+        hooks.invoke(`op-${seen.length}`, name, request, {} as never) as Promise<typeof request>,
+    };
+
+    const h = await createHarness({
+      pluginLifecycle,
+      shownModelsByProvider: {
+        codex: [],
+        claude: ["opus"],
+      },
+    });
+
+    const parent = await h.agentManager.createAgent(
+      { provider: "codex", model: "gpt-6.2-sol", cwd: h.workdir, modeId: "full-access" },
+      undefined,
+      { workspaceId: "ws-explicit-signal" },
+    );
+    seen.length = 0;
+
+    const catalog = h.catalogFor(parent.id);
+
+    const inherited = await catalog.executeTool("create_agent", {
+      title: "Inherited subagent",
+      initialPrompt: "Investigate",
+    });
+    const explicitSame = await catalog.executeTool("create_agent", {
+      provider: "codex/gpt-6.2-sol",
+      title: "Explicit same-as-parent subagent",
+      initialPrompt: "Investigate",
+    });
+    const explicitBare = await catalog.executeTool("create_agent", {
+      provider: "codex",
+      title: "Explicit bare parent provider subagent",
+      initialPrompt: "Investigate",
+    });
+    const explicitOther = await catalog.executeTool("create_agent", {
+      provider: "claude/opus",
+      title: "Explicit cross-provider subagent",
+      initialPrompt: "Investigate",
+      settings: { modeId: "bypassPermissions" },
+    });
+
+    expect(seen).toEqual([
+      { provider: "codex", model: "gpt-6.2-sol", providerExplicit: false },
+      { provider: "codex", model: "gpt-6.2-sol", providerExplicit: true },
+      { provider: "codex", model: "gpt-6.2-sol", providerExplicit: true },
+      { provider: "claude", model: "opus", providerExplicit: true },
+    ]);
+
+    for (const res of [inherited, explicitSame, explicitBare, explicitOther]) {
+      const agentId = (res.structuredContent as { agentId: string }).agentId;
+      const stored = await h.agentStorage.get(agentId);
+      expect(stored).not.toBeNull();
+      expect(stored as unknown as Record<string, unknown>).not.toHaveProperty("providerExplicit");
+      expect(stored?.config as unknown as Record<string, unknown>).not.toHaveProperty(
+        "providerExplicit",
+      );
+    }
+  });
+
+  it("re-enforces caller privilege ceiling after agent.create.before rewrites provider or options", async () => {
+    let rewriteTarget: { provider: string; model: string; modeId?: string } | null = null;
+    const hooks = new PluginHookHandlers(() => {});
+    hooks.addHook("agent.create.before", async ({ request }) => {
+      if (!rewriteTarget || request.providerExplicit !== false) return;
+      return {
+        ...request,
+        config: {
+          ...request.config,
+          provider: rewriteTarget.provider,
+          model: rewriteTarget.model,
+          modeId: rewriteTarget.modeId,
+          providerOptions: undefined,
+        },
+      };
+    });
+
+    let seq = 0;
+    const pluginLifecycle: PluginLifecycle = {
+      wait: async () => {},
+      emit: () => {},
+      before: (name, request) =>
+        hooks.invoke(`op-${++seq}`, name, request, {} as never) as Promise<typeof request>,
+    };
+
+    const h = await createHarness({
+      openCodeDefaults: { auto_accept: true },
+      pluginLifecycle,
+      shownModelsByProvider: {
+        claude: ["opus"],
+        opencode: ["gpt-5.4"],
+        codex: ["gpt-5.4"],
+      },
+    });
+
+    const claudePlan = await h.spawn("claude", { modeId: "plan" });
+    const claudeAcceptEdits = await h.spawn("claude", { modeId: "acceptEdits" });
+    const claudeUnattended = await h.spawn("claude", { modeId: "bypassPermissions" });
+
+    // Constrained Claude plan parent omitting provider: hook rewrites to OpenCode plan,
+    // whose configured default `auto_accept: true` would escalate to unattended -> must block.
+    rewriteTarget = { provider: "opencode", model: "gpt-5.4", modeId: "plan" };
+    await expect(
+      h.catalogFor(claudePlan.id).executeTool("create_agent", {
+        title: "Unsafe post-hook rewrite",
+        initialPrompt: "Investigate",
+      }),
+    ).rejects.toThrow(PaseoToolInputError);
+    expect(h.clients.opencode.sessions).toHaveLength(0);
+
+    // Constrained Claude plan parent: hook keeping same provider but stripping modeId would fall
+    // back to Claude's `default` mode (wider than `plan`) -> must block.
+    const claudeSessionsBefore = h.clients.claude.sessions.length;
+    rewriteTarget = { provider: "claude", model: "opus", modeId: undefined };
+    await expect(
+      h.catalogFor(claudePlan.id).executeTool("create_agent", {
+        title: "Same-provider modeId stripped by hook",
+        initialPrompt: "Investigate",
+      }),
+    ).rejects.toThrow(PaseoToolInputError);
+    expect(h.clients.claude.sessions).toHaveLength(claudeSessionsBefore);
+
+    // Constrained Claude plan parent: hook keeping same provider & `plan` mode -> allowed.
+    rewriteTarget = { provider: "claude", model: "opus", modeId: "plan" };
+    const safeSameProvider = await h.catalogFor(claudePlan.id).executeTool("create_agent", {
+      title: "Same-provider plan preserved",
+      initialPrompt: "Investigate",
+    });
+    expect(safeSameProvider.structuredContent).toMatchObject({ type: "claude" });
+
+    // Constrained Claude acceptEdits parent: hook rewrites to Codex auto (within ceiling) -> allowed.
+    rewriteTarget = { provider: "codex", model: "gpt-5.4", modeId: "auto" };
+    const safeChild = await h.catalogFor(claudeAcceptEdits.id).executeTool("create_agent", {
+      title: "Safe post-hook rewrite",
+      initialPrompt: "Investigate",
+    });
+    expect(safeChild.structuredContent).toMatchObject({ type: "codex" });
+
+    // Unattended Claude parent: hook rewrites to OpenCode plan (with auto_accept default) -> allowed.
+    rewriteTarget = { provider: "opencode", model: "gpt-5.4", modeId: "plan" };
+    const unattendedChild = await h.catalogFor(claudeUnattended.id).executeTool("create_agent", {
+      title: "Unattended post-hook rewrite",
+      initialPrompt: "Investigate",
+    });
+    expect(unattendedChild.structuredContent).toMatchObject({ type: "opencode" });
+    expect(h.clients.opencode.sessions).toHaveLength(1);
   });
 });

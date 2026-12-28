@@ -1144,7 +1144,7 @@ function createToolCatalog(
 
   const resolveEffectiveCreateAgentProvider = (
     rawProvider: string | undefined,
-  ): { provider: string; model: string | null; formatted: string } => {
+  ): { provider: string; model: string | null; formatted: string; explicit: boolean } => {
     const trimmed = rawProvider?.trim();
     const callerSpec = getCallerModelSpec();
     if (!trimmed) {
@@ -1155,6 +1155,7 @@ function createToolCatalog(
         provider: callerSpec.provider,
         model: callerSpec.model,
         formatted: formatProviderModelLabel(callerSpec.provider, callerSpec.model),
+        explicit: false,
       };
     }
     if (!trimmed.includes("/")) {
@@ -1163,6 +1164,7 @@ function createToolCatalog(
           provider: callerSpec.provider,
           model: callerSpec.model,
           formatted: formatProviderModelLabel(callerSpec.provider, callerSpec.model),
+          explicit: true,
         };
       }
       throw new PaseoToolInputError(
@@ -1175,6 +1177,7 @@ function createToolCatalog(
       provider: parsed.provider,
       model,
       formatted: formatProviderModelLabel(parsed.provider, model),
+      explicit: true,
     };
   };
 
@@ -2037,6 +2040,16 @@ function createToolCatalog(
         {
           kind: "mcp",
           provider: effectiveProvider.formatted,
+          providerExplicit: effectiveProvider.explicit,
+          validateCreateConfig: async (finalConfig) => {
+            await callerPolicy.assertWithinCeiling({
+              provider: finalConfig.provider,
+              cwd: finalConfig.cwd,
+              modeId: finalConfig.modeId,
+              providerOptions: finalConfig.providerOptions,
+              resolvedFinalConfig: true,
+            });
+          },
           title: parsedArgs.title,
           initialPrompt: parsedArgs.initialPrompt,
           config: createConfig,

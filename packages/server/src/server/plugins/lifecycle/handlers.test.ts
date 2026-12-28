@@ -590,12 +590,13 @@ test.each(["terminal.create.before", "command.run.before"] as const)(
   },
 );
 
-test("agent creation hooks keep the workspace and labels, including from plugins that omit them", async () => {
+test("agent creation hooks keep the workspace, labels, and providerExplicit, including from plugins that omit them", async () => {
   const request = {
     config: { provider: "claude", cwd: "/work/a" },
     metadata: { "issues.id": "ENG-1" },
     workspaceId: "wks_a",
     labels: { "paseo.parent-agent-id": "parent-1" },
+    providerExplicit: true,
   };
   // A result built before these fields existed keeps them.
   await expect(
@@ -616,6 +617,19 @@ test("agent creation hooks keep the workspace and labels, including from plugins
       labels: { "paseo.parent-agent-id": "other-parent" },
     }),
   ).rejects.toThrow("agent.create.before hooks cannot change agent labels");
+  await expect(
+    validateBeforeResult("agent.create.before", request, {
+      ...request,
+      providerExplicit: false,
+    }),
+  ).rejects.toThrow("agent.create.before hooks cannot change providerExplicit");
+  const { providerExplicit: _omitted, ...withoutExplicit } = request;
+  await expect(
+    validateBeforeResult("agent.create.before", withoutExplicit, {
+      ...withoutExplicit,
+      providerExplicit: true,
+    }),
+  ).rejects.toThrow("agent.create.before hooks cannot change providerExplicit");
 });
 
 test("agent open hooks keep model read-only, including from plugins that omit it", async () => {
@@ -636,9 +650,9 @@ test("agent open hooks keep model read-only, including from plugins that omit it
     mcpServers: {},
   };
   const { model: _omitted, ...withoutModel } = request;
-  await expect(
-    validateBeforeResult("agent.open.before", request, withoutModel),
-  ).resolves.toEqual(request);
+  await expect(validateBeforeResult("agent.open.before", request, withoutModel)).resolves.toEqual(
+    request,
+  );
   await expect(
     validateBeforeResult("agent.open.before", request, { ...request, model: "other-model" }),
   ).rejects.toThrow(

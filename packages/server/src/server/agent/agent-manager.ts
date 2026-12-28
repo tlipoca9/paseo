@@ -592,6 +592,16 @@ export interface CreateAgentOptions {
   owner?: AgentOwner;
   /** Background agents stay out of discovery, tabs, tracks and attention. Fixed at creation. */
   background?: boolean;
+  /**
+   * Whether the caller explicitly chose `config.provider` rather than inheriting from a parent
+   * agent by omitting `provider`. Passed read-only to `agent.create.before`; not persisted.
+   */
+  providerExplicit?: boolean;
+  /**
+   * Runtime-only guard evaluated against the final config after `agent.create.before` hooks run
+   * (for example, re-checking caller privilege ceilings after cross-provider hook rewrites).
+   */
+  validateCreateConfig?: (config: AgentSessionConfig) => Promise<void>;
 }
 
 export interface ProviderCatalogIdentity {
@@ -2714,6 +2724,39 @@ export class AgentManager {
     );
   }
 
+  private async applyCreateBeforeHook(
+    config: AgentSessionConfig,
+    options: CreateAgentOptions,
+  ): Promise<{ config: AgentSessionConfig; options: CreateAgentOptions }> {
+    if (!this.pluginLifecycle || config.internal) {
+      return { config, options };
+    }
+    const sent = exposeFeatureValuesToHook(config);
+    const request = await this.pluginLifecycle.before("agent.create.before", {
+      config: sent,
+      env: options.env,
+      metadata: options.metadata ?? {},
+      workspaceId: options.workspaceId ?? null,
+      labels: options.labels ?? {},
+      providerExplicit: options.providerExplicit,
+    });
+    // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. A plugin written
+    // against the previous SDK edits `config.featureValues`.
+    const nextConfig: AgentSessionConfig = {
+      ...foldHookFeatureValues({
+        returned: request.config,
+        sent,
+        convert: (values) => this.convertLegacyOptions(request.config.provider, values),
+      }),
+      internal: config.internal,
+    };
+    await options.validateCreateConfig?.(nextConfig);
+    return {
+      config: nextConfig,
+      options: { ...options, env: request.env, metadata: request.metadata ?? options.metadata },
+    };
+  }
+
   private async createAgentSession(
     config: AgentSessionConfig,
     resolvedAgentId: string,
@@ -2732,27 +2775,7 @@ export class AgentManager {
     const { history, restore } = historyOptions;
     this.assertAcceptingAgentRegistrations();
     config = this.withConvertedOptions(config);
-    if (this.pluginLifecycle && !config.internal) {
-      const sent = exposeFeatureValuesToHook(config);
-      const request = await this.pluginLifecycle.before("agent.create.before", {
-        config: sent,
-        env: options.env,
-        metadata: options.metadata ?? {},
-        workspaceId: options.workspaceId ?? null,
-        labels: options.labels ?? {},
-      });
-      // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. A plugin written
-      // against the previous SDK edits `config.featureValues`.
-      config = {
-        ...foldHookFeatureValues({
-          returned: request.config,
-          sent,
-          convert: (values) => this.convertLegacyOptions(request.config.provider, values),
-        }),
-        internal: config.internal,
-      };
-      options = { ...options, env: request.env, metadata: request.metadata ?? options.metadata };
-    }
+    ({ config, options } = await this.applyCreateBeforeHook(config, options));
     if (history === "keep") this.discardRuntimeState(resolvedAgentId);
     else await this.deleteAgentState(resolvedAgentId);
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
