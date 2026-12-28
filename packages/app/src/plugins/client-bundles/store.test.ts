@@ -88,6 +88,57 @@ test("an interrupted atomic write leaves the prior catalog available for a cold 
   expect(await createPluginClientBundleStore(files, sha256).load()).toEqual([previous]);
 });
 
+test("replace rewrites a previously verified bundle if backing storage was wiped", async () => {
+  const files = new BundleFiles();
+  const entry = await bundle("plugin", "same-code");
+  const store = createPluginClientBundleStore(files, sha256);
+
+  await store.replace([entry]);
+  expect(files.writes).toHaveLength(1);
+
+  // Backing storage is cleared externally (for example after cache eviction).
+  files.contents.clear();
+
+  // Re-persisting the exact same hash must rewrite instead of trusting stale in-memory state.
+  await store.replace([entry]);
+  expect(files.writes).toHaveLength(2);
+  expect(await createPluginClientBundleStore(files, sha256).load()).toEqual([entry]);
+});
+
+test("replace delegates to atomic replaceAll when the adapter provides one", async () => {
+  const files = new BundleFiles();
+  const v1 = await bundle("plugin", "version-1");
+  const v2 = await bundle("plugin", "version-2");
+  let replaceAllCalls = 0;
+
+  const transactionalFiles: PluginBundleFiles = {
+    list: () => files.list(),
+    read: (name) => files.read(name),
+    writeAtomic: () => {
+      throw new Error("writeAtomic should not be used when replaceAll is provided");
+    },
+    remove: () => {
+      throw new Error("remove should not be used when replaceAll is provided");
+    },
+    async replaceAll(entries, verified) {
+      replaceAllCalls += 1;
+      for (const [name, contents] of entries) {
+        if (verified.has(name) && files.contents.has(name)) continue;
+        files.contents.set(name, contents);
+      }
+      for (const name of files.contents.keys()) {
+        if (!entries.has(name)) files.contents.delete(name);
+      }
+    },
+  };
+
+  const store = createPluginClientBundleStore(transactionalFiles, sha256);
+  await store.replace([v1]);
+  await store.replace([v2]);
+  expect(replaceAllCalls).toBe(2);
+  expect(await createPluginClientBundleStore(files, sha256).load()).toEqual([v2]);
+});
+
 // Exercise the app store through a fresh platform-agnostic client, using its transport port.
 test.each(["valid", "corrupt", "missing"])(
   "cold catalog uses a %s persisted bundle correctly",
