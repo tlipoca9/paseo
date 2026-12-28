@@ -2431,6 +2431,103 @@ test("gates config reload on the daemon capability", async () => {
   expect(mock.sent).toEqual([]);
 });
 
+test("gates external MCP requests on daemon externalMcp capability and preserves omitted timeoutMs", async () => {
+  const oldMock = createMockTransport();
+  const oldClient = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_ext_mcp_old",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => oldMock.transport,
+  });
+  clients.push(oldClient);
+  const oldConnected = oldClient.connect();
+  oldMock.triggerOpen();
+  await oldConnected;
+
+  // Against an older daemon without features.externalMcp, every external MCP request fails closed without sending frames.
+  await expect(oldClient.listMcpServers()).rejects.toThrow(/does not support external MCP/);
+  await expect(oldClient.listMcpTools({ server: "mcphub" })).rejects.toThrow(
+    /does not support external MCP/,
+  );
+  await expect(oldClient.listMcpTools({ allServers: true })).rejects.toThrow(
+    /does not support external MCP/,
+  );
+  await expect(oldClient.callMcpTool({ server: "external", name: "list_agents" })).rejects.toThrow(
+    /does not support external MCP/,
+  );
+  await expect(oldClient.callMcpTool({ name: "mcphub/call_tool" })).rejects.toThrow(
+    /does not support external MCP/,
+  );
+  expect(oldMock.sent).toEqual([]);
+
+  // Blank server names always fail closed.
+  await expect(oldClient.callMcpTool({ server: "   ", name: "list_agents" })).rejects.toThrow(
+    /must be non-empty/,
+  );
+
+  // Built-in Paseo tools remain callable on old daemons and omit timeoutMs when unspecified.
+  const builtInCall = oldClient.callMcpTool({ name: "list_agents" });
+  const builtInFrame = parseSentFrame(oldMock.sent[0]);
+  expect(builtInFrame).toMatchObject({
+    type: "mcp.tools.call.request",
+    name: "list_agents",
+  });
+  expect(builtInFrame).not.toHaveProperty("timeoutMs");
+  oldMock.triggerMessage(
+    wrapSessionMessage({
+      type: "mcp.tools.call.response",
+      payload: {
+        requestId: builtInFrame.requestId,
+        tool: "list_agents",
+        callerAgentId: null,
+        content: [{ type: "text", text: "[]" }],
+      },
+    }),
+  );
+  await expect(builtInCall).resolves.toMatchObject({ tool: "list_agents" });
+
+  // Modern daemon advertising features.externalMcp accepts external calls and forwards explicit timeoutMs only when provided.
+  const newMock = createMockTransport();
+  const newClient = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_ext_mcp_new",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => newMock.transport,
+  });
+  clients.push(newClient);
+  const newConnected = newClient.connect();
+  newMock.triggerOpen({ features: { externalMcp: true } });
+  await newConnected;
+
+  const extCall = newClient.callMcpTool({
+    server: "mcphub",
+    name: "call_tool",
+    arguments: { tool: "ping" },
+  });
+  const extFrame = parseSentFrame(newMock.sent[0]);
+  expect(extFrame).toMatchObject({
+    type: "mcp.tools.call.request",
+    server: "mcphub",
+    name: "call_tool",
+  });
+  expect(extFrame).not.toHaveProperty("timeoutMs");
+  newMock.triggerMessage(
+    wrapSessionMessage({
+      type: "mcp.tools.call.response",
+      payload: {
+        requestId: extFrame.requestId,
+        server: "mcphub",
+        tool: "call_tool",
+        callerAgentId: null,
+        content: [{ type: "text", text: "pong" }],
+      },
+    }),
+  );
+  await expect(extCall).resolves.toMatchObject({ server: "mcphub", tool: "call_tool" });
+});
+
 test("sends and parses daemon config reload", async () => {
   const mock = createMockTransport();
   const client = new DaemonClient({

@@ -21,6 +21,9 @@ import type { WorkspaceBaseBranchSetRequest } from "@getpaseo/protocol/messages"
 
 import { searchTimeline } from "./agent/chat-search/index.js";
 import type { BrowserToolsBroker } from "./browser-tools/broker.js";
+import { parseMcpToolTarget, type ExternalMcpManager } from "./external-mcp-manager.js";
+import { PASEO_MCP_SERVER_NAME, stripInternalPaseoMcpServer } from "./agent/runtime-mcp-config.js";
+import type { McpServerInfo, McpToolInfo } from "@getpaseo/protocol/messages";
 import { BrowserAutomationHostCapabilitySchema } from "@getpaseo/protocol/browser-automation/capabilities";
 import type {
   SessionEventSubscription,
@@ -567,6 +570,7 @@ export interface SessionOptions {
   sourceId?: string;
   routed?: boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
+  externalMcpManager?: ExternalMcpManager | null;
   clientId: string;
   permissions: readonly DaemonPermission[];
   appVersion?: string | null;
@@ -914,6 +918,7 @@ export class Session {
       ),
   );
   private readonly browserToolsBroker: SessionOptions["browserToolsBroker"];
+  private readonly externalMcpManager: ExternalMcpManager | null;
   private readonly createNetworkTunnelTicket: SessionOptions["createNetworkTunnelTicket"];
   private readonly clientId: string;
   private readonly authorization: SessionAuthorization;
@@ -1108,6 +1113,7 @@ export class Session {
       getWebSocketRuntimeMetrics,
     } = options;
     this.browserToolsBroker = options.browserToolsBroker;
+    this.externalMcpManager = options.externalMcpManager ?? null;
     this.sessionRecallIndex = options.sessionRecallIndex;
     this.createNetworkTunnelTicket = createNetworkTunnelTicket;
     this.clientId = clientId;
@@ -3269,6 +3275,9 @@ export class Session {
   }
 
   private dispatchMcpToolsMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (msg.type === "mcp.servers.list.request") {
+      return this.handleMcpServersListRequest(msg);
+    }
     if (msg.type === "mcp.tools.list.request") {
       return this.handleMcpToolsListRequest(msg);
     }
@@ -3278,58 +3287,427 @@ export class Session {
     return undefined;
   }
 
-  private stripMcpToolPrefix(name: string): string {
-    const trimmed = name.trim();
-    if (trimmed.startsWith("mcp__paseo__")) return trimmed.slice("mcp__paseo__".length);
-    if (trimmed.startsWith("mcp_paseo_")) return trimmed.slice("mcp_paseo_".length);
-    if (trimmed.startsWith("paseo.")) return trimmed.slice("paseo.".length);
+  private normalizeOptionalCallerAgentId(raw: string | undefined): string | null {
+    if (raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      throw new Error("callerAgentId must be non-empty.");
+    }
     return trimmed;
+  }
+
+  private assertExternalMcpDiscoveryAllowed(): void {
+    if (!this.allowsPermission("workspace.write")) {
+      throw new Error(
+        "Session is not authorized to connect to external MCP servers (requires workspace.write).",
+      );
+    }
+  }
+
+  private requireCallerAgentMcpServers(callerAgentId: string | null) {
+    if (!callerAgentId) return undefined;
+    const agent = this.agentManager.getAgent(callerAgentId);
+    if (!agent || agent.lifecycle === "closed") {
+      throw new Error(`Agent is not live: ${callerAgentId}`);
+    }
+    return stripInternalPaseoMcpServer(agent.config).mcpServers;
+  }
+
+  private async handleMcpServersListRequest(
+    msg: Extract<SessionInboundMessage, { type: "mcp.servers.list.request" }>,
+  ): Promise<void> {
+    let callerAgentId: string | null = null;
+    try {
+      callerAgentId = this.normalizeOptionalCallerAgentId(msg.callerAgentId);
+      const agentMcpServers = this.requireCallerAgentMcpServers(callerAgentId);
+      const catalog = await this.agentManager.getToolCatalog(
+        callerAgentId ? { callerAgentId } : undefined,
+      );
+      const paseoToolCount = [...catalog.tools.values()].filter((tool) =>
+        this.allowsPermission(tool.permission),
+      ).length;
+      const external = this.externalMcpManager
+        ? await this.externalMcpManager.listServers({ agentMcpServers })
+        : { servers: [], configPath: undefined, configError: undefined };
+
+      const servers: McpServerInfo[] = [
+        {
+          name: PASEO_MCP_SERVER_NAME,
+          source: "paseo",
+          transport: "internal",
+          enabled: true,
+          connected: true,
+          toolCount: paseoToolCount,
+        },
+        ...external.servers,
+      ];
+
+      this.emit({
+        type: "mcp.servers.list.response",
+        payload: {
+          requestId: msg.requestId,
+          callerAgentId,
+          servers,
+          ...(external.configPath ? { configPath: external.configPath } : {}),
+          ...(external.configError ? { configError: external.configError } : {}),
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "mcp.servers.list.response",
+        payload: {
+          requestId: msg.requestId,
+          callerAgentId,
+          servers: [],
+          error: getErrorMessage(error),
+        },
+      });
+    }
+  }
+
+  private filterExternalMcpTools(
+    tools: McpToolInfo[],
+    filters: {
+      nameSet: ReadonlySet<string> | null;
+      groupFilter: string | null;
+      queryFilter: string | null;
+    },
+  ): McpToolInfo[] {
+    return tools
+      .filter(
+        (tool) =>
+          !filters.groupFilter ||
+          tool.group.toLowerCase() === filters.groupFilter ||
+          tool.server?.toLowerCase() === filters.groupFilter,
+      )
+      .filter((tool) => !filters.nameSet || filters.nameSet.has(tool.name))
+      .filter((tool) => {
+        if (!filters.queryFilter) return true;
+        const qualified = tool.server ? `${tool.server}/${tool.name}` : tool.name;
+        return (
+          tool.name.toLowerCase().includes(filters.queryFilter) ||
+          qualified.toLowerCase().includes(filters.queryFilter) ||
+          tool.description.toLowerCase().includes(filters.queryFilter) ||
+          (tool.title?.toLowerCase().includes(filters.queryFilter) ?? false)
+        );
+      })
+      .sort(
+        (a, b) => (a.server ?? "").localeCompare(b.server ?? "") || a.name.localeCompare(b.name),
+      );
+  }
+
+  private async listBuiltInPaseoTools(options: {
+    callerAgentId: string | null;
+    nameSet: ReadonlySet<string> | null;
+    groupFilter: string | null;
+    queryFilter: string | null;
+    includeSchemas: boolean;
+  }): Promise<McpToolInfo[]> {
+    const catalog = await this.agentManager.getToolCatalog(
+      options.callerAgentId ? { callerAgentId: options.callerAgentId } : undefined,
+    );
+    const sorted = [...catalog.tools.values()]
+      .filter((tool) => this.allowsPermission(tool.permission))
+      .filter((tool) => !options.groupFilter || tool.group.toLowerCase() === options.groupFilter)
+      .filter((tool) => !options.nameSet || options.nameSet.has(tool.name))
+      .filter(
+        (tool) =>
+          !options.queryFilter ||
+          tool.name.toLowerCase().includes(options.queryFilter) ||
+          `${PASEO_MCP_SERVER_NAME}/${tool.name}`.toLowerCase().includes(options.queryFilter) ||
+          tool.description.toLowerCase().includes(options.queryFilter) ||
+          (tool.title?.toLowerCase().includes(options.queryFilter) ?? false),
+      )
+      .sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name));
+
+    const out: McpToolInfo[] = [];
+    for (const tool of sorted) {
+      const item: McpToolInfo = {
+        server: PASEO_MCP_SERVER_NAME,
+        name: tool.name,
+        description: tool.description,
+        group: tool.group,
+        scope: tool.scope,
+      };
+      if (tool.title) item.title = tool.title;
+      if (options.includeSchemas) item.inputSchema = serializePaseoToolInputParameters(tool);
+      out.push(item);
+    }
+    return out;
+  }
+
+  private async listToolsAcrossAllServers(params: {
+    callerAgentId: string | null;
+    rawNames: string[] | null;
+    groupFilter: string | null;
+    queryFilter: string | null;
+    includeSchemas: boolean;
+    agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+  }): Promise<{ tools: McpToolInfo[]; serverErrors: Array<{ server: string; error: string }> }> {
+    const bareNames = new Set<string>();
+    const qualifiedNames = new Map<string, Set<string>>();
+    if (params.rawNames) {
+      for (const raw of params.rawNames) {
+        const parsed = parseMcpToolTarget(undefined, raw);
+        if (parsed.explicit) {
+          let set = qualifiedNames.get(parsed.server);
+          if (!set) {
+            set = new Set();
+            qualifiedNames.set(parsed.server, set);
+          }
+          set.add(parsed.tool);
+        } else {
+          bareNames.add(parsed.tool);
+        }
+      }
+    }
+    const hasNameFilter = params.rawNames !== null;
+    const matchesToolName = (tool: McpToolInfo): boolean => {
+      if (!hasNameFilter) return true;
+      if (bareNames.has(tool.name)) return true;
+      const serverName = tool.server ?? PASEO_MCP_SERVER_NAME;
+      return qualifiedNames.get(serverName)?.has(tool.name) ?? false;
+    };
+
+    this.assertExternalMcpDiscoveryAllowed();
+    const [paseoTools, externalResult] = await Promise.all([
+      this.listBuiltInPaseoTools({
+        callerAgentId: params.callerAgentId,
+        nameSet: null,
+        groupFilter: params.groupFilter,
+        queryFilter: params.queryFilter,
+        includeSchemas: params.includeSchemas,
+      }),
+      this.externalMcpManager
+        ? this.externalMcpManager.listToolsAllServers({
+            includeSchemas: params.includeSchemas,
+            agentMcpServers: params.agentMcpServers,
+          })
+        : Promise.resolve({ tools: [], serverErrors: [] }),
+    ]);
+
+    const externalTools = this.filterExternalMcpTools(externalResult.tools, {
+      nameSet: null,
+      groupFilter: params.groupFilter,
+      queryFilter: params.queryFilter,
+    });
+    return {
+      tools: [...paseoTools, ...externalTools].filter(matchesToolName),
+      serverErrors: externalResult.serverErrors,
+    };
+  }
+
+  private async listToolsForExplicitServer(params: {
+    server: string;
+    callerAgentId: string | null;
+    rawNames: string[] | null;
+    groupFilter: string | null;
+    queryFilter: string | null;
+    includeSchemas: boolean;
+    agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+  }): Promise<McpToolInfo[]> {
+    if (params.server === PASEO_MCP_SERVER_NAME) {
+      const nameSet = params.rawNames
+        ? new Set(
+            params.rawNames.flatMap((n) => {
+              const parsed = parseMcpToolTarget(PASEO_MCP_SERVER_NAME, n);
+              return [n.trim(), parsed.tool];
+            }),
+          )
+        : null;
+      return this.listBuiltInPaseoTools({
+        callerAgentId: params.callerAgentId,
+        nameSet,
+        groupFilter: params.groupFilter,
+        queryFilter: params.queryFilter,
+        includeSchemas: params.includeSchemas,
+      });
+    }
+
+    this.assertExternalMcpDiscoveryAllowed();
+    if (!this.externalMcpManager) {
+      throw new Error("External MCP manager is unavailable");
+    }
+    const rawExternal = await this.externalMcpManager.listToolsForServer({
+      server: params.server,
+      includeSchemas: params.includeSchemas,
+      agentMcpServers: params.agentMcpServers,
+    });
+    const nameSet = params.rawNames ? new Set(params.rawNames.map((n) => n.trim())) : null;
+    return this.filterExternalMcpTools(rawExternal, {
+      nameSet,
+      groupFilter: params.groupFilter,
+      queryFilter: params.queryFilter,
+    });
+  }
+
+  private async listToolsByRequestedNames(params: {
+    rawNames: string[];
+    callerAgentId: string | null;
+    groupFilter: string | null;
+    queryFilter: string | null;
+    includeSchemas: boolean;
+    agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+  }): Promise<{ tools: McpToolInfo[]; serverErrors: Array<{ server: string; error: string }> }> {
+    const byServer = new Map<string, Set<string>>();
+    for (const raw of params.rawNames) {
+      const parsed = parseMcpToolTarget(undefined, raw);
+      let set = byServer.get(parsed.server);
+      if (!set) {
+        set = new Set();
+        byServer.set(parsed.server, set);
+      }
+      set.add(parsed.tool);
+      if (parsed.server === PASEO_MCP_SERVER_NAME) {
+        set.add(raw.trim());
+      }
+    }
+
+    const tools: McpToolInfo[] = [];
+    const serverErrors: Array<{ server: string; error: string }> = [];
+    const singleTarget = byServer.size === 1;
+
+    for (const [serverName, nameSet] of byServer.entries()) {
+      if (serverName === PASEO_MCP_SERVER_NAME) {
+        const paseoTools = await this.listBuiltInPaseoTools({
+          callerAgentId: params.callerAgentId,
+          nameSet,
+          groupFilter: params.groupFilter,
+          queryFilter: params.queryFilter,
+          includeSchemas: params.includeSchemas,
+        });
+        tools.push(...paseoTools);
+        continue;
+      }
+      this.assertExternalMcpDiscoveryAllowed();
+      if (!this.externalMcpManager) {
+        const err = "External MCP manager is unavailable";
+        if (singleTarget) throw new Error(err);
+        serverErrors.push({ server: serverName, error: err });
+        continue;
+      }
+      try {
+        const serverTools = await this.externalMcpManager.listToolsForServer({
+          server: serverName,
+          includeSchemas: params.includeSchemas,
+          agentMcpServers: params.agentMcpServers,
+        });
+        tools.push(
+          ...this.filterExternalMcpTools(serverTools, {
+            nameSet,
+            groupFilter: params.groupFilter,
+            queryFilter: params.queryFilter,
+          }),
+        );
+      } catch (error) {
+        if (singleTarget) throw error;
+        serverErrors.push({ server: serverName, error: getErrorMessage(error) });
+      }
+    }
+
+    return { tools, serverErrors };
+  }
+
+  private parseMcpToolsListParams(
+    msg: Extract<SessionInboundMessage, { type: "mcp.tools.list.request" }>,
+    callerAgentId: string | null,
+  ) {
+    if (msg.server !== undefined && msg.server.trim() === "") {
+      throw new Error("MCP server name must be non-empty.");
+    }
+    const explicitServer = msg.server?.trim() || undefined;
+    const groupFilter = msg.group?.trim().toLowerCase() || null;
+    const queryFilter = msg.query?.trim().toLowerCase() || null;
+    const rawNames = msg.names && msg.names.length > 0 ? msg.names : null;
+    const includeSchemas = msg.includeSchemas ?? Boolean(rawNames || groupFilter || queryFilter);
+    const agentMcpServers = this.requireCallerAgentMcpServers(callerAgentId);
+    return {
+      explicitServer,
+      groupFilter,
+      queryFilter,
+      rawNames,
+      includeSchemas,
+      agentMcpServers,
+    };
+  }
+
+  private async resolveMcpToolsListPayload(
+    msg: Extract<SessionInboundMessage, { type: "mcp.tools.list.request" }>,
+    callerAgentId: string | null,
+  ): Promise<{
+    tools: McpToolInfo[];
+    availableServers?: string[];
+    serverErrors?: Array<{ server: string; error: string }>;
+  }> {
+    const { explicitServer, groupFilter, queryFilter, rawNames, includeSchemas, agentMcpServers } =
+      this.parseMcpToolsListParams(msg, callerAgentId);
+
+    if (msg.allServers === true) {
+      const { tools, serverErrors } = await this.listToolsAcrossAllServers({
+        callerAgentId,
+        rawNames,
+        groupFilter,
+        queryFilter,
+        includeSchemas,
+        agentMcpServers,
+      });
+      return serverErrors.length > 0 ? { tools, serverErrors } : { tools };
+    }
+
+    if (explicitServer) {
+      const tools = await this.listToolsForExplicitServer({
+        server: explicitServer,
+        callerAgentId,
+        rawNames,
+        groupFilter,
+        queryFilter,
+        includeSchemas,
+        agentMcpServers,
+      });
+      return { tools };
+    }
+
+    if (rawNames) {
+      const { tools, serverErrors } = await this.listToolsByRequestedNames({
+        rawNames,
+        callerAgentId,
+        groupFilter,
+        queryFilter,
+        includeSchemas,
+        agentMcpServers,
+      });
+      return serverErrors.length > 0 ? { tools, serverErrors } : { tools };
+    }
+
+    // Default: list built-in/plugin Paseo tools only (zero external connections) plus available external server names.
+    const [tools, availableServers] = await Promise.all([
+      this.listBuiltInPaseoTools({
+        callerAgentId,
+        nameSet: null,
+        groupFilter,
+        queryFilter,
+        includeSchemas,
+      }),
+      this.externalMcpManager
+        ? this.externalMcpManager.getEnabledServerNames({ agentMcpServers })
+        : Promise.resolve([]),
+    ]);
+    return availableServers.length > 0 ? { tools, availableServers } : { tools };
   }
 
   private async handleMcpToolsListRequest(
     msg: Extract<SessionInboundMessage, { type: "mcp.tools.list.request" }>,
   ): Promise<void> {
-    const callerAgentId = msg.callerAgentId?.trim() || null;
+    let callerAgentId: string | null = null;
     try {
-      const catalog = await this.agentManager.getToolCatalog(
-        callerAgentId ? { callerAgentId } : undefined,
-      );
-      const nameFilter =
-        msg.names && msg.names.length > 0
-          ? new Set(msg.names.flatMap((n) => [n.trim(), this.stripMcpToolPrefix(n)]))
-          : null;
-      const groupFilter = msg.group?.trim().toLowerCase() || null;
-      const queryFilter = msg.query?.trim().toLowerCase() || null;
-      const includeSchemas =
-        msg.includeSchemas ?? Boolean(nameFilter || groupFilter || queryFilter);
-
-      const tools = [...catalog.tools.values()]
-        .filter((tool) => this.allowsPermission(tool.permission))
-        .filter((tool) => !groupFilter || tool.group.toLowerCase() === groupFilter)
-        .filter((tool) => !nameFilter || nameFilter.has(tool.name))
-        .filter(
-          (tool) =>
-            !queryFilter ||
-            tool.name.toLowerCase().includes(queryFilter) ||
-            tool.description.toLowerCase().includes(queryFilter) ||
-            (tool.title?.toLowerCase().includes(queryFilter) ?? false),
-        )
-        .sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name))
-        .map((tool) => ({
-          name: tool.name,
-          ...(tool.title ? { title: tool.title } : {}),
-          description: tool.description,
-          group: tool.group,
-          scope: tool.scope,
-          ...(includeSchemas ? { inputSchema: serializePaseoToolInputParameters(tool) } : {}),
-        }));
-
+      callerAgentId = this.normalizeOptionalCallerAgentId(msg.callerAgentId);
+      const resolved = await this.resolveMcpToolsListPayload(msg, callerAgentId);
       this.emit({
         type: "mcp.tools.list.response",
         payload: {
           requestId: msg.requestId,
           callerAgentId,
-          tools,
+          ...resolved,
         },
       });
     } catch (error) {
@@ -3345,26 +3723,121 @@ export class Session {
     }
   }
 
-  private async handleMcpToolsCallRequest(
-    msg: Extract<SessionInboundMessage, { type: "mcp.tools.call.request" }>,
-  ): Promise<void> {
-    const callerAgentId = msg.callerAgentId?.trim() || null;
-    const requestedName = msg.name.trim();
-    const normalizedName = this.stripMcpToolPrefix(requestedName);
+  private async handleExternalMcpToolCall(params: {
+    requestId: string;
+    server: string;
+    tool: string;
+    arguments: Record<string, unknown>;
+    timeoutMs?: number;
+    callerAgentId: string | null;
+    agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+  }): Promise<void> {
+    try {
+      if (!this.allowsPermission("workspace.write")) {
+        const denied = `Session is not authorized to call external MCP tool "${params.server}/${params.tool}" (requires workspace.write).`;
+        this.emit({
+          type: "mcp.tools.call.response",
+          payload: {
+            requestId: params.requestId,
+            server: params.server,
+            tool: params.tool,
+            callerAgentId: params.callerAgentId,
+            isError: true,
+            content: [{ type: "text", text: denied }],
+            error: denied,
+          },
+        });
+        return;
+      }
 
+      if (!this.externalMcpManager) {
+        throw new Error("External MCP manager is unavailable");
+      }
+
+      const result = await this.externalMcpManager.callTool({
+        server: params.server,
+        tool: params.tool,
+        arguments: params.arguments,
+        timeoutMs: params.timeoutMs,
+        agentMcpServers: params.agentMcpServers,
+      });
+
+      this.emit({
+        type: "mcp.tools.call.response",
+        payload: {
+          requestId: params.requestId,
+          server: params.server,
+          tool: params.tool,
+          callerAgentId: params.callerAgentId,
+          content: result.content,
+          ...(result.structuredContent !== undefined
+            ? { structuredContent: result.structuredContent }
+            : {}),
+          ...(result.isError ? { isError: true } : {}),
+        },
+      });
+    } catch (error) {
+      const message = getErrorMessage(error);
+      this.emit({
+        type: "mcp.tools.call.response",
+        payload: {
+          requestId: params.requestId,
+          server: params.server,
+          tool: params.tool,
+          callerAgentId: params.callerAgentId,
+          isError: true,
+          content: [{ type: "text", text: message }],
+          error: message,
+        },
+      });
+    }
+  }
+
+  private async buildUnknownPaseoToolHint(params: {
+    normalizedName: string;
+    explicitTarget: boolean;
+    callerAgentId: string | null;
+    agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+  }): Promise<string> {
+    if (!params.explicitTarget && this.externalMcpManager) {
+      const enabledServers = await this.externalMcpManager.getEnabledServerNames({
+        agentMcpServers: params.agentMcpServers,
+      });
+      if (enabledServers.includes(params.normalizedName)) {
+        return ` "${params.normalizedName}" is a configured external MCP server; run "paseo mcp ls -s ${params.normalizedName}" or "paseo mcp call ${params.normalizedName}/<tool>".`;
+      }
+    }
+    if (params.callerAgentId) return "";
+    return " (Pass --agent <id> or run inside a Paseo agent shell with PASEO_AGENT_ID for agent-scoped and plugin tools, or prefix external tools as <server>/<tool>.)";
+  }
+
+  private async handleBuiltInPaseoToolCall(params: {
+    requestId: string;
+    requestedName: string;
+    normalizedName: string;
+    explicitTarget: boolean;
+    arguments: Record<string, unknown>;
+    callerAgentId: string | null;
+    agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+  }): Promise<void> {
+    const { requestId, requestedName, normalizedName, callerAgentId } = params;
     try {
       const catalog = await this.agentManager.getToolCatalog(
         callerAgentId ? { callerAgentId } : undefined,
       );
       const target = catalog.getTool(requestedName) ?? catalog.getTool(normalizedName);
       if (!target) {
-        const scopeHint = callerAgentId
-          ? ""
-          : " (Pass --agent <id> or run inside a Paseo agent shell with PASEO_AGENT_ID for agent-scoped and plugin tools.)";
+        const scopeHint = await this.buildUnknownPaseoToolHint({
+          normalizedName,
+          explicitTarget: params.explicitTarget,
+          callerAgentId,
+          agentMcpServers: params.agentMcpServers,
+        });
         this.emit({
           type: "mcp.tools.call.response",
           payload: {
-            requestId: msg.requestId,
+            requestId,
+            server: PASEO_MCP_SERVER_NAME,
             tool: normalizedName,
             callerAgentId,
             isError: true,
@@ -3382,7 +3855,8 @@ export class Session {
         this.emit({
           type: "mcp.tools.call.response",
           payload: {
-            requestId: msg.requestId,
+            requestId,
+            server: PASEO_MCP_SERVER_NAME,
             tool: target.name,
             callerAgentId,
             isError: true,
@@ -3395,13 +3869,14 @@ export class Session {
 
       const controller = new AbortController();
       try {
-        const result = await catalog.executeTool(target.name, msg.arguments ?? {}, {
+        const result = await catalog.executeTool(target.name, params.arguments, {
           signal: controller.signal,
         });
         this.emit({
           type: "mcp.tools.call.response",
           payload: {
-            requestId: msg.requestId,
+            requestId,
+            server: PASEO_MCP_SERVER_NAME,
             tool: target.name,
             callerAgentId,
             content: result.content,
@@ -3420,7 +3895,8 @@ export class Session {
           this.emit({
             type: "mcp.tools.call.response",
             payload: {
-              requestId: msg.requestId,
+              requestId,
+              server: PASEO_MCP_SERVER_NAME,
               tool: target.name,
               callerAgentId,
               isError: true,
@@ -3437,7 +3913,8 @@ export class Session {
       this.emit({
         type: "mcp.tools.call.response",
         payload: {
-          requestId: msg.requestId,
+          requestId,
+          server: PASEO_MCP_SERVER_NAME,
           tool: normalizedName,
           callerAgentId,
           isError: true,
@@ -3446,6 +3923,58 @@ export class Session {
         },
       });
     }
+  }
+
+  private async handleMcpToolsCallRequest(
+    msg: Extract<SessionInboundMessage, { type: "mcp.tools.call.request" }>,
+  ): Promise<void> {
+    const requestedName = msg.name.trim();
+    let callerAgentId: string | null = null;
+    let parsedTarget: ReturnType<typeof parseMcpToolTarget>;
+    let agentMcpServers: ReturnType<Session["requireCallerAgentMcpServers"]>;
+    try {
+      callerAgentId = this.normalizeOptionalCallerAgentId(msg.callerAgentId);
+      parsedTarget = parseMcpToolTarget(msg.server, requestedName);
+      agentMcpServers = this.requireCallerAgentMcpServers(callerAgentId);
+    } catch (error) {
+      const message = getErrorMessage(error);
+      this.emit({
+        type: "mcp.tools.call.response",
+        payload: {
+          requestId: msg.requestId,
+          server: msg.server?.trim() || PASEO_MCP_SERVER_NAME,
+          tool: requestedName,
+          callerAgentId,
+          isError: true,
+          content: [{ type: "text", text: message }],
+          error: message,
+        },
+      });
+      return;
+    }
+
+    if (parsedTarget.server !== PASEO_MCP_SERVER_NAME) {
+      await this.handleExternalMcpToolCall({
+        requestId: msg.requestId,
+        server: parsedTarget.server,
+        tool: parsedTarget.tool,
+        arguments: msg.arguments ?? {},
+        timeoutMs: msg.timeoutMs,
+        callerAgentId,
+        agentMcpServers,
+      });
+      return;
+    }
+
+    await this.handleBuiltInPaseoToolCall({
+      requestId: msg.requestId,
+      requestedName,
+      normalizedName: parsedTarget.tool,
+      explicitTarget: parsedTarget.explicit,
+      arguments: msg.arguments ?? {},
+      callerAgentId,
+      agentMcpServers,
+    });
   }
 
   private dispatchPluginMessage(msg: SessionInboundMessage): Promise<void> | undefined {

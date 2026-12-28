@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "os";
 import { join, resolve as resolvePath } from "path";
 import pino from "pino";
+import { ExternalMcpManager } from "./external-mcp-manager.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
@@ -358,6 +359,7 @@ interface SessionForTestOptions {
   binaryMessages?: Uint8Array[];
   clientCapabilities?: SessionOptions["clientCapabilities"];
   pluginRuntime?: SessionOptions["pluginRuntime"];
+  externalMcpManager?: SessionOptions["externalMcpManager"];
   orchestrationSkills?: SessionOptions["orchestrationSkills"];
   workspaceLabelService?: WorkspaceLabelService;
   agentMessages?: SessionOptions["agentMessages"];
@@ -463,6 +465,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
       onChange: vi.fn(() => () => {}),
     }),
     pluginRuntime: options.pluginRuntime,
+    externalMcpManager: options.externalMcpManager,
     orchestrationSkills: options.orchestrationSkills,
     stt: options.stt ?? null,
     tts: null,
@@ -8275,6 +8278,345 @@ describe("session agent_update and agent_stream ordering", () => {
       await session.cleanup();
       await agentMessages.close();
       rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("routes mcp.servers.list, mcp.tools.list, and mcp.tools.call across Paseo and external MCP servers", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "paseo-session-ext-mcp-"));
+    const configPath = join(tmpDir, "servers.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        mcpServers: {
+          mcphub: { command: "/usr/bin/mcphub" },
+          offline: { command: "/usr/bin/offline" },
+        },
+      }),
+    );
+
+    const externalMcpManager = new ExternalMcpManager({
+      configPath,
+      connectClient: async (spec) => {
+        if (spec.name === "offline") {
+          throw new Error("dial refused");
+        }
+        return {
+          listTools: async () => [
+            {
+              name: "call_tool",
+              description: "Invoke upstream tool",
+              inputSchema: { type: "object", required: ["tool"] },
+            },
+          ],
+          callTool: async (name, args) => ({
+            content: [{ type: "text", text: `ran ${spec.name}/${name}:${JSON.stringify(args)}` }],
+          }),
+          close: async () => undefined,
+        };
+      },
+    });
+
+    const paseoTool = {
+      name: "list_agents",
+      description: "List Paseo agents",
+      group: "agents",
+      scope: "top-level" as const,
+      permission: "daemon.read" as const,
+      inputParameters: { type: "object", properties: {} },
+    };
+    const fakeCatalog = {
+      tools: new Map([[paseoTool.name, paseoTool]]),
+      getTool: (name: string) => (name === paseoTool.name ? paseoTool : undefined),
+      executeTool: vi.fn(async () => ({
+        content: [{ type: "text", text: "[]" }],
+      })),
+    };
+
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      messages,
+      externalMcpManager,
+      agentManager: {
+        getToolCatalog: vi.fn(async () => fakeCatalog),
+        getAgent: vi.fn(() => undefined),
+      },
+    });
+
+    const readOnlyMessages: SessionOutboundMessage[] = [];
+    const readOnlySession = createSessionForTest({
+      messages: readOnlyMessages,
+      externalMcpManager,
+      permissions: ["daemon.read"],
+      agentManager: {
+        getToolCatalog: vi.fn(async () => fakeCatalog),
+        getAgent: vi.fn(() => undefined),
+      },
+    });
+
+    try {
+      // 1. mcp.servers.list lists built-in paseo + idle external servers without connecting
+      await session.handleMessage({
+        type: "mcp.servers.list.request",
+        requestId: "srv-1",
+      });
+      expect(findByType(messages, "mcp.servers.list.response")).toMatchObject({
+        payload: {
+          requestId: "srv-1",
+          configPath,
+          servers: [
+            {
+              name: "paseo",
+              source: "paseo",
+              transport: "internal",
+              enabled: true,
+              connected: true,
+              toolCount: 1,
+            },
+            {
+              name: "mcphub",
+              source: "config",
+              transport: "stdio",
+              enabled: true,
+              connected: false,
+            },
+            {
+              name: "offline",
+              source: "config",
+              transport: "stdio",
+              enabled: true,
+              connected: false,
+            },
+          ],
+        },
+      });
+
+      // 2. default mcp.tools.list lists only paseo tools + availableServers hint
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "ls-default",
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "ls-default",
+          tools: [{ server: "paseo", name: "list_agents" }],
+          availableServers: ["mcphub", "offline"],
+        },
+      });
+
+      // 3. mcp.tools.list with server="mcphub" connects and returns external tools
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "ls-mcphub",
+        server: "mcphub",
+        includeSchemas: true,
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "ls-mcphub",
+          tools: [
+            {
+              server: "mcphub",
+              name: "call_tool",
+              group: "mcphub",
+              scope: "top-level",
+              inputSchema: { type: "object", required: ["tool"] },
+            },
+          ],
+        },
+      });
+
+      // 4. mcp.tools.list with names=["mcphub/call_tool"] resolves inspect target cleanly
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "inspect-mcphub",
+        names: ["mcphub/call_tool"],
+        includeSchemas: true,
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "inspect-mcphub",
+          tools: [{ server: "mcphub", name: "call_tool" }],
+        },
+      });
+
+      // 5. mcp.tools.list with allServers=true combines healthy servers and reports offline serverErrors
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "ls-all",
+        allServers: true,
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "ls-all",
+          tools: [
+            { server: "paseo", name: "list_agents" },
+            { server: "mcphub", name: "call_tool" },
+          ],
+          serverErrors: [{ server: "offline", error: "dial refused" }],
+        },
+      });
+
+      // 5b. allServers=true with a qualified name only matches that server, not other servers
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "ls-all-qualified",
+        allServers: true,
+        names: ["paseo/call_tool"],
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "ls-all-qualified",
+          tools: [],
+        },
+      });
+
+      // 5c. Dead/unknown callerAgentId fails closed instead of silently falling back to global config
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.call.request",
+        requestId: "call-dead-agent",
+        callerAgentId: "agent-closed",
+        name: "mcphub/call_tool",
+      });
+      expect(findByType(messages, "mcp.tools.call.response")).toMatchObject({
+        payload: {
+          requestId: "call-dead-agent",
+          isError: true,
+          error: "Agent is not live: agent-closed",
+        },
+      });
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "ls-blank-server",
+        server: "   ",
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "ls-blank-server",
+          tools: [],
+          error: expect.stringContaining("non-empty"),
+        },
+      });
+
+      // 6. mcp.tools.call supports server/tool, mcp__server__tool, and explicit server
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.call.request",
+        requestId: "call-slash",
+        name: "mcphub/call_tool",
+        arguments: { tool: "ags-diagnostics-search_cls_logs" },
+      });
+      expect(findByType(messages, "mcp.tools.call.response")).toMatchObject({
+        payload: {
+          requestId: "call-slash",
+          server: "mcphub",
+          tool: "call_tool",
+          content: [
+            {
+              type: "text",
+              text: 'ran mcphub/call_tool:{"tool":"ags-diagnostics-search_cls_logs"}',
+            },
+          ],
+        },
+      });
+
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.call.request",
+        requestId: "call-prefixed",
+        name: "mcp__mcphub__call_tool",
+        arguments: { tool: "x" },
+      });
+      expect(findByType(messages, "mcp.tools.call.response")).toMatchObject({
+        payload: {
+          requestId: "call-prefixed",
+          server: "mcphub",
+          tool: "call_tool",
+          content: [{ type: "text", text: 'ran mcphub/call_tool:{"tool":"x"}' }],
+        },
+      });
+
+      // 7. Bare external server name gives actionable hint
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.call.request",
+        requestId: "call-bare-srv",
+        name: "mcphub",
+      });
+      expect(findByType(messages, "mcp.tools.call.response")).toMatchObject({
+        payload: {
+          requestId: "call-bare-srv",
+          server: "paseo",
+          isError: true,
+          error: expect.stringContaining("paseo mcp ls -s mcphub"),
+        },
+      });
+
+      // 8. Read-only (daemon.read) session can inspect metadata/built-in tools, but cannot connect to external MCP servers or call tools
+      await readOnlySession.handleMessage({
+        type: "mcp.servers.list.request",
+        requestId: "ro-servers",
+      });
+      expect(findByType(readOnlyMessages, "mcp.servers.list.response")).toMatchObject({
+        payload: { requestId: "ro-servers" },
+      });
+
+      readOnlyMessages.length = 0;
+      await readOnlySession.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "ro-ext-list",
+        server: "mcphub",
+      });
+      expect(findByType(readOnlyMessages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "ro-ext-list",
+          tools: [],
+          error: expect.stringContaining("workspace.write"),
+        },
+      });
+
+      readOnlyMessages.length = 0;
+      await readOnlySession.handleMessage({
+        type: "mcp.tools.call.request",
+        requestId: "call-denied",
+        name: "mcphub/call_tool",
+      });
+      expect(readOnlyMessages).toContainEqual({
+        type: "rpc_error",
+        payload: {
+          requestId: "call-denied",
+          requestType: "mcp.tools.call.request",
+          error: "Session is not authorized for mcp.tools.call.request",
+          code: "access_denied",
+        },
+      });
+
+      // 9. Blank callerAgentId fails closed instead of degrading to top-level
+      messages.length = 0;
+      await session.handleMessage({
+        type: "mcp.tools.list.request",
+        requestId: "blank-caller",
+        callerAgentId: "   ",
+      });
+      expect(findByType(messages, "mcp.tools.list.response")).toMatchObject({
+        payload: {
+          requestId: "blank-caller",
+          tools: [],
+          error: "callerAgentId must be non-empty.",
+        },
+      });
+    } finally {
+      await session.cleanup();
+      await readOnlySession.cleanup();
+      await externalMcpManager.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -54,6 +54,7 @@ import type { IncomingMessage, Server as HTTPServer } from "http";
 import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
 import { getHostName } from "./host-name.js";
+import { ExternalMcpManager } from "./external-mcp-manager.js";
 import { randomUUID } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { AgentManager, AgentMetricsSnapshot } from "./agent/agent-manager.js";
@@ -806,6 +807,7 @@ export class VoiceAssistantWebSocketServer {
   private unsubscribePasswordChange: (() => void) | null = null;
   private unsubscribeTerminalActivity: (() => void) | null = null;
   private readonly browserToolsBroker: BrowserToolsBroker | null;
+  private readonly externalMcpManager: ExternalMcpManager;
   private readonly hubRelationships: HubRelationshipManagement | null;
   private connectionLifecycle: "starting" | "accepting" | "stopping" = "accepting";
   private readonly advertiseDaemonStatusRpc: boolean;
@@ -902,6 +904,9 @@ export class VoiceAssistantWebSocketServer {
     this.credentialSource = auth;
     this.daemonRuntimeConfig = daemonRuntimeConfig;
     this.browserToolsBroker = browserToolsBroker ?? null;
+    this.externalMcpManager = new ExternalMcpManager({
+      logger: this.logger.child({ module: "external-mcp" }),
+    });
     this.hubRelationships = hubRelationships ?? null;
     this.pluginRuntime = pluginRuntime;
     this.tunnelManager = tunnelManager ?? null;
@@ -1454,6 +1459,7 @@ export class VoiceAssistantWebSocketServer {
     this.networkTunnel.close();
     this.agentQueue.close();
     this.connectedClientsNotifier.close();
+    await this.externalMcpManager.close();
     await this.agentMessages.close();
     await this.connectedHosts.close();
     this.unsubscribeSpeechReadiness?.();
@@ -1989,6 +1995,7 @@ export class VoiceAssistantWebSocketServer {
           : (options.getTransportBufferedAmount?.(source) ?? null),
       sourceId: options.sourceId,
       browserToolsBroker: this.browserToolsBroker,
+      externalMcpManager: this.externalMcpManager,
       clientId: options.clientId,
       appVersion: options.appVersion,
       clientCapabilities: options.clientCapabilities,
@@ -2495,6 +2502,7 @@ export class VoiceAssistantWebSocketServer {
         usageSources: true,
         // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
         daemonToolsConfig: true,
+        externalMcp: true,
         providerInstallation: true,
         ownedSubscriptions: true,
         providerOptionControls: true,

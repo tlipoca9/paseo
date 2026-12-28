@@ -1786,7 +1786,25 @@ export const PluginListRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const McpServerInfoSchema = z.object({
+  name: z.string(),
+  source: z.enum(["paseo", "config", "agent"]),
+  transport: z.enum(["internal", "stdio", "http", "sse"]),
+  enabled: z.boolean(),
+  connected: z.boolean(),
+  toolCount: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+});
+export type McpServerInfo = z.infer<typeof McpServerInfoSchema>;
+
+export const McpServerErrorSchema = z.object({
+  server: z.string(),
+  error: z.string(),
+});
+export type McpServerError = z.infer<typeof McpServerErrorSchema>;
+
 export const McpToolInfoSchema = z.object({
+  server: z.string().optional(),
   name: z.string(),
   title: z.string().optional(),
   description: z.string(),
@@ -1796,10 +1814,18 @@ export const McpToolInfoSchema = z.object({
 });
 export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
 
+export const McpServersListRequestSchema = z.object({
+  type: z.literal("mcp.servers.list.request"),
+  requestId: z.string(),
+  callerAgentId: z.string().min(1).optional(),
+});
+
 export const McpToolsListRequestSchema = z.object({
   type: z.literal("mcp.tools.list.request"),
   requestId: z.string(),
   callerAgentId: z.string().min(1).optional(),
+  server: z.string().min(1).optional(),
+  allServers: z.boolean().optional(),
   group: z.string().min(1).optional(),
   query: z.string().min(1).optional(),
   names: z.array(z.string().min(1)).optional(),
@@ -1810,8 +1836,10 @@ export const McpToolsCallRequestSchema = z.object({
   type: z.literal("mcp.tools.call.request"),
   requestId: z.string(),
   callerAgentId: z.string().min(1).optional(),
+  server: z.string().min(1).optional(),
   name: z.string().min(1),
   arguments: z.record(z.string(), z.unknown()).optional(),
+  timeoutMs: z.number().int().positive().max(600_000).optional(),
 });
 
 export const PluginLogsGetRequestSchema = z.object({
@@ -4006,6 +4034,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DiagnosticsRequestSchema,
   PluginCatalogGetRequestSchema,
   PluginListRequestSchema,
+  McpServersListRequestSchema,
   McpToolsListRequestSchema,
   McpToolsCallRequestSchema,
   PluginLogsGetRequestSchema,
@@ -4396,6 +4425,7 @@ export const ServerInfoStatusPayloadSchema = z
         usageSources: z.boolean().optional(),
         // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
         daemonToolsConfig: z.boolean().optional(),
+        externalMcp: z.boolean().optional(),
         // COMPAT(providerInstallation): added in v0.17.0, remove gate after 2027-05-13.
         providerInstallation: z.boolean().optional(),
         // COMPAT(providersSnapshotCwd): added in v0.3.2, remove gate after 2027-02-10.
@@ -8269,12 +8299,27 @@ export const PluginListResponseSchema = z.object({
   payload: z.object({ requestId: z.string(), plugins: z.array(PluginListItemSchema) }),
 });
 
+export const McpServersListResponseSchema = z.object({
+  type: z.literal("mcp.servers.list.response"),
+  payload: z.object({
+    requestId: z.string(),
+    callerAgentId: z.string().nullable(),
+    servers: z.array(McpServerInfoSchema),
+    configPath: z.string().optional(),
+    configError: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+export type McpServersListPayload = z.infer<typeof McpServersListResponseSchema>["payload"];
+
 export const McpToolsListResponseSchema = z.object({
   type: z.literal("mcp.tools.list.response"),
   payload: z.object({
     requestId: z.string(),
     callerAgentId: z.string().nullable(),
     tools: z.array(McpToolInfoSchema),
+    availableServers: z.array(z.string()).optional(),
+    serverErrors: z.array(McpServerErrorSchema).optional(),
     error: z.string().optional(),
   }),
 });
@@ -8284,6 +8329,7 @@ export const McpToolsCallResponseSchema = z.object({
   type: z.literal("mcp.tools.call.response"),
   payload: z.object({
     requestId: z.string(),
+    server: z.string().optional(),
     tool: z.string(),
     callerAgentId: z.string().nullable(),
     content: z.array(z.record(z.string(), z.unknown())),
@@ -8497,6 +8543,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   BrowserAutomationExecuteRequestSchema,
   PluginCatalogGetResponseSchema,
   PluginListResponseSchema,
+  McpServersListResponseSchema,
   McpToolsListResponseSchema,
   McpToolsCallResponseSchema,
   PluginLogsGetResponseSchema,

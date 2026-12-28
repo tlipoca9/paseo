@@ -164,28 +164,37 @@ paseo schedule create --cron "*/15 * * * *" "ping main build"
 paseo heartbeat create --cron "*/15 * * * *" "check the build"
 ```
 
-## Calling Paseo MCP tools from the CLI
+## Calling Paseo and external MCP tools from the CLI
 
-Use `paseo mcp` to list, inspect, or invoke any Paseo MCP tool (built-in tools such as `browser_*`, `list_agents`, and plugin tools such as `present_artifact`, `bg_run`, `bg_status`, `om_recall`) from shell commands and Unix pipelines:
+Use `paseo mcp` to list, inspect, or invoke Paseo MCP tools (built-in tools such as `browser_*`, `list_agents`, and plugin tools such as `present_artifact`, `bg_run`, `bg_status`, `om_recall`) **and** external MCP servers configured in `~/.config/paseo-mcp/servers.json` (plus any external `mcpServers` attached to the live agent):
 
 ```bash
-# Auto-detects the current agent via PASEO_AGENT_ID (including shell and bg_run)
+# List Paseo + configured external MCP servers without waking external processes
+paseo mcp servers
+
+# Auto-detects the current agent via PASEO_AGENT_ID (defaults to Paseo tools)
 paseo mcp ls
 paseo mcp ls --group plugin
+paseo mcp ls -s mcphub
+paseo mcp ls --all
 paseo mcp inspect present_artifact
+paseo mcp inspect mcphub/call_tool
 
 # Default output prints raw tool text to stdout (exit 1 on tool error); add --json for the structured envelope
 paseo mcp call list_agents --json
 paseo mcp call bg_status --json
+paseo mcp call toolbox/fast_search --arg 'queries=[{"kind":"files","query":"README"}]' --arg toolSummary="Find README"
+paseo mcp call mcphub/list_tools --arg prefix=ags-diagnostics
+paseo mcp call mcphub/call_tool --arg tool=ags-diagnostics-search_cls_logs --arg arguments.query='*'
 
 # Pipe raw text or command output into another tool via --stdin-field (or pipe a JSON object directly on stdin)
 git status --short \
   | paseo mcp call present_artifact --arg title="Git status" --arg kind=markdown --stdin-field content
 ```
 
-- Inside a Paseo agent shell, `PASEO_AGENT_ID` is resolved automatically, so agent-scoped and plugin tools work without passing `--agent`.
-- Outside an agent shell, pass `--agent <id-or-prefix>` to target a live agent's plugin tools, or `--no-agent` to restrict to top-level tools.
-- Tool names accept either bare names (`present_artifact`, `browser_list_tabs`) or prefixed names (`mcp__paseo__present_artifact`).
+- Inside a Paseo agent shell, `PASEO_AGENT_ID` is resolved automatically, so agent-scoped, plugin, and agent-attached external MCP tools work without passing `--agent`.
+- Outside an agent shell, pass `--agent <id-or-prefix>` to target a live agent, or `--no-agent` to restrict to top-level and `~/.config/paseo-mcp/servers.json` servers.
+- Tool names accept bare Paseo names (`present_artifact`), `<server>/<tool>` (`mcphub/call_tool`), `mcp__<server>__<tool>` (`mcp__mcphub__call_tool`), or explicit `-s <server> <tool>`.
 
 Discover with `paseo --help` and `paseo <cmd> --help`.
 

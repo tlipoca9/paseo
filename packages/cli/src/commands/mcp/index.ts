@@ -1,8 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { Command } from "commander";
-import type { McpToolInfo } from "@getpaseo/protocol/messages";
+import type { McpServerInfo, McpToolInfo } from "@getpaseo/protocol/messages";
 import type { CommandOptions, ListResult, OutputSchema, SingleResult } from "../../output/index.js";
-import { withOutput } from "../../output/index.js";
+import { isHumanOutput, withOutput } from "../../output/index.js";
 import { resolveAgentEntry } from "../../utils/agent-directory.js";
 import { resolveCallerAgentId } from "../../utils/caller-agent.js";
 import { connectToDaemon } from "../../utils/client.js";
@@ -12,11 +12,16 @@ import {
   withGlobalOptions,
 } from "../../utils/command-options.js";
 
+const MAX_CALL_TIMEOUT_SEC = 600;
+const EXTERNAL_LIST_TIMEOUT_MS = 45_000;
+
 interface McpTargetOptions extends CommandOptions {
   agent?: string | boolean;
+  server?: string;
 }
 
 interface McpListOptions extends McpTargetOptions {
+  all?: boolean;
   group?: string;
   query?: string;
   schemas?: boolean;
@@ -30,19 +35,87 @@ interface McpCallOptions extends McpTargetOptions {
   timeout?: string;
 }
 
-const mcpToolListSchema: OutputSchema<McpToolInfo> = {
+function formatToolId(tool: McpToolInfo): string {
+  return tool.server && tool.server !== "paseo" ? `${tool.server}/${tool.name}` : tool.name;
+}
+
+export function normalizeOptionalServerOption(server: string | undefined): string | undefined {
+  if (server === undefined) return undefined;
+  const trimmed = server.trim();
+  if (!trimmed) {
+    throw new Error("--server must be a non-empty server name.");
+  }
+  return trimmed;
+}
+
+export function parseOptionalTimeoutMs(rawTimeout: string | undefined): number | undefined {
+  if (rawTimeout === undefined) return undefined;
+  const timeoutSec = Number(rawTimeout);
+  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0 || timeoutSec > MAX_CALL_TIMEOUT_SEC) {
+    throw new Error(`--timeout must be a positive number of seconds <= ${MAX_CALL_TIMEOUT_SEC}.`);
+  }
+  return Math.round(timeoutSec * 1000);
+}
+
+const mcpServerListSchema: OutputSchema<McpServerInfo> = {
   idField: "name",
   columns: [
+    { header: "SERVER", field: "name", width: 20 },
+    { header: "SOURCE", field: "source", width: 8 },
+    { header: "TRANSPORT", field: "transport", width: 10 },
+    {
+      header: "STATUS",
+      field: (server) => {
+        if (server.error) return "invalid";
+        if (!server.enabled) return "disabled";
+        return server.connected ? "connected" : "idle";
+      },
+      width: 11,
+      color: (val) => {
+        if (val === "connected") return "green";
+        if (val === "invalid") return "red";
+        if (val === "disabled") return "gray";
+        return undefined;
+      },
+    },
+    {
+      header: "TOOLS",
+      field: (server) => (server.toolCount !== undefined ? String(server.toolCount) : "-"),
+      width: 7,
+      align: "right",
+    },
+    {
+      header: "DETAIL",
+      field: (server) => server.error ?? "",
+      width: 56,
+    },
+  ],
+};
+
+const mcpToolListSchema: OutputSchema<McpToolInfo> = {
+  idField: formatToolId,
+  columns: [
     { header: "TOOL", field: "name", width: 28 },
-    { header: "GROUP", field: "group", width: 12 },
+    { header: "GROUP", field: "group", width: 14 },
     { header: "SCOPE", field: "scope", width: 10 },
     { header: "DESCRIPTION", field: "description", width: 72 },
   ],
 };
 
-const mcpToolInspectSchema: OutputSchema<McpToolInfo> = {
-  idField: "name",
+const mcpMultiServerToolListSchema: OutputSchema<McpToolInfo> = {
+  idField: formatToolId,
   columns: [
+    { header: "SERVER", field: (tool) => tool.server ?? "paseo", width: 16 },
+    { header: "TOOL", field: "name", width: 28 },
+    { header: "SCOPE", field: "scope", width: 10 },
+    { header: "DESCRIPTION", field: "description", width: 68 },
+  ],
+};
+
+const mcpToolInspectSchema: OutputSchema<McpToolInfo> = {
+  idField: formatToolId,
+  columns: [
+    { header: "SERVER", field: (tool) => tool.server ?? "paseo" },
     { header: "TOOL", field: "name" },
     { header: "GROUP", field: "group" },
     { header: "SCOPE", field: "scope" },
@@ -68,7 +141,7 @@ function parseJsonObject(raw: string, label: string): Record<string, unknown> {
     parsed = JSON.parse(raw);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid JSON in ${label}: ${detail}`);
+    throw new Error(`Invalid JSON in ${label}: ${detail}`, { cause: error });
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`${label} must be a JSON object.`);
@@ -141,6 +214,38 @@ export function parseCoercedArgValue(raw: string): unknown {
   return raw;
 }
 
+async function resolveBaseMcpArguments(options: {
+  argsJson?: string;
+  input?: string;
+  stdinField?: string;
+  isStdinTty: boolean;
+  readStdin: () => Promise<string>;
+  readFileFn: (filePath: string) => Promise<string>;
+}): Promise<{ base: Record<string, unknown>; stdinConsumed: boolean }> {
+  if (options.argsJson) {
+    return { base: parseJsonObject(options.argsJson, "<argsJson>"), stdinConsumed: false };
+  }
+  if (options.input) {
+    if (options.input === "-") {
+      const raw = (await options.readStdin()).trim();
+      return { base: raw ? parseJsonObject(raw, "stdin") : {}, stdinConsumed: true };
+    }
+    if (options.input.startsWith("@") && options.input.length > 1) {
+      const filePath = options.input.slice(1);
+      return {
+        base: parseJsonObject(await options.readFileFn(filePath), filePath),
+        stdinConsumed: false,
+      };
+    }
+    return { base: parseJsonObject(options.input, "--input"), stdinConsumed: false };
+  }
+  if (!options.stdinField && !options.isStdinTty) {
+    const raw = (await options.readStdin()).trim();
+    return { base: raw ? parseJsonObject(raw, "stdin") : {}, stdinConsumed: true };
+  }
+  return { base: {}, stdinConsumed: false };
+}
+
 export async function buildMcpCallArguments(options: {
   argsJson?: string;
   input?: string;
@@ -159,29 +264,14 @@ export async function buildMcpCallArguments(options: {
     throw new Error("Cannot combine --input - with --stdin-field (both consume stdin).");
   }
 
-  let base: Record<string, unknown> = {};
-  let stdinConsumed = false;
-
-  if (options.argsJson) {
-    base = parseJsonObject(options.argsJson, "<argsJson>");
-  } else if (options.input) {
-    if (options.input === "-") {
-      stdinConsumed = true;
-      const raw = (await options.readStdin()).trim();
-      base = raw ? parseJsonObject(raw, "stdin") : {};
-    } else if (options.input.startsWith("@") && options.input.length > 1) {
-      const filePath = options.input.slice(1);
-      base = parseJsonObject(await readFileFn(filePath), filePath);
-    } else {
-      base = parseJsonObject(options.input, "--input");
-    }
-  } else if (!options.stdinField && !options.isStdinTty) {
-    stdinConsumed = true;
-    const raw = (await options.readStdin()).trim();
-    if (raw) {
-      base = parseJsonObject(raw, "stdin");
-    }
-  }
+  const { base, stdinConsumed } = await resolveBaseMcpArguments({
+    argsJson: options.argsJson,
+    input: options.input,
+    stdinField: options.stdinField,
+    isStdinTty: options.isStdinTty,
+    readStdin: options.readStdin,
+    readFileFn,
+  });
 
   for (const entry of options.arg ?? []) {
     const { key, value } = parseKeyValueFlag(entry, "--arg");
@@ -241,26 +331,82 @@ export function extractMcpResultText(payload: {
   return payload.error ?? "";
 }
 
+async function runMcpServers(
+  options: McpTargetOptions,
+  _command: Command,
+): Promise<ListResult<McpServerInfo>> {
+  const client = await connectToDaemon({ target: options.daemonTarget });
+  try {
+    const callerAgentId = await resolveMcpCallerAgentId(client, options);
+    const res = await client.listMcpServers({ callerAgentId });
+    if (res.error) {
+      throw new Error(res.error);
+    }
+    if (res.configError && isHumanOutput(options)) {
+      process.stderr.write(`Warning: ${res.configError}\n`);
+    }
+    return {
+      type: "list",
+      data: res.servers,
+      schema: mcpServerListSchema,
+    };
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
 async function runMcpList(
   options: McpListOptions,
   _command: Command,
 ): Promise<ListResult<McpToolInfo>> {
+  const server = normalizeOptionalServerOption(options.server);
+  if (options.all && server) {
+    throw new Error("Cannot combine --all with --server.");
+  }
+  const allServers = options.all === true;
+
   const client = await connectToDaemon({ target: options.daemonTarget });
   try {
     const callerAgentId = await resolveMcpCallerAgentId(client, options);
     const res = await client.listMcpTools({
       callerAgentId,
+      server,
+      allServers,
       group: options.group,
       query: options.query,
       includeSchemas: options.schemas === true,
+      timeoutMs:
+        allServers || (server && server !== "paseo") ? EXTERNAL_LIST_TIMEOUT_MS : undefined,
     });
     if (res.error) {
       throw new Error(res.error);
     }
+
+    if (res.serverErrors && res.serverErrors.length > 0) {
+      for (const err of res.serverErrors) {
+        process.stderr.write(`Error [${err.server}]: ${err.error}\n`);
+      }
+      process.exitCode = 1;
+    }
+
+    if (
+      isHumanOutput(options) &&
+      !allServers &&
+      !server &&
+      res.availableServers &&
+      res.availableServers.length > 0
+    ) {
+      process.stderr.write(
+        `External MCP servers (${res.availableServers.length}): ${res.availableServers.join(", ")}\n` +
+          `Run "paseo mcp servers", "paseo mcp ls -s <server>", or "paseo mcp call <server>/<tool>".\n`,
+      );
+    }
+
+    const useMultiServerSchema = allServers || Boolean(server && server !== "paseo");
     return {
       type: "list",
       data: res.tools,
-      schema: mcpToolListSchema,
+      schema: useMultiServerSchema ? mcpMultiServerToolListSchema : mcpToolListSchema,
     };
   } finally {
     await client.close().catch(() => undefined);
@@ -272,23 +418,37 @@ async function runMcpInspect(
   options: McpTargetOptions,
   _command: Command,
 ): Promise<SingleResult<McpToolInfo>> {
+  const server = normalizeOptionalServerOption(options.server);
   const client = await connectToDaemon({ target: options.daemonTarget });
   try {
     const callerAgentId = await resolveMcpCallerAgentId(client, options);
+    const targetsExternal =
+      Boolean(server && server !== "paseo") ||
+      toolName.includes("/") ||
+      (toolName.startsWith("mcp__") && !toolName.startsWith("mcp__paseo__"));
     const res = await client.listMcpTools({
       callerAgentId,
+      server,
       names: [toolName],
       includeSchemas: true,
+      timeoutMs: targetsExternal ? EXTERNAL_LIST_TIMEOUT_MS : undefined,
     });
     if (res.error) {
       throw new Error(res.error);
     }
     const tool = res.tools[0];
     if (!tool) {
-      const hint = callerAgentId
-        ? ""
-        : " (Pass --agent <id> or run inside a Paseo agent shell with PASEO_AGENT_ID for agent-scoped and plugin tools.)";
-      throw new Error(`Paseo MCP tool not found: "${toolName}".${hint}`);
+      let hint: string;
+      if (server) {
+        hint = ` (Run "paseo mcp ls -s ${server}" to view available tools on "${server}".)`;
+      } else if (callerAgentId) {
+        hint = ' (Prefix external tools as <server>/<tool> or run "paseo mcp servers".)';
+      } else {
+        hint =
+          " (Pass --agent <id> for agent/plugin tools, or prefix external tools as <server>/<tool>.)";
+      }
+      const targetLabel = server ? `${server}/${toolName}` : toolName;
+      throw new Error(`MCP tool not found: "${targetLabel}".${hint}`);
     }
     return {
       type: "single",
@@ -306,10 +466,8 @@ async function runMcpCall(
   options: McpCallOptions,
   _command: Command,
 ): Promise<void> {
-  const timeoutSec = options.timeout ? Number(options.timeout) : 120;
-  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
-    throw new Error("--timeout must be a positive number of seconds.");
-  }
+  const timeoutMs = parseOptionalTimeoutMs(options.timeout);
+  const server = normalizeOptionalServerOption(options.server);
 
   const args = await buildMcpCallArguments({
     argsJson,
@@ -325,10 +483,11 @@ async function runMcpCall(
   try {
     const callerAgentId = await resolveMcpCallerAgentId(client, options);
     const res = await client.callMcpTool({
+      server,
       name: toolName,
       arguments: args,
       callerAgentId,
-      timeoutMs: Math.round(timeoutSec * 1000),
+      timeoutMs,
     });
 
     const text = extractMcpResultText(res);
@@ -336,6 +495,7 @@ async function runMcpCall(
 
     if (wantsJson) {
       const envelope = {
+        server: res.server ?? "paseo",
         tool: res.tool,
         callerAgentId: res.callerAgentId,
         isError: Boolean(res.isError),
@@ -370,14 +530,34 @@ async function runMcpCall(
 
 export function createMcpCommand(): Command {
   const mcp = new Command("mcp").description(
-    "List, inspect, and call Paseo MCP tools from the command line",
+    "List, inspect, and call Paseo and configured external MCP tools from the command line",
   );
+
+  addJsonAndDaemonHostOptions(
+    mcp
+      .command("servers")
+      .description(
+        "List built-in Paseo MCP and configured external MCP servers without connecting to external servers",
+      )
+      .option(
+        "--agent <id>",
+        "Include MCP servers attached to a live agent (defaults to $PASEO_AGENT_ID)",
+      )
+      .option("--no-agent", "Ignore $PASEO_AGENT_ID and show top-level/config servers only"),
+  ).action(withOutput(runMcpServers));
 
   addJsonAndDaemonHostOptions(
     mcp
       .command("list")
       .alias("ls")
-      .description("List available Paseo MCP tools (auto-detects current agent via PASEO_AGENT_ID)")
+      .description(
+        "List available MCP tools (defaults to Paseo tools; pass -s <server> or --all for external MCP servers)",
+      )
+      .option(
+        "-s, --server <name>",
+        "Query tools from a specific MCP server (e.g. paseo, mcphub, toolbox)",
+      )
+      .option("--all", "Query Paseo and all enabled external MCP servers")
       .option("--agent <id>", "Target agent ID or prefix (defaults to $PASEO_AGENT_ID)")
       .option("--no-agent", "Ignore $PASEO_AGENT_ID and query top-level tools only")
       .option("--group <group>", "Filter tools by group (for example: plugin, browser, agents)")
@@ -388,22 +568,30 @@ export function createMcpCommand(): Command {
   addJsonAndDaemonHostOptions(
     mcp
       .command("inspect")
-      .description("Show details and JSON input schema for one Paseo MCP tool")
-      .argument("<tool>", "Tool name (bare or prefixed, e.g. present_artifact or mcp__paseo__present_artifact)")
+      .description("Show details and JSON input schema for one Paseo or external MCP tool")
+      .argument(
+        "<tool>",
+        "Tool target: bare Paseo name (present_artifact), <server>/<tool> (mcphub/call_tool), or mcp__<server>__<tool>",
+      )
+      .option("-s, --server <name>", "Target MCP server name (overrides prefix parsing)")
       .option("--agent <id>", "Target agent ID or prefix (defaults to $PASEO_AGENT_ID)")
-      .option("--no-agent", "Ignore $PASEO_AGENT_ID and inspect top-level tools only"),
+      .option("--no-agent", "Ignore $PASEO_AGENT_ID and inspect top-level/config tools only"),
   ).action(withOutput(runMcpInspect));
 
   addJsonAndDaemonHostOptions(
     mcp
       .command("call")
       .description(
-        "Invoke a Paseo MCP tool and print raw text output to stdout (or --json envelope); supports JSON and text stdin pipelines",
+        "Invoke a Paseo or external MCP tool and print raw text output to stdout (or --json envelope); supports JSON and text stdin pipelines",
       )
-      .argument("<tool>", "Tool name (bare or prefixed, e.g. present_artifact, bg_status, browser_list_tabs)")
+      .argument(
+        "<tool>",
+        "Tool target: bare Paseo name (present_artifact), <server>/<tool> (mcphub/call_tool), or mcp__<server>__<tool>",
+      )
       .argument("[argsJson]", "Optional JSON object of tool arguments")
+      .option("-s, --server <name>", "Target MCP server name (overrides prefix parsing)")
       .option("--agent <id>", "Target agent ID or prefix (defaults to $PASEO_AGENT_ID)")
-      .option("--no-agent", "Ignore $PASEO_AGENT_ID and run in top-level scope")
+      .option("--no-agent", "Ignore $PASEO_AGENT_ID and run in top-level/config scope")
       .option(
         "-i, --input <jsonOrFile>",
         'JSON object arguments: inline JSON, "-" to read JSON from stdin, or "@path.json"',
@@ -424,7 +612,10 @@ export function createMcpCommand(): Command {
         "--stdin-field <key>",
         "Read raw UTF-8 stdin into one argument field (dotted paths supported, e.g. content or sql)",
       )
-      .option("--timeout <seconds>", "RPC timeout in seconds (default: 120)", "120"),
+      .option(
+        "--timeout <seconds>",
+        `RPC timeout in seconds (defaults to server timeoutSec or 120, max: ${MAX_CALL_TIMEOUT_SEC})`,
+      ),
   ).action(withGlobalOptions(runMcpCall));
 
   return mcp;

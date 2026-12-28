@@ -3,7 +3,9 @@ import {
   buildMcpCallArguments,
   createMcpCommand,
   extractMcpResultText,
+  normalizeOptionalServerOption,
   parseCoercedArgValue,
+  parseOptionalTimeoutMs,
   setNestedField,
 } from "./index.js";
 
@@ -52,7 +54,8 @@ describe("paseo mcp CLI argument parsing and surface", () => {
     const args = await buildMcpCallArguments({
       arg: ["limit=5"],
       isStdinTty: false,
-      readStdin: async () => '{"sources":{"p":"plugins/*/package.json"},"sql":"SELECT name FROM p"}',
+      readStdin: async () =>
+        '{"sources":{"p":"plugins/*/package.json"},"sql":"SELECT name FROM p"}',
     });
 
     expect(args).toEqual({
@@ -113,16 +116,33 @@ describe("paseo mcp CLI argument parsing and surface", () => {
     ).toBe('{\n  "ok": true,\n  "count": 3\n}');
   });
 
-  it("exposes list (ls), inspect, and call subcommands", () => {
+  it("exposes servers, list (ls), inspect, and call subcommands with external server flags", () => {
     const cmd = createMcpCommand();
     const names = cmd.commands.map((c) => c.name());
-    expect(names).toEqual(["list", "inspect", "call"]);
+    expect(names).toEqual(["servers", "list", "inspect", "call"]);
     const listCmd = cmd.commands.find((c) => c.name() === "list")!;
     expect(listCmd.aliases()).toContain("ls");
+    const listHelp = listCmd.helpInformation();
+    expect(listHelp).toContain("--server <name>");
+    expect(listHelp).toContain("--all");
+    const inspectHelp = cmd.commands.find((c) => c.name() === "inspect")!.helpInformation();
+    expect(inspectHelp).toContain("--server <name>");
     const callHelp = cmd.commands.find((c) => c.name() === "call")!.helpInformation();
+    expect(callHelp).toContain("--server <name>");
     expect(callHelp).toContain("--agent <id>");
     expect(callHelp).toContain("--no-agent");
     expect(callHelp).toContain("--stdin-field <key>");
     expect(callHelp).toContain("--json");
+  });
+
+  it("validates --server and optional --timeout flags fail-closed", () => {
+    expect(normalizeOptionalServerOption(undefined)).toBeUndefined();
+    expect(normalizeOptionalServerOption(" mcphub ")).toBe("mcphub");
+    expect(() => normalizeOptionalServerOption("   ")).toThrow(/non-empty/);
+
+    expect(parseOptionalTimeoutMs(undefined)).toBeUndefined();
+    expect(parseOptionalTimeoutMs("30")).toBe(30_000);
+    expect(() => parseOptionalTimeoutMs("0")).toThrow(/positive number/);
+    expect(() => parseOptionalTimeoutMs("601")).toThrow(/<= 600/);
   });
 });

@@ -30,6 +30,7 @@ import {
 import { CreationClient } from "./creation/index.js";
 import type {
   CreationSnapshot,
+  McpServersListPayload,
   McpToolsCallPayload,
   McpToolsListPayload,
   QueuedAgentMessagePayload,
@@ -7616,13 +7617,72 @@ export class DaemonClientCore {
     return payload.plugins;
   }
 
+  private assertExternalMcpSupported(): void {
+    if (this.getLastServerInfoMessage()?.features?.externalMcp !== true) {
+      throw new Error(
+        "Connected Paseo daemon does not support external MCP servers. Upgrade or restart the daemon and try again.",
+      );
+    }
+  }
+
+  private normalizeOptionalMcpServer(server: string | undefined): string | undefined {
+    if (server === undefined) return undefined;
+    const trimmed = server.trim();
+    if (!trimmed) {
+      throw new Error("MCP server name must be non-empty.");
+    }
+    return trimmed;
+  }
+
+  private isExternalMcpTargetName(name: string): boolean {
+    const trimmed = name.trim();
+    const slashIdx = trimmed.indexOf("/");
+    if (slashIdx > 0 && slashIdx < trimmed.length - 1) {
+      return trimmed.slice(0, slashIdx) !== "paseo";
+    }
+    if (trimmed.startsWith("mcp__")) {
+      const rest = trimmed.slice("mcp__".length);
+      const sepIdx = rest.indexOf("__");
+      if (sepIdx > 0) {
+        return rest.slice(0, sepIdx) !== "paseo";
+      }
+    }
+    return false;
+  }
+
+  async listMcpServers(options?: { callerAgentId?: string }): Promise<McpServersListPayload> {
+    this.assertExternalMcpSupported();
+    const requestId = this.createRequestId();
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: {
+        type: "mcp.servers.list.request",
+        requestId,
+        ...(options?.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+      },
+      responseType: "mcp.servers.list.response",
+    });
+  }
+
   async listMcpTools(options?: {
     callerAgentId?: string;
+    server?: string;
+    allServers?: boolean;
     group?: string;
     query?: string;
     names?: string[];
     includeSchemas?: boolean;
+    timeoutMs?: number;
   }): Promise<McpToolsListPayload> {
+    const server = this.normalizeOptionalMcpServer(options?.server);
+    const targetsExternal =
+      options?.allServers === true ||
+      (server !== undefined && server !== "paseo") ||
+      Boolean(options?.names?.some((name) => this.isExternalMcpTargetName(name)));
+    if (targetsExternal) {
+      this.assertExternalMcpSupported();
+    }
+
     const requestId = this.createRequestId();
     return this.sendCorrelatedSessionRequest({
       requestId,
@@ -7630,6 +7690,8 @@ export class DaemonClientCore {
         type: "mcp.tools.list.request",
         requestId,
         ...(options?.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        ...(server ? { server } : {}),
+        ...(options?.allServers ? { allServers: true } : {}),
         ...(options?.group ? { group: options.group } : {}),
         ...(options?.query ? { query: options.query } : {}),
         ...(options?.names && options.names.length > 0 ? { names: options.names } : {}),
@@ -7638,27 +7700,40 @@ export class DaemonClientCore {
           : {}),
       },
       responseType: "mcp.tools.list.response",
+      ...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
     });
   }
 
   async callMcpTool(options: {
     name: string;
+    server?: string;
     arguments?: Record<string, unknown>;
     callerAgentId?: string;
     timeoutMs?: number;
   }): Promise<McpToolsCallPayload> {
+    const server = this.normalizeOptionalMcpServer(options.server);
+    const targetsExternal =
+      (server !== undefined && server !== "paseo") ||
+      (server === undefined && this.isExternalMcpTargetName(options.name));
+    if (targetsExternal) {
+      this.assertExternalMcpSupported();
+    }
+
     const requestId = this.createRequestId();
+    const rpcWaitTimeoutMs = options.timeoutMs !== undefined ? options.timeoutMs + 5_000 : 605_000;
     return this.sendCorrelatedSessionRequest({
       requestId,
       message: {
         type: "mcp.tools.call.request",
         requestId,
+        ...(server ? { server } : {}),
         name: options.name,
         ...(options.arguments ? { arguments: options.arguments } : {}),
         ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       },
       responseType: "mcp.tools.call.response",
-      timeout: options.timeoutMs ?? 120_000,
+      timeout: rpcWaitTimeoutMs,
     });
   }
 
