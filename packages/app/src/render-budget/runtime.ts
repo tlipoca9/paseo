@@ -21,7 +21,6 @@ export const RENDER_BUDGET_DORMANCY_CSS = `
 html[${RENDER_BUDGET_DORMANT_ATTRIBUTE}="true"] *,
 html[${RENDER_BUDGET_DORMANT_ATTRIBUTE}="true"] *::before,
 html[${RENDER_BUDGET_DORMANT_ATTRIBUTE}="true"] *::after {
-  animation: none !important;
   transition: none !important;
 }
 `;
@@ -149,12 +148,111 @@ export function bindRenderBudgetRuntime(input: BindRenderBudgetRuntimeInput): ()
   };
 }
 
+function isInfiniteAnimation(animation: Animation): boolean {
+  const effect = animation.effect;
+  if (!effect || typeof effect.getComputedTiming !== "function") {
+    return false;
+  }
+  return effect.getComputedTiming().iterations === Number.POSITIVE_INFINITY;
+}
+
+function isCssAnimation(animation: Animation): boolean {
+  return typeof CSSAnimation !== "undefined" && animation instanceof CSSAnimation;
+}
+
+interface FrozenCssAnimationEntry {
+  ref: WeakRef<Animation>;
+  previousRate: number;
+}
+
+const COMPACT_REFS_THRESHOLD = 64;
+
 function createBrowserDomPort(coordinator: RenderBudgetCoordinator): RenderBudgetDomPort {
-  const pausedAnimations = new WeakSet<Animation>();
+  let pausedWaapiSet = new WeakSet<Animation>();
+  const pausedWaapiRefs: WeakRef<Animation>[] = [];
+  let frozenCssSet = new WeakSet<Animation>();
+  const frozenCssEntries: FrozenCssAnimationEntry[] = [];
   let wasDormant = false;
+  let animationStartListenerAttached = false;
   let lastPointerMoveAtMs = 0;
 
-  function syncWaapiDormancy(dormant: boolean): void {
+  function compactDormantRefs(): void {
+    if (frozenCssEntries.length >= COMPACT_REFS_THRESHOLD) {
+      let write = 0;
+      for (const entry of frozenCssEntries) {
+        const anim = entry.ref.deref();
+        if (anim && anim.playState !== "idle") {
+          frozenCssEntries[write++] = entry;
+        }
+      }
+      frozenCssEntries.length = write;
+    }
+    if (pausedWaapiRefs.length >= COMPACT_REFS_THRESHOLD) {
+      let write = 0;
+      for (const ref of pausedWaapiRefs) {
+        const anim = ref.deref();
+        if (anim && anim.playState === "paused") {
+          pausedWaapiRefs[write++] = ref;
+        }
+      }
+      pausedWaapiRefs.length = write;
+    }
+  }
+
+  function freezeInfiniteAnimations(): void {
+    if (typeof document === "undefined" || typeof document.getAnimations !== "function") {
+      return;
+    }
+    compactDormantRefs();
+    for (const animation of document.getAnimations()) {
+      if (!isInfiniteAnimation(animation)) {
+        continue;
+      }
+      if (isCssAnimation(animation)) {
+        // Freeze infinite CSS animations via playbackRate rather than CSS `animation: none`
+        // (which replays finished one-shot animations on wake), `animation-play-state: paused`
+        // (which freezes newly mounted visible modals/popovers at frame 0), or `animation.pause()`
+        // (which permanently overrides CSS `animation-play-state` on that CSSAnimation).
+        if (animation.playbackRate !== 0 && !frozenCssSet.has(animation)) {
+          const previousRate = animation.playbackRate;
+          try {
+            animation.playbackRate = 0;
+            frozenCssSet.add(animation);
+            frozenCssEntries.push({ ref: new WeakRef(animation), previousRate });
+          } catch {
+            // Ignore animations whose playback rate cannot be adjusted.
+          }
+        }
+        continue;
+      }
+      if (animation.playState === "running" && !pausedWaapiSet.has(animation)) {
+        try {
+          animation.pause();
+          pausedWaapiSet.add(animation);
+          pausedWaapiRefs.push(new WeakRef(animation));
+        } catch {
+          // Ignore animations that cannot be paused in their current state.
+        }
+      }
+    }
+  }
+
+  function handleDormantAnimationStart(): void {
+    if (!wasDormant) {
+      return;
+    }
+    freezeInfiniteAnimations();
+  }
+
+  function detachAnimationStartListener(): void {
+    if (!animationStartListenerAttached || typeof document === "undefined") {
+      return;
+    }
+    document.removeEventListener("animationstart", handleDormantAnimationStart, true);
+    animationStartListenerAttached = false;
+  }
+
+  function syncAnimationDormancy(dormant: boolean): void {
     if (typeof document === "undefined" || typeof document.getAnimations !== "function") {
       return;
     }
@@ -163,23 +261,44 @@ function createBrowserDomPort(coordinator: RenderBudgetCoordinator): RenderBudge
     }
     wasDormant = dormant;
 
-    const animations = document.getAnimations();
     if (dormant) {
-      for (const animation of animations) {
-        if (animation.playState === "running") {
-          pausedAnimations.add(animation);
-          animation.pause();
-        }
+      if (!animationStartListenerAttached) {
+        document.addEventListener("animationstart", handleDormantAnimationStart, true);
+        animationStartListenerAttached = true;
       }
+      freezeInfiniteAnimations();
       return;
     }
 
-    for (const animation of animations) {
-      if (pausedAnimations.has(animation) && animation.playState === "paused") {
-        pausedAnimations.delete(animation);
-        animation.play();
+    detachAnimationStartListener();
+    // Restore directly from tracked weak refs so animations whose target was temporarily detached
+    // from the document during dormancy are still resumed on wake or dispose.
+    for (const { ref, previousRate } of frozenCssEntries) {
+      const animation = ref.deref();
+      if (!animation || animation.playbackRate !== 0) {
+        continue;
+      }
+      try {
+        animation.playbackRate = previousRate;
+      } catch {
+        // Ignore animations whose playback rate cannot be restored.
       }
     }
+    for (const ref of pausedWaapiRefs) {
+      const animation = ref.deref();
+      if (!animation || animation.playState !== "paused") {
+        continue;
+      }
+      try {
+        animation.play();
+      } catch {
+        // Ignore animations that cannot resume.
+      }
+    }
+    frozenCssEntries.length = 0;
+    pausedWaapiRefs.length = 0;
+    frozenCssSet = new WeakSet<Animation>();
+    pausedWaapiSet = new WeakSet<Animation>();
   }
 
   return {
@@ -199,7 +318,11 @@ function createBrowserDomPort(coordinator: RenderBudgetCoordinator): RenderBudge
       if (typeof document === "undefined") {
         return;
       }
+      syncAnimationDormancy(false);
       document.getElementById(RENDER_BUDGET_STYLE_ELEMENT_ID)?.remove();
+      const root = document.documentElement;
+      root.removeAttribute(RENDER_BUDGET_DORMANT_ATTRIBUTE);
+      root.removeAttribute(RENDER_BUDGET_AMBIENT_MOTION_ATTRIBUTE);
     },
     applyDecision(decision) {
       if (typeof document === "undefined") {
@@ -211,7 +334,7 @@ function createBrowserDomPort(coordinator: RenderBudgetCoordinator): RenderBudge
         RENDER_BUDGET_AMBIENT_MOTION_ATTRIBUTE,
         decision.allowAmbientMotion ? "true" : "false",
       );
-      syncWaapiDormancy(decision.dormant);
+      syncAnimationDormancy(decision.dormant);
     },
     subscribeVisibility(listener) {
       if (typeof document === "undefined" || typeof window === "undefined") {

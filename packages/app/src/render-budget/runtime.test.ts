@@ -266,9 +266,10 @@ describe("bindRenderBudgetRuntime", () => {
     expect(fakeDesktop.listenerCount()).toBe(0);
   });
 
-  it("hard-stops CSS animations and transitions only under data-paseo-dormant=true", () => {
+  it("disables CSS transitions under data-paseo-dormant=true without overriding CSS animations", () => {
     expect(RENDER_BUDGET_DORMANCY_CSS).toContain(`html[${RENDER_BUDGET_DORMANT_ATTRIBUTE}="true"]`);
-    expect(RENDER_BUDGET_DORMANCY_CSS).toContain("animation: none !important;");
+    expect(RENDER_BUDGET_DORMANCY_CSS).not.toContain("animation: none");
+    expect(RENDER_BUDGET_DORMANCY_CSS).not.toContain("animation-play-state");
     expect(RENDER_BUDGET_DORMANCY_CSS).toContain("transition: none !important;");
     expect(RENDER_BUDGET_DORMANCY_CSS).not.toContain(RENDER_BUDGET_AMBIENT_MOTION_ATTRIBUTE);
   });
