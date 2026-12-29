@@ -1,0 +1,2165 @@
+diff --git a/node_modules/expo-router/build/fork/createMemoryHistory.js b/node_modules/expo-router/build/fork/createMemoryHistory.js
+index c26fcb9..93629ce 100644
+--- a/node_modules/expo-router/build/fork/createMemoryHistory.js
++++ b/node_modules/expo-router/build/fork/createMemoryHistory.js
+@@ -6,84 +6,705 @@ exports.createMemoryHistory = createMemoryHistory;
+ // Look for 'START OF FORK' comments
+ // Currently no forked behaviour.
+ const non_secure_1 = require("nanoid/non-secure");
++const GO_TIMEOUT_MS = 2000;
++const DRAIN_TIMEOUT_MS = 250;
++const MAX_RECONCILE_STEPS_CAP = 64;
++const ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL = Symbol.for('paseo.routeLeaveGuard.observers');
++const WINDOW_COORDINATOR_SYMBOL = Symbol.for('paseo.expoMemoryHistory.coordinator');
++function makeHistoryError(message, code) {
++    const err = new Error(message);
++    err.code = code;
++    return err;
++}
++function createWindowCoordinator() {
++    const coord = {
++        // At most ONE native `window.history.go(delta)` traversal is ever in flight per tab.
++        activeTraversal: null,
++        // At most ONE follow-up `history.go(n)` waiting for `activeTraversal` to land (O(1)).
++        queuedGo: null,
++        // Target entry to step back to if a write interrupted `activeTraversal`.
++        reconcile: null,
++        // Active createMemoryHistory instances with at least one external listener.
++        instances: new Set(),
++        popStateAttached: false,
++        guardObserverAttached: false,
++        clearReconcile() {
++            coord.reconcile = null;
++        },
++        rejectEntry(entry, error) {
++            if (!entry || entry.settled) {
++                return;
++            }
++            entry.settled = true;
++            entry.interrupted = true;
++            if (entry.reject) {
++                entry.reject(error);
++            }
++        },
++        resolveEntry(entry) {
++            if (!entry || entry.settled) {
++                return;
++            }
++            entry.settled = true;
++            if (entry.resolve) {
++                entry.resolve();
++            }
++        },
++        rejectQueuedGo(error, onlyOwner) {
++            if (coord.queuedGo === null) {
++                return;
++            }
++            if (onlyOwner && coord.queuedGo.owner !== onlyOwner) {
++                return;
++            }
++            const pendingGo = coord.queuedGo;
++            coord.queuedGo = null;
++            pendingGo.reject(error);
++        },
++        notifyAllInstances(landedId) {
++            for (const inst of Array.from(coord.instances)) {
++                inst.onExternalPopState(landedId);
++            }
++        },
++        syncListeners() {
++            const hasActiveInstances = coord.instances.size > 0;
++            const hasTraversal = coord.activeTraversal !== null;
++            const shouldAttachPop = hasActiveInstances || hasTraversal;
++            if (shouldAttachPop && !coord.popStateAttached) {
++                window.addEventListener('popstate', coord.onPopState);
++                coord.popStateAttached = true;
++            }
++            else if (!shouldAttachPop && coord.popStateAttached) {
++                window.removeEventListener('popstate', coord.onPopState);
++                coord.popStateAttached = false;
++            }
++            if (hasTraversal && !coord.guardObserverAttached) {
++                let set = window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL];
++                if (!(set instanceof Set)) {
++                    set = new Set();
++                    window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL] = set;
++                }
++                set.add(coord.onGuardPhase);
++                coord.guardObserverAttached = true;
++            }
++            else if (!hasTraversal && coord.guardObserverAttached) {
++                const set = window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL];
++                if (set instanceof Set) {
++                    set.delete(coord.onGuardPhase);
++                    if (set.size === 0) {
++                        delete window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL];
++                    }
++                }
++                coord.guardObserverAttached = false;
++            }
++            if (!shouldAttachPop &&
++                coord.queuedGo === null &&
++                coord.reconcile === null &&
++                window[WINDOW_COORDINATOR_SYMBOL] === coord) {
++                delete window[WINDOW_COORDINATOR_SYMBOL];
++            }
++        },
++        failActiveTraversal(tx, error) {
++            clearTimeout(tx.timer);
++            if (coord.activeTraversal === tx) {
++                coord.activeTraversal = null;
++            }
++            const wasReconciling = tx.kind === 'reconcile' || coord.reconcile !== null;
++            coord.rejectQueuedGo(error);
++            coord.clearReconcile();
++            const landedId = window.history.state?.id ?? null;
++            for (const inst of Array.from(coord.instances)) {
++                inst.syncIndexFromBrowser();
++            }
++            coord.syncListeners();
++            coord.rejectEntry(tx, error);
++            if (wasReconciling) {
++                coord.notifyAllInstances(landedId);
++            }
++        },
++        onGuardPhase(phase) {
++            if (coord.activeTraversal === null) {
++                return;
++            }
++            if (phase === 'pending') {
++                coord.activeTraversal.pausedByGuard = true;
++                clearTimeout(coord.activeTraversal.timer);
++                coord.activeTraversal.timer = null;
++                return;
++            }
++            if (phase === 'cancelled') {
++                const tx = coord.activeTraversal;
++                coord.failActiveTraversal(tx, makeHistoryError('History traversal was blocked.', 'BLOCKED'));
++            }
++        },
++        dispatchNativeTraversal({ owner, kind, delta, originId, targetIndex, targetId, resolve, reject }) {
++            const entry = {
++                owner,
++                kind,
++                delta,
++                originId,
++                targetIndex,
++                targetId,
++                interrupted: false,
++                settled: false,
++                pausedByGuard: false,
++                resolve,
++                reject,
++                timer: null,
++            };
++            coord.activeTraversal = entry;
++            coord.syncListeners();
++            entry.timer = setTimeout(() => {
++                if (coord.activeTraversal !== entry || entry.pausedByGuard) {
++                    return;
++                }
++                coord.failActiveTraversal(entry, makeHistoryError('History traversal timed out.', 'TIMEOUT'));
++            }, GO_TIMEOUT_MS);
++            try {
++                window.history.go(delta);
++            }
++            catch (error) {
++                // Clean up coordinator state before touching `error` (e.g. DOMException has
++                // a read-only `code` getter that throws TypeError on assignment).
++                clearTimeout(entry.timer);
++                if (coord.activeTraversal === entry) {
++                    coord.activeTraversal = null;
++                }
++                const message = error instanceof Error ? error.message : String(error);
++                const wrapped = makeHistoryError(message || 'History traversal failed.', 'NATIVE_ERROR');
++                wrapped.cause = error;
++                coord.rejectQueuedGo(wrapped);
++                coord.clearReconcile();
++                owner.syncIndexFromBrowser();
++                coord.syncListeners();
++                if (!entry.settled) {
++                    entry.settled = true;
++                    if (reject) {
++                        reject(wrapped);
++                    }
++                }
++                return false;
++            }
++            return true;
++        },
++        stepReconcile(landedId) {
++            if (coord.activeTraversal !== null || coord.reconcile === null) {
++                return;
++            }
++            const rec = coord.reconcile;
++            if (landedId === rec.targetId) {
++                coord.clearReconcile();
++                return;
++            }
++            const owner = rec.owner;
++            const desiredIdx = owner.findIdIndex(rec.targetId);
++            const landedIdx = landedId !== null ? owner.findIdIndex(landedId) : -1;
++            if (desiredIdx >= 0 && landedIdx >= 0) {
++                if (desiredIdx === landedIdx) {
++                    coord.clearReconcile();
++                    return;
++                }
++                const distance = Math.abs(desiredIdx - landedIdx);
++                if (rec.lastDistance === Infinity) {
++                    rec.remaining = Math.min(Math.max(distance + 2, 4), MAX_RECONCILE_STEPS_CAP);
++                    rec.lastDistance = distance;
++                }
++                else {
++                    if (distance >= rec.lastDistance || rec.remaining <= 0) {
++                        coord.clearReconcile();
++                        coord.notifyAllInstances(landedId);
++                        return;
++                    }
++                    rec.lastDistance = distance;
++                }
++                rec.remaining -= 1;
++                // Step one entry at a time: after a `go(-1)` interrupted by `pushState`,
++                // Chromium temporarily reports stale `history.length` and drops multi-step
++                // `history.go(+2)` calls, whereas single-step `history.go(±1)` succeeds.
++                const delta = desiredIdx > landedIdx ? 1 : -1;
++                const stepIndex = landedIdx + delta;
++                const stepTargetId = owner.getIdAt(stepIndex);
++                const dispatched = coord.dispatchNativeTraversal({
++                    owner,
++                    kind: 'reconcile',
++                    delta,
++                    originId: landedId,
++                    targetIndex: stepIndex,
++                    targetId: stepTargetId,
++                    resolve: null,
++                    reject: null,
++                });
++                if (!dispatched) {
++                    coord.clearReconcile();
++                    coord.notifyAllInstances(landedId);
++                }
++                return;
++            }
++            // Cross-instance reconcile path (e.g. previous hook unmounted with an in-flight go()
++            // and a new instance committed /Recovered on the origin entry before popstate landed).
++            if (rec.fallbackHops && rec.fallbackHops.length > 0 && rec.remaining > 0) {
++                const nextHop = rec.fallbackHops.shift();
++                rec.remaining -= 1;
++                const dispatched = coord.dispatchNativeTraversal({
++                    owner,
++                    kind: 'reconcile',
++                    delta: nextHop.delta,
++                    originId: landedId,
++                    targetIndex: -1,
++                    targetId: nextHop.targetId,
++                    resolve: null,
++                    reject: null,
++                });
++                if (!dispatched) {
++                    coord.clearReconcile();
++                    coord.notifyAllInstances(landedId);
++                }
++                return;
++            }
++            coord.clearReconcile();
++            coord.notifyAllInstances(landedId);
++        },
++        onPopState() {
++            const landedId = window.history.state?.id ?? null;
++            for (const inst of Array.from(coord.instances)) {
++                inst.syncIndexFromBrowser();
++            }
++            if (coord.activeTraversal === null) {
++                coord.clearReconcile();
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            const tx = coord.activeTraversal;
++            tx.owner.syncIndexFromBrowser();
++            if (tx.kind === 'drain') {
++                clearTimeout(tx.timer);
++                coord.activeTraversal = null;
++                if (coord.reconcile !== null) {
++                    coord.stepReconcile(landedId);
++                    coord.syncListeners();
++                    return;
++                }
++                const err = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                coord.rejectQueuedGo(err);
++                coord.syncListeners();
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            const matchedTarget = tx.targetId !== null && landedId === tx.targetId;
++            clearTimeout(tx.timer);
++            if (!matchedTarget) {
++                // Only a popstate verified against `tx.targetId` may complete `tx`.
++                // Retain traversal ownership in a bounded `'drain'` state so our already-issued
++                // native `history.go(tx.delta)` cannot overlap with a new `go()` triggered
++                // synchronously inside external popstate listeners.
++                const err = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                coord.rejectEntry(tx, err);
++                coord.rejectQueuedGo(err);
++                coord.clearReconcile();
++                tx.kind = 'drain';
++                tx.targetId = null;
++                tx.pausedByGuard = false;
++                tx.timer = setTimeout(() => {
++                    if (coord.activeTraversal !== tx || tx.pausedByGuard) {
++                        return;
++                    }
++                    coord.activeTraversal = null;
++                    coord.clearReconcile();
++                    if (coord.queuedGo !== null) {
++                        const next = coord.queuedGo;
++                        coord.queuedGo = null;
++                        next.owner.startGoFromConfirmedPosition(next.step, next.resolve, next.reject);
++                    }
++                    coord.syncListeners();
++                }, DRAIN_TIMEOUT_MS);
++                coord.syncListeners();
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            coord.activeTraversal = null;
++            if (tx.kind === 'go' && !tx.interrupted) {
++                if (window.document) {
++                    const { title } = window.document;
++                    window.document.title = '';
++                    window.document.title = title;
++                }
++                coord.resolveEntry(tx);
++            }
++            if (coord.queuedGo !== null) {
++                const next = coord.queuedGo;
++                coord.queuedGo = null;
++                next.owner.startGoFromConfirmedPosition(next.step, next.resolve, next.reject);
++            }
++            else if (coord.reconcile !== null) {
++                coord.stepReconcile(landedId);
++            }
++            else if (tx.interrupted) {
++                coord.notifyAllInstances(landedId);
++            }
++            coord.syncListeners();
++        },
++    };
++    return coord;
++}
++function getWindowCoordinator() {
++    let coord = window[WINDOW_COORDINATOR_SYMBOL];
++    if (!coord) {
++        coord = createWindowCoordinator();
++        window[WINDOW_COORDINATOR_SYMBOL] = coord;
++    }
++    return coord;
++}
+ function createMemoryHistory() {
+     let index = 0;
+     let items = [];
+-    // Pending callbacks for `history.go(n)`
+-    // We might modify the callback stored if it was interrupted, so we have a ref to identify it
+-    const pending = [];
+-    const interrupt = () => {
+-        // If another history operation was performed we need to interrupt existing ones
+-        // This makes sure that calls such as `history.replace` after `history.go` don't happen
+-        // Since otherwise it won't be correct if something else has changed
+-        pending.forEach((it) => {
+-            const cb = it.cb;
+-            it.cb = () => cb(true);
+-        });
++    // Per-subscription tokens so duplicate `listen(cb)` registrations unsubscribe independently.
++    const listenerEntries = [];
++    // Incremented ONLY on successful commits so failed nested writes never suppress outer rollback.
++    let commitVersion = 0;
++    const findBrowserIndex = () => {
++        const id = window.history.state?.id;
++        if (id) {
++            return items.findIndex((item) => item.id === id);
++        }
++        return -1;
++    };
++    const syncIndex = () => {
++        const current = findBrowserIndex();
++        if (current > -1) {
++            index = current;
++        }
++        else if (items.length === 0) {
++            index = 0;
++        }
++        else if (index >= items.length) {
++            index = items.length - 1;
++        }
++        return index;
++    };
++    const clampDeltaToNavigationApi = (delta) => {
++        try {
++            const nav = window.navigation;
++            const currentEntry = nav?.currentEntry;
++            if (!currentEntry ||
++                typeof currentEntry.index !== 'number' ||
++                typeof nav.entries !== 'function') {
++                return delta;
++            }
++            const entries = nav.entries();
++            if (!Array.isArray(entries) || entries.length === 0) {
++                return delta;
++            }
++            const minDelta = -currentEntry.index;
++            const maxDelta = entries.length - 1 - currentEntry.index;
++            if (delta < minDelta) {
++                return minDelta;
++            }
++            if (delta > maxDelta) {
++                return maxDelta;
++            }
++            return delta;
++        }
++        catch {
++            return delta;
++        }
++    };
++    const didNativeReplaceApply = (expectedId, expectedUrl) => {
++        if (window.history.state?.id !== expectedId) {
++            return false;
++        }
++        try {
++            if (window.location?.href) {
++                const targetHref = new URL(expectedUrl, window.location.href).href;
++                if (targetHref !== window.location.href) {
++                    return false;
++                }
++            }
++        }
++        catch {
++            // Minimal test location without full URL support; state.id matched.
++        }
++        return true;
++    };
++    const notifyListeners = () => {
++        for (const token of listenerEntries.slice()) {
++            if (listenerEntries.includes(token)) {
++                token.fn();
++            }
++        }
++    };
++    const instanceHooks = {
++        syncIndexFromBrowser() {
++            const found = findBrowserIndex();
++            index = Math.max(found, 0);
++        },
++        findIdIndex(id) {
++            return items.findIndex((item) => item.id === id);
++        },
++        getIdAt(i) {
++            return items[i]?.id ?? null;
++        },
++        onExternalPopState() {
++            const found = findBrowserIndex();
++            index = Math.max(found, 0);
++            notifyListeners();
++        },
++        startGoFromConfirmedPosition(step, resolve, reject) {
++            const coord = getWindowCoordinator();
++            const browserIdx = findBrowserIndex();
++            if (items.length > 0 && browserIdx === -1) {
++                const landedId = window.history.state?.id ?? null;
++                index = 0;
++                reject(makeHistoryError('History was changed during navigation.', 'INTERRUPTED'));
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            const originIndex = browserIdx > -1 ? browserIdx : syncIndex();
++            const lastItemIndex = items.length - 1;
++            if (lastItemIndex < 0) {
++                resolve();
++                return;
++            }
++            const nextIndex = originIndex + step;
++            let clamped = step;
++            if (step < 0 && !items[nextIndex]) {
++                clamped = -originIndex;
++            }
++            else if (step > 0 && nextIndex > lastItemIndex) {
++                clamped = lastItemIndex - originIndex;
++            }
++            clamped = clampDeltaToNavigationApi(clamped);
++            const targetIndex = Math.max(0, Math.min(lastItemIndex, originIndex + clamped));
++            if (clamped === 0) {
++                resolve();
++                return;
++            }
++            const originId = items[originIndex]?.id ?? window.history.state?.id ?? null;
++            const targetId = items[targetIndex]?.id ?? null;
++            coord.dispatchNativeTraversal({
++                owner: instanceHooks,
++                kind: 'go',
++                delta: clamped,
++                originId,
++                targetIndex,
++                targetId,
++                resolve,
++                reject,
++            });
++        },
++    };
++    const syncCoordinatorRegistration = () => {
++        const coord = window[WINDOW_COORDINATOR_SYMBOL];
++        if (listenerEntries.length > 0) {
++            const activeCoord = getWindowCoordinator();
++            activeCoord.instances.add(instanceHooks);
++            activeCoord.syncListeners();
++        }
++        else if (coord) {
++            coord.instances.delete(instanceHooks);
++            coord.syncListeners();
++        }
++    };
++    const armReconcileAfterWrite = (coord, committedId, writeKind, currentIdx) => {
++        const interruptErr = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++        coord.rejectQueuedGo(interruptErr);
++        const tx = coord.activeTraversal;
++        if (tx === null) {
++            coord.clearReconcile();
++            return;
++        }
++        if (tx.kind === 'go') {
++            coord.rejectEntry(tx, interruptErr);
++        }
++        else {
++            tx.interrupted = true;
++        }
++        // On pushState, a same-instance forward traversal past `currentIdx` was truncated.
++        if (writeKind === 'push' && tx.owner === instanceHooks && tx.delta > 0 && tx.targetIndex > currentIdx) {
++            clearTimeout(tx.timer);
++            coord.activeTraversal = null;
++            coord.clearReconcile();
++            return;
++        }
++        // Build explicit cross-instance hop chain when interrupting another instance's in-flight go().
++        let fallbackHops = null;
++        if (coord.reconcile?.owner === instanceHooks && coord.reconcile.fallbackHops?.length) {
++            if (writeKind === 'push') {
++                fallbackHops = [...coord.reconcile.fallbackHops, { delta: 1, targetId: committedId }];
++            }
++            else if (writeKind === 'replace') {
++                const prevHops = coord.reconcile.fallbackHops;
++                const lastHop = prevHops[prevHops.length - 1];
++                fallbackHops = [
++                    ...prevHops.slice(0, -1),
++                    { delta: lastHop.delta, targetId: committedId },
++                ];
++            }
++        }
++        else if (tx.owner !== instanceHooks && tx.originId) {
++            if (writeKind === 'replace' && committedId === tx.originId) {
++                fallbackHops = [{ delta: -tx.delta, targetId: committedId }];
++            }
++            else if (writeKind === 'push') {
++                fallbackHops = [
++                    { delta: -tx.delta, targetId: tx.originId },
++                    { delta: 1, targetId: committedId },
++                ];
++            }
++        }
++        coord.reconcile = {
++            owner: instanceHooks,
++            targetId: committedId,
++            fallbackHops,
++            remaining: fallbackHops ? Math.min(fallbackHops.length + 2, MAX_RECONCILE_STEPS_CAP) : 0,
++            lastDistance: Infinity,
++        };
+     };
+     const history = {
+         get index() {
+             // We store an id in the state instead of an index
+             // Index could get out of sync with in-memory values if page reloads
+-            const id = window.history.state?.id;
+-            if (id) {
+-                const index = items.findIndex((item) => item.id === id);
+-                return index > -1 ? index : 0;
+-            }
+-            return 0;
++            const current = findBrowserIndex();
++            return current > -1 ? current : 0;
+         },
+-        get(index) {
+-            return items[index];
++        get(i) {
++            return items[i];
+         },
+         backIndex({ path }) {
++            const current = syncIndex();
+             // We need to find the index from the element before current to get closest path to go back to
+-            for (let i = index - 1; i >= 0; i--) {
++            for (let i = current - 1; i >= 0; i--) {
+                 const item = items[i];
+-                if (item.path === path) {
++                if (item?.path === path) {
+                     return i;
+                 }
+             }
+             return -1;
+         },
+         push({ path, state }) {
+-            interrupt();
++            const currentIdx = syncIndex();
+             const id = (0, non_secure_1.nanoid)();
+-            // When a new entry is pushed, all the existing entries after index will be inaccessible
+-            // So we remove any existing entries after the current index to clean them up
+-            items = items.slice(0, index + 1);
++            const prevItems = items;
++            const prevIndex = index;
++            const prevCommitVersion = commitVersion;
++            const prevTraversal = window[WINDOW_COORDINATOR_SYMBOL]?.activeTraversal ?? null;
++            // Commit in-memory history before native pushState so synchronous re-entry
++            // (e.g. Navigation API `currententrychange`) observes the committed entry;
++            // roll back if native pushState throws or is cancelled by Navigation API.
++            items = items.slice(0, currentIdx + 1);
+             items.push({ path, state, id });
+             index = items.length - 1;
+-            // We pass empty string for title because it's ignored in all browsers except safari
+-            // We don't store state object in history.state because:
+-            // - browsers have limits on how big it can be, and we don't control the size
+-            // - while not recommended, there could be non-serializable data in state
+-            window.history.pushState({ id }, '', path);
++            try {
++                // We pass empty string for title because it's ignored in all browsers except safari
++                // We don't store state object in history.state because:
++                // - browsers have limits on how big it can be, and we don't control the size
++                // - while not recommended, there could be non-serializable data in state
++                window.history.pushState({ id }, '', path);
++            }
++            catch (error) {
++                if (commitVersion === prevCommitVersion) {
++                    items = prevItems;
++                    index = prevIndex;
++                }
++                throw error;
++            }
++            if (commitVersion !== prevCommitVersion) {
++                return true;
++            }
++            if (window.history.state?.id !== id) {
++                // Native pushState was cancelled without throwing (e.g. navigate preventDefault).
++                items = prevItems;
++                index = prevIndex;
++                return false;
++            }
++            commitVersion += 1;
++            const coord = window[WINDOW_COORDINATOR_SYMBOL];
++            if (coord && (prevTraversal === null || coord.activeTraversal === prevTraversal)) {
++                armReconcileAfterWrite(coord, id, 'push', currentIdx);
++                coord.syncListeners();
++            }
++            return true;
+         },
+         replace({ path, state }) {
+-            interrupt();
+             const id = window.history.state?.id ?? (0, non_secure_1.nanoid)();
+             // Need to keep the hash part of the path if there was no previous history entry
+             // or the previous history entry had the same path
+             let pathWithHash = path;
+             const hash = pathWithHash.includes('#') ? '' : location.hash;
+-            if (!items.length || items.findIndex((item) => item.id === id) < 0) {
++            const existingIndex = items.findIndex((item) => item.id === id);
++            const isFresh = !items.length || existingIndex < 0;
++            if (isFresh || items[existingIndex]?.path === path) {
++                pathWithHash = pathWithHash + hash;
++            }
++            const prevItems = items;
++            const prevIndex = index;
++            const prevCommitVersion = commitVersion;
++            const prevTraversal = window[WINDOW_COORDINATOR_SYMBOL]?.activeTraversal ?? null;
++            if (isFresh) {
+                 // There are two scenarios for creating an array with only one history record:
+                 // - When loaded id not found in the items array, this function by default will replace
+                 //   the first item. We need to keep only the new updated object, otherwise it will break
+                 //   the page when navigating forward in history.
+                 // - This is the first time any state modifications are done
+                 //   So we need to push the entry as there's nothing to replace
+-                pathWithHash = pathWithHash + hash;
+                 items = [{ path: pathWithHash, state, id }];
+                 index = 0;
+             }
+             else {
+-                if (items[index].path === path) {
+-                    pathWithHash = pathWithHash + hash;
++                items = items.slice();
++                items[existingIndex] = { path, state, id };
++                index = existingIndex;
++            }
++            const nav = window.navigation;
++            const canTrackEntryChange = typeof nav?.addEventListener === 'function' &&
++                typeof nav?.removeEventListener === 'function';
++            let entryChanged = !canTrackEntryChange;
++            const onCurrentEntryChange = () => {
++                entryChanged = true;
++            };
++            if (canTrackEntryChange) {
++                nav.addEventListener('currententrychange', onCurrentEntryChange);
++            }
++            try {
++                window.history.replaceState({ id }, '', pathWithHash);
++            }
++            catch (error) {
++                if (commitVersion === prevCommitVersion) {
++                    items = prevItems;
++                    index = prevIndex;
++                }
++                throw error;
++            }
++            finally {
++                if (canTrackEntryChange) {
++                    nav.removeEventListener('currententrychange', onCurrentEntryChange);
+                 }
+-                items[index] = { path, state, id };
+             }
+-            window.history.replaceState({ id }, '', pathWithHash);
++            if (commitVersion !== prevCommitVersion) {
++                return true;
++            }
++            if (!entryChanged || !didNativeReplaceApply(id, pathWithHash)) {
++                // Native replaceState was cancelled without throwing (e.g. navigate preventDefault).
++                items = prevItems;
++                index = prevIndex;
++                return false;
++            }
++            commitVersion += 1;
++            const coord = window[WINDOW_COORDINATOR_SYMBOL];
++            if (coord && (prevTraversal === null || coord.activeTraversal === prevTraversal)) {
++                if (isFresh && coord.activeTraversal?.owner === instanceHooks) {
++                    const interruptErr = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                    coord.rejectQueuedGo(interruptErr);
++                    coord.rejectEntry(coord.activeTraversal, interruptErr);
++                    clearTimeout(coord.activeTraversal.timer);
++                    coord.activeTraversal = null;
++                    coord.clearReconcile();
++                }
++                else {
++                    armReconcileAfterWrite(coord, id, 'replace', existingIndex);
++                }
++                coord.syncListeners();
++            }
++            return true;
+         },
+         // `history.go(n)` is asynchronous, there are couple of things to keep in mind:
+         // - it won't do anything if we can't go `n` steps, the `popstate` event won't fire.
+@@ -91,94 +712,100 @@ function createMemoryHistory() {
+         // - the `popstate` event fires before the next frame after calling `history.go(n)`.
+         // This method differs from `history.go(n)` in the sense that it'll go back as many steps it can.
+         go(n) {
+-            interrupt();
++            if (typeof n !== 'number' || !Number.isFinite(n)) {
++                return;
++            }
++            const step = Math.trunc(n);
++            if (step === 0) {
++                return;
++            }
++            const coord = getWindowCoordinator();
++            if (coord.activeTraversal !== null) {
++                coord.clearReconcile();
++                const interruptErr = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                if (coord.activeTraversal.kind === 'go') {
++                    coord.rejectEntry(coord.activeTraversal, interruptErr);
++                }
++                else {
++                    coord.activeTraversal.interrupted = true;
++                }
++                coord.rejectQueuedGo(interruptErr);
++                return new Promise((resolve, reject) => {
++                    coord.queuedGo = { owner: instanceHooks, step, resolve, reject };
++                });
++            }
++            const originIndex = syncIndex();
++            const lastItemIndex = items.length - 1;
++            if (lastItemIndex < 0) {
++                return;
++            }
+             // To guard against unexpected navigation out of the app we will assume that browser history is only as deep as the length of our memory
+             // history. If we don't have an item to navigate to then update our index and navigate as far as we can without taking the user out of the app.
+-            const nextIndex = index + n;
+-            const lastItemIndex = items.length - 1;
+-            if (n < 0 && !items[nextIndex]) {
++            const nextIndex = originIndex + step;
++            let clamped = step;
++            if (step < 0 && !items[nextIndex]) {
+                 // Attempted to navigate beyond the first index. Negating the current index will align the browser history with the first item.
+-                n = -index;
+-                index = 0;
++                clamped = -originIndex;
+             }
+-            else if (n > 0 && nextIndex > lastItemIndex) {
++            else if (step > 0 && nextIndex > lastItemIndex) {
+                 // Attempted to navigate past the last index. Calculate how many indices away from the last index and go there.
+-                n = lastItemIndex - index;
+-                index = lastItemIndex;
+-            }
+-            else {
+-                index = nextIndex;
++                clamped = lastItemIndex - originIndex;
+             }
+-            if (n === 0) {
++            clamped = clampDeltaToNavigationApi(clamped);
++            const targetIndex = Math.max(0, Math.min(lastItemIndex, originIndex + clamped));
++            if (clamped === 0) {
++                coord.syncListeners();
+                 return;
+             }
+-            // When we call `history.go`, `popstate` will fire when there's history to go back to
+-            // So we need to somehow handle following cases:
+-            // - There's history to go back, `history.go` is called, and `popstate` fires
+-            // - `history.go` is called multiple times, we need to resolve on respective `popstate`
+-            // - No history to go back, but `history.go` was called, browser has no API to detect it
++            coord.clearReconcile();
++            const originId = items[originIndex]?.id ?? window.history.state?.id ?? null;
++            const targetId = items[targetIndex]?.id ?? null;
+             return new Promise((resolve, reject) => {
+-                const done = (interrupted) => {
+-                    clearTimeout(timer);
+-                    if (interrupted) {
+-                        reject(new Error('History was changed during navigation.'));
+-                        return;
+-                    }
+-                    // There seems to be a bug in Chrome regarding updating the title
+-                    // If we set a title just before calling `history.go`, the title gets lost
+-                    // However the value of `document.title` is still what we set it to
+-                    // It's just not displayed in the tab bar
+-                    // To update the tab bar, we need to reset the title to something else first (e.g. '')
+-                    // And set the title to what it was before so it gets applied
+-                    // It won't work without setting it to empty string coz otherwise title isn't changing
+-                    // Which means that the browser won't do anything after setting the title
+-                    const { title } = window.document;
+-                    window.document.title = '';
+-                    window.document.title = title;
+-                    resolve();
+-                };
+-                pending.push({ ref: done, cb: done });
+-                // If navigation didn't happen within 100ms, assume that it won't happen
+-                // This may not be accurate, but hopefully it won't take so much time
+-                // In Chrome, navigation seems to happen instantly in next microtask
+-                // But on Firefox, it seems to take much longer, around 50ms from our testing
+-                // We're using a hacky timeout since there doesn't seem to be way to know for sure
+-                const timer = setTimeout(() => {
+-                    const index = pending.findIndex((it) => it.ref === done);
+-                    if (index > -1) {
+-                        pending[index].cb();
+-                        pending.splice(index, 1);
+-                    }
+-                }, 100);
+-                const onPopState = () => {
+-                    const id = window.history.state?.id;
+-                    const currentIndex = items.findIndex((item) => item.id === id);
+-                    // Fix createMemoryHistory.index variable's value
+-                    // as it may go out of sync when navigating in the browser.
+-                    index = Math.max(currentIndex, 0);
+-                    const last = pending.pop();
+-                    window.removeEventListener('popstate', onPopState);
+-                    last?.cb();
+-                };
+-                window.addEventListener('popstate', onPopState);
+-                window.history.go(n);
++                coord.dispatchNativeTraversal({
++                    owner: instanceHooks,
++                    kind: 'go',
++                    delta: clamped,
++                    originId,
++                    targetIndex,
++                    targetId,
++                    resolve,
++                    reject,
++                });
+             });
+         },
+         // The `popstate` event is triggered when history changes, except `pushState` and `replaceState`
+         // If we call `history.go(n)` ourselves, we don't want it to trigger the listener
+         // Here we normalize it so that only external changes (e.g. user pressing back/forward) trigger the listener
+         listen(listener) {
+-            const onPopState = () => {
+-                if (pending.length) {
+-                    // This was triggered by `history.go(n)`, we shouldn't call the listener
+-                    return;
++            const token = { fn: listener };
++            listenerEntries.push(token);
++            syncCoordinatorRegistration();
++            return () => {
++                const pos = listenerEntries.indexOf(token);
++                if (pos > -1) {
++                    listenerEntries.splice(pos, 1);
+                 }
+-                listener();
++                syncCoordinatorRegistration();
+             };
+-            window.addEventListener('popstate', onPopState);
+-            return () => window.removeEventListener('popstate', onPopState);
++        },
++        cancelPending() {
++            const coord = window[WINDOW_COORDINATOR_SYMBOL];
++            if (!coord) {
++                return;
++            }
++            const err = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++            coord.rejectQueuedGo(err, instanceHooks);
++            if (coord.activeTraversal?.owner === instanceHooks) {
++                // Reject caller promise, but keep coordinator ownership of the in-flight
++                // browser traversal until it actually lands or times out.
++                coord.rejectEntry(coord.activeTraversal, err);
++            }
++            if (coord.reconcile?.owner === instanceHooks) {
++                coord.clearReconcile();
++            }
++            coord.syncListeners();
+         },
+     };
+     return history;
+ }
+-//# sourceMappingURL=createMemoryHistory.js.map
+\ No newline at end of file
++//# sourceMappingURL=createMemoryHistory.js.map
+diff --git a/node_modules/expo-router/build/fork/useLinking.js b/node_modules/expo-router/build/fork/useLinking.js
+index 6911c31..d6e7f0c 100644
+--- a/node_modules/expo-router/build/fork/useLinking.js
++++ b/node_modules/expo-router/build/fork/useLinking.js
+@@ -49,7 +49,9 @@ const findMatchingState = (a, b) => {
+ const series = (cb) => {
+     let queue = Promise.resolve();
+     const callback = () => {
+-        queue = queue.then(cb);
++        queue = queue.then(cb).catch((error) => {
++            console.warn('An error occurred while syncing browser history:', error);
++        });
+     };
+     return callback;
+ };
+@@ -143,6 +145,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+     const previousIndexRef = (0, react_1.useRef)(undefined);
+     const previousStateRef = (0, react_1.useRef)(undefined);
+     const pendingPopStatePathRef = (0, react_1.useRef)(undefined);
++    const failedTargetStateRef = (0, react_1.useRef)(undefined);
+     (0, react_1.useEffect)(() => {
+         previousIndexRef.current = history.index;
+         return history.listen(() => {
+@@ -150,6 +153,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+             if (!navigation || !enabled) {
+                 return;
+             }
++            failedTargetStateRef.current = undefined;
+             const { location } = window;
+             const path = location.pathname + location.search + location.hash;
+             const index = history.index;
+@@ -227,6 +231,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+         if (!enabled) {
+             return;
+         }
++        let isActive = true;
+         const getPathForRoute = (route, state) => {
+             let path;
+             // If the `route` object contains a `path`, use that path as long as `route.name` and `params` still match
+@@ -277,18 +282,17 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+             if (state) {
+                 const route = (0, native_1.findFocusedRoute)(state);
+                 const path = getPathForRoute(route, state);
+-                if (previousStateRef.current === undefined) {
++                if (history.replace({ path, state }) !== false && previousStateRef.current === undefined) {
+                     // START FORK
+                     // previousStateRef.current = state;
+                     previousStateRef.current = rootState;
+                     // END FORK
+                 }
+-                history.replace({ path, state });
+             }
+         }
+         const onStateChange = async () => {
+             const navigation = ref.current;
+-            if (!navigation || !enabled) {
++            if (!isActive || !navigation || !enabled) {
+                 return;
+             }
+             const previousState = previousStateRef.current;
+@@ -302,13 +306,14 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+             if (!state) {
+                 return;
+             }
++            if (failedTargetStateRef.current !== undefined &&
++                state === failedTargetStateRef.current) {
++                return;
++            }
++            failedTargetStateRef.current = undefined;
+             const pendingPath = pendingPopStatePathRef.current;
+             const route = (0, native_1.findFocusedRoute)(state);
+             const path = getPathForRoute(route, state);
+-            // START FORK
+-            // previousStateRef.current = state;
+-            previousStateRef.current = rootState;
+-            // END FORK
+             pendingPopStatePathRef.current = undefined;
+             // To detect the kind of state change, we need to:
+             // - Find the common focused navigation state in previous and current state
+@@ -327,7 +332,9 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+                 if (historyDelta > 0) {
+                     // If history length is increased, we should pushState
+                     // Note that path might not actually change here, for example, drawer open should pushState
+-                    history.push({ path, state });
++                    if (history.push({ path, state }) !== false) {
++                        previousStateRef.current = rootState;
++                    }
+                 }
+                 else if (historyDelta < 0) {
+                     // If history length is decreased, i.e. entries were removed, we want to go back
+@@ -337,7 +344,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+                         if (nextIndex !== -1 &&
+                             nextIndex < currentIndex &&
+                             // We should only go back if the entry exists and it's less than current index
+-                            history.get(nextIndex - currentIndex)) {
++                            history.get(nextIndex)) {
+                             // An existing entry for this path exists and it's less than current index, go back to that
+                             await history.go(nextIndex - currentIndex);
+                         }
+@@ -347,28 +354,65 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = native_1.g
+                             // Usually this shouldn't happen and this is a fallback for that
+                             await history.go(historyDelta);
+                         }
++                        if (!isActive || !ref.current || !enabled) {
++                            return;
++                        }
+                         // Store the updated state as well as fix the path if incorrect
+-                        history.replace({ path, state });
++                        if (history.replace({ path, state }) !== false) {
++                            previousStateRef.current = rootState;
++                        }
++                        else {
++                            const landedRecord = history.get(history.index);
++                            if (landedRecord?.state) {
++                                previousStateRef.current = landedRecord.state;
++                            }
++                        }
+                     }
+-                    catch {
+-                        // The navigation was interrupted
++                    catch (error) {
++                        // Traversal failed or was blocked: keep `previousStateRef` at the last
++                        // confirmed browser state and re-sync navigation when not superseded.
++                        if (!isActive || !ref.current || !enabled) {
++                            return;
++                        }
++                        if (error?.code && error.code !== 'INTERRUPTED') {
++                            failedTargetStateRef.current = state;
++                            if (store.state === state) {
++                                const browserPath = window.location.pathname +
++                                    window.location.search +
++                                    window.location.hash;
++                                const record = history.get(history.index);
++                                if (record?.path === browserPath && record?.state && browserPath !== path) {
++                                    pendingPopStatePathRef.current = browserPath;
++                                    ref.current.resetRoot(record.state);
++                                }
++                            }
++                        }
+                     }
+                 }
+                 else {
+                     // If history length is unchanged, we want to replaceState
+-                    history.replace({ path, state });
++                    if (history.replace({ path, state }) !== false) {
++                        previousStateRef.current = rootState;
++                    }
+                 }
+             }
+             else {
+                 // If no common navigation state was found, assume it's a replace
+                 // This would happen if the user did a reset/conditionally changed navigators
+-                history.replace({ path, state });
++                if (history.replace({ path, state }) !== false) {
++                    previousStateRef.current = rootState;
++                }
+             }
+         };
+         // We debounce onStateChange coz we don't want multiple state changes to be handled at one time
+         // This could happen since `history.go(n)` is asynchronous
+         // If `pushState` or `replaceState` were called before `history.go(n)` completes, it'll mess stuff up
+-        return ref.current?.addListener('state', (0, exports.series)(onStateChange));
++        const unsubscribe = ref.current?.addListener('state', (0, exports.series)(onStateChange));
++        return () => {
++            isActive = false;
++            unsubscribe?.();
++            history.cancelPending?.();
++        };
+     }, [enabled, history, ref]);
+     return {
+         getInitialState,
+diff --git a/node_modules/expo-router/build/react-navigation/native/createMemoryHistory.js b/node_modules/expo-router/build/react-navigation/native/createMemoryHistory.js
+index 38d7dfe..f979268 100644
+--- a/node_modules/expo-router/build/react-navigation/native/createMemoryHistory.js
++++ b/node_modules/expo-router/build/react-navigation/native/createMemoryHistory.js
+@@ -2,41 +2,576 @@
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.createMemoryHistory = createMemoryHistory;
+ const non_secure_1 = require("nanoid/non-secure");
++const GO_TIMEOUT_MS = 2000;
++const DRAIN_TIMEOUT_MS = 250;
++const MAX_RECONCILE_STEPS_CAP = 64;
++const ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL = Symbol.for('paseo.routeLeaveGuard.observers');
++const WINDOW_COORDINATOR_SYMBOL = Symbol.for('paseo.expoMemoryHistory.coordinator');
++function makeHistoryError(message, code) {
++    const err = new Error(message);
++    err.code = code;
++    return err;
++}
++function createWindowCoordinator() {
++    const coord = {
++        // At most ONE native `window.history.go(delta)` traversal is ever in flight per tab.
++        activeTraversal: null,
++        // At most ONE follow-up `history.go(n)` waiting for `activeTraversal` to land (O(1)).
++        queuedGo: null,
++        // Target entry to step back to if a write interrupted `activeTraversal`.
++        reconcile: null,
++        // Active createMemoryHistory instances with at least one external listener.
++        instances: new Set(),
++        popStateAttached: false,
++        guardObserverAttached: false,
++        clearReconcile() {
++            coord.reconcile = null;
++        },
++        rejectEntry(entry, error) {
++            if (!entry || entry.settled) {
++                return;
++            }
++            entry.settled = true;
++            entry.interrupted = true;
++            if (entry.reject) {
++                entry.reject(error);
++            }
++        },
++        resolveEntry(entry) {
++            if (!entry || entry.settled) {
++                return;
++            }
++            entry.settled = true;
++            if (entry.resolve) {
++                entry.resolve();
++            }
++        },
++        rejectQueuedGo(error, onlyOwner) {
++            if (coord.queuedGo === null) {
++                return;
++            }
++            if (onlyOwner && coord.queuedGo.owner !== onlyOwner) {
++                return;
++            }
++            const pendingGo = coord.queuedGo;
++            coord.queuedGo = null;
++            pendingGo.reject(error);
++        },
++        notifyAllInstances(landedId) {
++            for (const inst of Array.from(coord.instances)) {
++                inst.onExternalPopState(landedId);
++            }
++        },
++        syncListeners() {
++            const hasActiveInstances = coord.instances.size > 0;
++            const hasTraversal = coord.activeTraversal !== null;
++            const shouldAttachPop = hasActiveInstances || hasTraversal;
++            if (shouldAttachPop && !coord.popStateAttached) {
++                window.addEventListener('popstate', coord.onPopState);
++                coord.popStateAttached = true;
++            }
++            else if (!shouldAttachPop && coord.popStateAttached) {
++                window.removeEventListener('popstate', coord.onPopState);
++                coord.popStateAttached = false;
++            }
++            if (hasTraversal && !coord.guardObserverAttached) {
++                let set = window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL];
++                if (!(set instanceof Set)) {
++                    set = new Set();
++                    window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL] = set;
++                }
++                set.add(coord.onGuardPhase);
++                coord.guardObserverAttached = true;
++            }
++            else if (!hasTraversal && coord.guardObserverAttached) {
++                const set = window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL];
++                if (set instanceof Set) {
++                    set.delete(coord.onGuardPhase);
++                    if (set.size === 0) {
++                        delete window[ROUTE_LEAVE_GUARD_OBSERVERS_SYMBOL];
++                    }
++                }
++                coord.guardObserverAttached = false;
++            }
++            if (!shouldAttachPop &&
++                coord.queuedGo === null &&
++                coord.reconcile === null &&
++                window[WINDOW_COORDINATOR_SYMBOL] === coord) {
++                delete window[WINDOW_COORDINATOR_SYMBOL];
++            }
++        },
++        failActiveTraversal(tx, error) {
++            clearTimeout(tx.timer);
++            if (coord.activeTraversal === tx) {
++                coord.activeTraversal = null;
++            }
++            const wasReconciling = tx.kind === 'reconcile' || coord.reconcile !== null;
++            coord.rejectQueuedGo(error);
++            coord.clearReconcile();
++            const landedId = window.history.state?.id ?? null;
++            for (const inst of Array.from(coord.instances)) {
++                inst.syncIndexFromBrowser();
++            }
++            coord.syncListeners();
++            coord.rejectEntry(tx, error);
++            if (wasReconciling) {
++                coord.notifyAllInstances(landedId);
++            }
++        },
++        onGuardPhase(phase) {
++            if (coord.activeTraversal === null) {
++                return;
++            }
++            if (phase === 'pending') {
++                coord.activeTraversal.pausedByGuard = true;
++                clearTimeout(coord.activeTraversal.timer);
++                coord.activeTraversal.timer = null;
++                return;
++            }
++            if (phase === 'cancelled') {
++                const tx = coord.activeTraversal;
++                coord.failActiveTraversal(tx, makeHistoryError('History traversal was blocked.', 'BLOCKED'));
++            }
++        },
++        dispatchNativeTraversal({ owner, kind, delta, originId, targetIndex, targetId, resolve, reject }) {
++            const entry = {
++                owner,
++                kind,
++                delta,
++                originId,
++                targetIndex,
++                targetId,
++                interrupted: false,
++                settled: false,
++                pausedByGuard: false,
++                resolve,
++                reject,
++                timer: null,
++            };
++            coord.activeTraversal = entry;
++            coord.syncListeners();
++            entry.timer = setTimeout(() => {
++                if (coord.activeTraversal !== entry || entry.pausedByGuard) {
++                    return;
++                }
++                coord.failActiveTraversal(entry, makeHistoryError('History traversal timed out.', 'TIMEOUT'));
++            }, GO_TIMEOUT_MS);
++            try {
++                window.history.go(delta);
++            }
++            catch (error) {
++                // Clean up coordinator state before touching `error` (e.g. DOMException has
++                // a read-only `code` getter that throws TypeError on assignment).
++                clearTimeout(entry.timer);
++                if (coord.activeTraversal === entry) {
++                    coord.activeTraversal = null;
++                }
++                const message = error instanceof Error ? error.message : String(error);
++                const wrapped = makeHistoryError(message || 'History traversal failed.', 'NATIVE_ERROR');
++                wrapped.cause = error;
++                coord.rejectQueuedGo(wrapped);
++                coord.clearReconcile();
++                owner.syncIndexFromBrowser();
++                coord.syncListeners();
++                if (!entry.settled) {
++                    entry.settled = true;
++                    if (reject) {
++                        reject(wrapped);
++                    }
++                }
++                return false;
++            }
++            return true;
++        },
++        stepReconcile(landedId) {
++            if (coord.activeTraversal !== null || coord.reconcile === null) {
++                return;
++            }
++            const rec = coord.reconcile;
++            if (landedId === rec.targetId) {
++                coord.clearReconcile();
++                return;
++            }
++            const owner = rec.owner;
++            const desiredIdx = owner.findIdIndex(rec.targetId);
++            const landedIdx = landedId !== null ? owner.findIdIndex(landedId) : -1;
++            if (desiredIdx >= 0 && landedIdx >= 0) {
++                if (desiredIdx === landedIdx) {
++                    coord.clearReconcile();
++                    return;
++                }
++                const distance = Math.abs(desiredIdx - landedIdx);
++                if (rec.lastDistance === Infinity) {
++                    rec.remaining = Math.min(Math.max(distance + 2, 4), MAX_RECONCILE_STEPS_CAP);
++                    rec.lastDistance = distance;
++                }
++                else {
++                    if (distance >= rec.lastDistance || rec.remaining <= 0) {
++                        coord.clearReconcile();
++                        coord.notifyAllInstances(landedId);
++                        return;
++                    }
++                    rec.lastDistance = distance;
++                }
++                rec.remaining -= 1;
++                // Step one entry at a time: after a `go(-1)` interrupted by `pushState`,
++                // Chromium temporarily reports stale `history.length` and drops multi-step
++                // `history.go(+2)` calls, whereas single-step `history.go(±1)` succeeds.
++                const delta = desiredIdx > landedIdx ? 1 : -1;
++                const stepIndex = landedIdx + delta;
++                const stepTargetId = owner.getIdAt(stepIndex);
++                const dispatched = coord.dispatchNativeTraversal({
++                    owner,
++                    kind: 'reconcile',
++                    delta,
++                    originId: landedId,
++                    targetIndex: stepIndex,
++                    targetId: stepTargetId,
++                    resolve: null,
++                    reject: null,
++                });
++                if (!dispatched) {
++                    coord.clearReconcile();
++                    coord.notifyAllInstances(landedId);
++                }
++                return;
++            }
++            // Cross-instance reconcile path (e.g. previous hook unmounted with an in-flight go()
++            // and a new instance committed /Recovered on the origin entry before popstate landed).
++            if (rec.fallbackHops && rec.fallbackHops.length > 0 && rec.remaining > 0) {
++                const nextHop = rec.fallbackHops.shift();
++                rec.remaining -= 1;
++                const dispatched = coord.dispatchNativeTraversal({
++                    owner,
++                    kind: 'reconcile',
++                    delta: nextHop.delta,
++                    originId: landedId,
++                    targetIndex: -1,
++                    targetId: nextHop.targetId,
++                    resolve: null,
++                    reject: null,
++                });
++                if (!dispatched) {
++                    coord.clearReconcile();
++                    coord.notifyAllInstances(landedId);
++                }
++                return;
++            }
++            coord.clearReconcile();
++            coord.notifyAllInstances(landedId);
++        },
++        onPopState() {
++            const landedId = window.history.state?.id ?? null;
++            for (const inst of Array.from(coord.instances)) {
++                inst.syncIndexFromBrowser();
++            }
++            if (coord.activeTraversal === null) {
++                coord.clearReconcile();
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            const tx = coord.activeTraversal;
++            tx.owner.syncIndexFromBrowser();
++            if (tx.kind === 'drain') {
++                clearTimeout(tx.timer);
++                coord.activeTraversal = null;
++                if (coord.reconcile !== null) {
++                    coord.stepReconcile(landedId);
++                    coord.syncListeners();
++                    return;
++                }
++                const err = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                coord.rejectQueuedGo(err);
++                coord.syncListeners();
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            const matchedTarget = tx.targetId !== null && landedId === tx.targetId;
++            clearTimeout(tx.timer);
++            if (!matchedTarget) {
++                // Only a popstate verified against `tx.targetId` may complete `tx`.
++                // Retain traversal ownership in a bounded `'drain'` state so our already-issued
++                // native `history.go(tx.delta)` cannot overlap with a new `go()` triggered
++                // synchronously inside external popstate listeners.
++                const err = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                coord.rejectEntry(tx, err);
++                coord.rejectQueuedGo(err);
++                coord.clearReconcile();
++                tx.kind = 'drain';
++                tx.targetId = null;
++                tx.pausedByGuard = false;
++                tx.timer = setTimeout(() => {
++                    if (coord.activeTraversal !== tx || tx.pausedByGuard) {
++                        return;
++                    }
++                    coord.activeTraversal = null;
++                    coord.clearReconcile();
++                    if (coord.queuedGo !== null) {
++                        const next = coord.queuedGo;
++                        coord.queuedGo = null;
++                        next.owner.startGoFromConfirmedPosition(next.step, next.resolve, next.reject);
++                    }
++                    coord.syncListeners();
++                }, DRAIN_TIMEOUT_MS);
++                coord.syncListeners();
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            coord.activeTraversal = null;
++            if (tx.kind === 'go' && !tx.interrupted) {
++                if (window.document) {
++                    const { title } = window.document;
++                    window.document.title = '';
++                    window.document.title = title;
++                }
++                coord.resolveEntry(tx);
++            }
++            if (coord.queuedGo !== null) {
++                const next = coord.queuedGo;
++                coord.queuedGo = null;
++                next.owner.startGoFromConfirmedPosition(next.step, next.resolve, next.reject);
++            }
++            else if (coord.reconcile !== null) {
++                coord.stepReconcile(landedId);
++            }
++            else if (tx.interrupted) {
++                coord.notifyAllInstances(landedId);
++            }
++            coord.syncListeners();
++        },
++    };
++    return coord;
++}
++function getWindowCoordinator() {
++    let coord = window[WINDOW_COORDINATOR_SYMBOL];
++    if (!coord) {
++        coord = createWindowCoordinator();
++        window[WINDOW_COORDINATOR_SYMBOL] = coord;
++    }
++    return coord;
++}
+ /**
+  * @deprecated Will be removed in a future SDK.
+  */
+ function createMemoryHistory() {
+     let index = 0;
+     let items = [];
+-    // Pending callbacks for `history.go(n)`
+-    // We might modify the callback stored if it was interrupted, so we have a ref to identify it
+-    const pending = [];
+-    const interrupt = () => {
+-        // If another history operation was performed we need to interrupt existing ones
+-        // This makes sure that calls such as `history.replace` after `history.go` don't happen
+-        // Since otherwise it won't be correct if something else has changed
+-        pending.forEach((it) => {
+-            const cb = it.cb;
+-            it.cb = () => cb(true);
+-        });
++    // Per-subscription tokens so duplicate `listen(cb)` registrations unsubscribe independently.
++    const listenerEntries = [];
++    // Incremented ONLY on successful commits so failed nested writes never suppress outer rollback.
++    let commitVersion = 0;
++    const findBrowserIndex = () => {
++        const id = window.history.state?.id;
++        if (id) {
++            return items.findIndex((item) => item.id === id);
++        }
++        return -1;
++    };
++    const syncIndex = () => {
++        const current = findBrowserIndex();
++        if (current > -1) {
++            index = current;
++        }
++        else if (items.length === 0) {
++            index = 0;
++        }
++        else if (index >= items.length) {
++            index = items.length - 1;
++        }
++        return index;
++    };
++    const clampDeltaToNavigationApi = (delta) => {
++        try {
++            const nav = window.navigation;
++            const currentEntry = nav?.currentEntry;
++            if (!currentEntry ||
++                typeof currentEntry.index !== 'number' ||
++                typeof nav.entries !== 'function') {
++                return delta;
++            }
++            const entries = nav.entries();
++            if (!Array.isArray(entries) || entries.length === 0) {
++                return delta;
++            }
++            const minDelta = -currentEntry.index;
++            const maxDelta = entries.length - 1 - currentEntry.index;
++            if (delta < minDelta) {
++                return minDelta;
++            }
++            if (delta > maxDelta) {
++                return maxDelta;
++            }
++            return delta;
++        }
++        catch {
++            return delta;
++        }
++    };
++    const didNativeReplaceApply = (expectedId, expectedUrl) => {
++        if (window.history.state?.id !== expectedId) {
++            return false;
++        }
++        try {
++            if (window.location?.href) {
++                const targetHref = new URL(expectedUrl, window.location.href).href;
++                if (targetHref !== window.location.href) {
++                    return false;
++                }
++            }
++        }
++        catch {
++            // Minimal test location without full URL support; state.id matched.
++        }
++        return true;
++    };
++    const notifyListeners = () => {
++        for (const token of listenerEntries.slice()) {
++            if (listenerEntries.includes(token)) {
++                token.fn();
++            }
++        }
++    };
++    const instanceHooks = {
++        syncIndexFromBrowser() {
++            const found = findBrowserIndex();
++            index = Math.max(found, 0);
++        },
++        findIdIndex(id) {
++            return items.findIndex((item) => item.id === id);
++        },
++        getIdAt(i) {
++            return items[i]?.id ?? null;
++        },
++        onExternalPopState() {
++            const found = findBrowserIndex();
++            index = Math.max(found, 0);
++            notifyListeners();
++        },
++        startGoFromConfirmedPosition(step, resolve, reject) {
++            const coord = getWindowCoordinator();
++            const browserIdx = findBrowserIndex();
++            if (items.length > 0 && browserIdx === -1) {
++                const landedId = window.history.state?.id ?? null;
++                index = 0;
++                reject(makeHistoryError('History was changed during navigation.', 'INTERRUPTED'));
++                coord.notifyAllInstances(landedId);
++                return;
++            }
++            const originIndex = browserIdx > -1 ? browserIdx : syncIndex();
++            const lastItemIndex = items.length - 1;
++            if (lastItemIndex < 0) {
++                resolve();
++                return;
++            }
++            const nextIndex = originIndex + step;
++            let clamped = step;
++            if (step < 0 && !items[nextIndex]) {
++                clamped = -originIndex;
++            }
++            else if (step > 0 && nextIndex > lastItemIndex) {
++                clamped = lastItemIndex - originIndex;
++            }
++            clamped = clampDeltaToNavigationApi(clamped);
++            const targetIndex = Math.max(0, Math.min(lastItemIndex, originIndex + clamped));
++            if (clamped === 0) {
++                resolve();
++                return;
++            }
++            const originId = items[originIndex]?.id ?? window.history.state?.id ?? null;
++            const targetId = items[targetIndex]?.id ?? null;
++            coord.dispatchNativeTraversal({
++                owner: instanceHooks,
++                kind: 'go',
++                delta: clamped,
++                originId,
++                targetIndex,
++                targetId,
++                resolve,
++                reject,
++            });
++        },
++    };
++    const syncCoordinatorRegistration = () => {
++        const coord = window[WINDOW_COORDINATOR_SYMBOL];
++        if (listenerEntries.length > 0) {
++            const activeCoord = getWindowCoordinator();
++            activeCoord.instances.add(instanceHooks);
++            activeCoord.syncListeners();
++        }
++        else if (coord) {
++            coord.instances.delete(instanceHooks);
++            coord.syncListeners();
++        }
++    };
++    const armReconcileAfterWrite = (coord, committedId, writeKind, currentIdx) => {
++        const interruptErr = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++        coord.rejectQueuedGo(interruptErr);
++        const tx = coord.activeTraversal;
++        if (tx === null) {
++            coord.clearReconcile();
++            return;
++        }
++        if (tx.kind === 'go') {
++            coord.rejectEntry(tx, interruptErr);
++        }
++        else {
++            tx.interrupted = true;
++        }
++        // On pushState, a same-instance forward traversal past `currentIdx` was truncated.
++        if (writeKind === 'push' && tx.owner === instanceHooks && tx.delta > 0 && tx.targetIndex > currentIdx) {
++            clearTimeout(tx.timer);
++            coord.activeTraversal = null;
++            coord.clearReconcile();
++            return;
++        }
++        // Build explicit cross-instance hop chain when interrupting another instance's in-flight go().
++        let fallbackHops = null;
++        if (coord.reconcile?.owner === instanceHooks && coord.reconcile.fallbackHops?.length) {
++            if (writeKind === 'push') {
++                fallbackHops = [...coord.reconcile.fallbackHops, { delta: 1, targetId: committedId }];
++            }
++            else if (writeKind === 'replace') {
++                const prevHops = coord.reconcile.fallbackHops;
++                const lastHop = prevHops[prevHops.length - 1];
++                fallbackHops = [
++                    ...prevHops.slice(0, -1),
++                    { delta: lastHop.delta, targetId: committedId },
++                ];
++            }
++        }
++        else if (tx.owner !== instanceHooks && tx.originId) {
++            if (writeKind === 'replace' && committedId === tx.originId) {
++                fallbackHops = [{ delta: -tx.delta, targetId: committedId }];
++            }
++            else if (writeKind === 'push') {
++                fallbackHops = [
++                    { delta: -tx.delta, targetId: tx.originId },
++                    { delta: 1, targetId: committedId },
++                ];
++            }
++        }
++        coord.reconcile = {
++            owner: instanceHooks,
++            targetId: committedId,
++            fallbackHops,
++            remaining: fallbackHops ? Math.min(fallbackHops.length + 2, MAX_RECONCILE_STEPS_CAP) : 0,
++            lastDistance: Infinity,
++        };
+     };
+     const history = {
+         get index() {
+             // We store an id in the state instead of an index
+             // Index could get out of sync with in-memory values if page reloads
+-            const id = window.history.state?.id;
+-            if (id) {
+-                const index = items.findIndex((item) => item.id === id);
+-                return index > -1 ? index : 0;
+-            }
+-            return 0;
++            const current = findBrowserIndex();
++            return current > -1 ? current : 0;
+         },
+-        get(index) {
+-            return items[index];
++        get(i) {
++            return items[i];
+         },
+         backIndex({ path }) {
++            const current = syncIndex();
+             // We need to find the index from the element before current to get closest path to go back to
+-            for (let i = index - 1; i >= 0; i--) {
++            for (let i = current - 1; i >= 0; i--) {
+                 const item = items[i];
+                 if (item?.path === path) {
+                     return i;
+@@ -45,44 +580,130 @@ function createMemoryHistory() {
+             return -1;
+         },
+         push({ path, state }) {
+-            interrupt();
++            const currentIdx = syncIndex();
+             const id = (0, non_secure_1.nanoid)();
+-            // When a new entry is pushed, all the existing entries after index will be inaccessible
+-            // So we remove any existing entries after the current index to clean them up
+-            items = items.slice(0, index + 1);
++            const prevItems = items;
++            const prevIndex = index;
++            const prevCommitVersion = commitVersion;
++            const prevTraversal = window[WINDOW_COORDINATOR_SYMBOL]?.activeTraversal ?? null;
++            // Commit in-memory history before native pushState so synchronous re-entry
++            // (e.g. Navigation API `currententrychange`) observes the committed entry;
++            // roll back if native pushState throws or is cancelled by Navigation API.
++            items = items.slice(0, currentIdx + 1);
+             items.push({ path, state, id });
+             index = items.length - 1;
+-            // We pass empty string for title because it's ignored in all browsers except safari
+-            // We don't store state object in history.state because:
+-            // - browsers have limits on how big it can be, and we don't control the size
+-            // - while not recommended, there could be non-serializable data in state
+-            window.history.pushState({ id }, '', path);
++            try {
++                // We pass empty string for title because it's ignored in all browsers except safari
++                // We don't store state object in history.state because:
++                // - browsers have limits on how big it can be, and we don't control the size
++                // - while not recommended, there could be non-serializable data in state
++                window.history.pushState({ id }, '', path);
++            }
++            catch (error) {
++                if (commitVersion === prevCommitVersion) {
++                    items = prevItems;
++                    index = prevIndex;
++                }
++                throw error;
++            }
++            if (commitVersion !== prevCommitVersion) {
++                return true;
++            }
++            if (window.history.state?.id !== id) {
++                // Native pushState was cancelled without throwing (e.g. navigate preventDefault).
++                items = prevItems;
++                index = prevIndex;
++                return false;
++            }
++            commitVersion += 1;
++            const coord = window[WINDOW_COORDINATOR_SYMBOL];
++            if (coord && (prevTraversal === null || coord.activeTraversal === prevTraversal)) {
++                armReconcileAfterWrite(coord, id, 'push', currentIdx);
++                coord.syncListeners();
++            }
++            return true;
+         },
+         replace({ path, state }) {
+-            interrupt();
+             const id = window.history.state?.id ?? (0, non_secure_1.nanoid)();
+             // Need to keep the hash part of the path if there was no previous history entry
+             // or the previous history entry had the same path
+             let pathWithHash = path;
+             const hash = pathWithHash.includes('#') ? '' : location.hash;
+-            if (!items.length || items.findIndex((item) => item.id === id) < 0) {
++            const existingIndex = items.findIndex((item) => item.id === id);
++            const isFresh = !items.length || existingIndex < 0;
++            if (isFresh || items[existingIndex]?.path === path) {
++                pathWithHash = pathWithHash + hash;
++            }
++            const prevItems = items;
++            const prevIndex = index;
++            const prevCommitVersion = commitVersion;
++            const prevTraversal = window[WINDOW_COORDINATOR_SYMBOL]?.activeTraversal ?? null;
++            if (isFresh) {
+                 // There are two scenarios for creating an array with only one history record:
+                 // - When loaded id not found in the items array, this function by default will replace
+                 //   the first item. We need to keep only the new updated object, otherwise it will break
+                 //   the page when navigating forward in history.
+                 // - This is the first time any state modifications are done
+                 //   So we need to push the entry as there's nothing to replace
+-                pathWithHash = pathWithHash + hash;
+                 items = [{ path: pathWithHash, state, id }];
+                 index = 0;
+             }
+             else {
+-                if (items[index]?.path === path) {
+-                    pathWithHash = pathWithHash + hash;
++                items = items.slice();
++                items[existingIndex] = { path, state, id };
++                index = existingIndex;
++            }
++            const nav = window.navigation;
++            const canTrackEntryChange = typeof nav?.addEventListener === 'function' &&
++                typeof nav?.removeEventListener === 'function';
++            let entryChanged = !canTrackEntryChange;
++            const onCurrentEntryChange = () => {
++                entryChanged = true;
++            };
++            if (canTrackEntryChange) {
++                nav.addEventListener('currententrychange', onCurrentEntryChange);
++            }
++            try {
++                window.history.replaceState({ id }, '', pathWithHash);
++            }
++            catch (error) {
++                if (commitVersion === prevCommitVersion) {
++                    items = prevItems;
++                    index = prevIndex;
++                }
++                throw error;
++            }
++            finally {
++                if (canTrackEntryChange) {
++                    nav.removeEventListener('currententrychange', onCurrentEntryChange);
+                 }
+-                items[index] = { path, state, id };
+             }
+-            window.history.replaceState({ id }, '', pathWithHash);
++            if (commitVersion !== prevCommitVersion) {
++                return true;
++            }
++            if (!entryChanged || !didNativeReplaceApply(id, pathWithHash)) {
++                // Native replaceState was cancelled without throwing (e.g. navigate preventDefault).
++                items = prevItems;
++                index = prevIndex;
++                return false;
++            }
++            commitVersion += 1;
++            const coord = window[WINDOW_COORDINATOR_SYMBOL];
++            if (coord && (prevTraversal === null || coord.activeTraversal === prevTraversal)) {
++                if (isFresh && coord.activeTraversal?.owner === instanceHooks) {
++                    const interruptErr = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                    coord.rejectQueuedGo(interruptErr);
++                    coord.rejectEntry(coord.activeTraversal, interruptErr);
++                    clearTimeout(coord.activeTraversal.timer);
++                    coord.activeTraversal = null;
++                    coord.clearReconcile();
++                }
++                else {
++                    armReconcileAfterWrite(coord, id, 'replace', existingIndex);
++                }
++                coord.syncListeners();
++            }
++            return true;
+         },
+         // `history.go(n)` is asynchronous, there are couple of things to keep in mind:
+         // - it won't do anything if we can't go `n` steps, the `popstate` event won't fire.
+@@ -90,96 +711,100 @@ function createMemoryHistory() {
+         // - the `popstate` event fires before the next frame after calling `history.go(n)`.
+         // This method differs from `history.go(n)` in the sense that it'll go back as many steps it can.
+         go(n) {
+-            interrupt();
++            if (typeof n !== 'number' || !Number.isFinite(n)) {
++                return;
++            }
++            const step = Math.trunc(n);
++            if (step === 0) {
++                return;
++            }
++            const coord = getWindowCoordinator();
++            if (coord.activeTraversal !== null) {
++                coord.clearReconcile();
++                const interruptErr = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++                if (coord.activeTraversal.kind === 'go') {
++                    coord.rejectEntry(coord.activeTraversal, interruptErr);
++                }
++                else {
++                    coord.activeTraversal.interrupted = true;
++                }
++                coord.rejectQueuedGo(interruptErr);
++                return new Promise((resolve, reject) => {
++                    coord.queuedGo = { owner: instanceHooks, step, resolve, reject };
++                });
++            }
++            const originIndex = syncIndex();
++            const lastItemIndex = items.length - 1;
++            if (lastItemIndex < 0) {
++                return;
++            }
+             // To guard against unexpected navigation out of the app we will assume that browser history is only as deep as the length of our memory
+             // history. If we don't have an item to navigate to then update our index and navigate as far as we can without taking the user out of the app.
+-            const nextIndex = index + n;
+-            const lastItemIndex = items.length - 1;
+-            if (n < 0 && !items[nextIndex]) {
++            const nextIndex = originIndex + step;
++            let clamped = step;
++            if (step < 0 && !items[nextIndex]) {
+                 // Attempted to navigate beyond the first index. Negating the current index will align the browser history with the first item.
+-                n = -index;
+-                index = 0;
++                clamped = -originIndex;
+             }
+-            else if (n > 0 && nextIndex > lastItemIndex) {
++            else if (step > 0 && nextIndex > lastItemIndex) {
+                 // Attempted to navigate past the last index. Calculate how many indices away from the last index and go there.
+-                n = lastItemIndex - index;
+-                index = lastItemIndex;
+-            }
+-            else {
+-                index = nextIndex;
++                clamped = lastItemIndex - originIndex;
+             }
+-            if (n === 0) {
++            clamped = clampDeltaToNavigationApi(clamped);
++            const targetIndex = Math.max(0, Math.min(lastItemIndex, originIndex + clamped));
++            if (clamped === 0) {
++                coord.syncListeners();
+                 return;
+             }
+-            // When we call `history.go`, `popstate` will fire when there's history to go back to
+-            // So we need to somehow handle following cases:
+-            // - There's history to go back, `history.go` is called, and `popstate` fires
+-            // - `history.go` is called multiple times, we need to resolve on respective `popstate`
+-            // - No history to go back, but `history.go` was called, browser has no API to detect it
++            coord.clearReconcile();
++            const originId = items[originIndex]?.id ?? window.history.state?.id ?? null;
++            const targetId = items[targetIndex]?.id ?? null;
+             return new Promise((resolve, reject) => {
+-                const done = (interrupted) => {
+-                    clearTimeout(timer);
+-                    if (interrupted) {
+-                        reject(new Error('History was changed during navigation.'));
+-                        return;
+-                    }
+-                    // There seems to be a bug in Chrome regarding updating the title
+-                    // If we set a title just before calling `history.go`, the title gets lost
+-                    // However the value of `document.title` is still what we set it to
+-                    // It's just not displayed in the tab bar
+-                    // To update the tab bar, we need to reset the title to something else first (e.g. '')
+-                    // And set the title to what it was before so it gets applied
+-                    // It won't work without setting it to empty string coz otherwise title isn't changing
+-                    // Which means that the browser won't do anything after setting the title
+-                    const { title } = window.document;
+-                    window.document.title = '';
+-                    window.document.title = title;
+-                    resolve();
+-                };
+-                pending.push({ ref: done, cb: done });
+-                // If navigation didn't happen within 100ms, assume that it won't happen
+-                // This may not be accurate, but hopefully it won't take so much time
+-                // In Chrome, navigation seems to happen instantly in next microtask
+-                // But on Firefox, it seems to take much longer, around 50ms from our testing
+-                // We're using a hacky timeout since there doesn't seem to be way to know for sure
+-                const timer = setTimeout(() => {
+-                    const foundIndex = pending.findIndex((it) => it.ref === done);
+-                    if (foundIndex > -1) {
+-                        pending[foundIndex]?.cb();
+-                        pending.splice(foundIndex, 1);
+-                    }
+-                    index = this.index;
+-                }, 100);
+-                const onPopState = () => {
+-                    // Fix createMemoryHistory.index variable's value
+-                    // as it may go out of sync when navigating in the browser.
+-                    index = this.index;
+-                    const last = pending.pop();
+-                    window.removeEventListener('popstate', onPopState);
+-                    last?.cb();
+-                };
+-                window.addEventListener('popstate', onPopState);
+-                window.history.go(n);
++                coord.dispatchNativeTraversal({
++                    owner: instanceHooks,
++                    kind: 'go',
++                    delta: clamped,
++                    originId,
++                    targetIndex,
++                    targetId,
++                    resolve,
++                    reject,
++                });
+             });
+         },
+         // The `popstate` event is triggered when history changes, except `pushState` and `replaceState`
+         // If we call `history.go(n)` ourselves, we don't want it to trigger the listener
+         // Here we normalize it so that only external changes (e.g. user pressing back/forward) trigger the listener
+         listen(listener) {
+-            const onPopState = () => {
+-                // Fix createMemoryHistory.index variable's value
+-                // as it may go out of sync when navigating in the browser.
+-                index = this.index;
+-                if (pending.length) {
+-                    // This was triggered by `history.go(n)`, we shouldn't call the listener
+-                    return;
++            const token = { fn: listener };
++            listenerEntries.push(token);
++            syncCoordinatorRegistration();
++            return () => {
++                const pos = listenerEntries.indexOf(token);
++                if (pos > -1) {
++                    listenerEntries.splice(pos, 1);
+                 }
+-                listener();
++                syncCoordinatorRegistration();
+             };
+-            window.addEventListener('popstate', onPopState);
+-            return () => window.removeEventListener('popstate', onPopState);
++        },
++        cancelPending() {
++            const coord = window[WINDOW_COORDINATOR_SYMBOL];
++            if (!coord) {
++                return;
++            }
++            const err = makeHistoryError('History was changed during navigation.', 'INTERRUPTED');
++            coord.rejectQueuedGo(err, instanceHooks);
++            if (coord.activeTraversal?.owner === instanceHooks) {
++                // Reject caller promise, but keep coordinator ownership of the in-flight
++                // browser traversal until it actually lands or times out.
++                coord.rejectEntry(coord.activeTraversal, err);
++            }
++            if (coord.reconcile?.owner === instanceHooks) {
++                coord.clearReconcile();
++            }
++            coord.syncListeners();
+         },
+     };
+     return history;
+ }
+-//# sourceMappingURL=createMemoryHistory.js.map
+\ No newline at end of file
++//# sourceMappingURL=createMemoryHistory.js.map
+diff --git a/node_modules/expo-router/build/react-navigation/native/useLinking.js b/node_modules/expo-router/build/react-navigation/native/useLinking.js
+index ace61b9..586e72f 100644
+--- a/node_modules/expo-router/build/react-navigation/native/useLinking.js
++++ b/node_modules/expo-router/build/react-navigation/native/useLinking.js
+@@ -78,7 +78,9 @@ const findMatchingState = (a, b) => {
+ const series = (cb) => {
+     let queue = Promise.resolve();
+     const callback = () => {
+-        queue = queue.then(cb);
++        queue = queue.then(cb).catch((error) => {
++            console.warn('An error occurred while syncing browser history:', error);
++        });
+     };
+     return callback;
+ };
+@@ -162,6 +164,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+     const previousIndexRef = React.useRef(undefined);
+     const previousStateRef = React.useRef(undefined);
+     const pendingPopStatePathRef = React.useRef(undefined);
++    const failedTargetStateRef = React.useRef(undefined);
+     React.useEffect(() => {
+         previousIndexRef.current = history.index;
+         return history.listen(() => {
+@@ -169,6 +172,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+             if (!navigation || !enabled) {
+                 return;
+             }
++            failedTargetStateRef.current = undefined;
+             const { location } = window;
+             const path = location.pathname + location.search;
+             const index = history.index;
+@@ -224,6 +228,7 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+         if (!enabled) {
+             return;
+         }
++        let isActive = true;
+         const getPathForRoute = (route, state) => {
+             let path;
+             // If the `route` object contains a `path`, use that path as long as `route.name` and `params` still match
+@@ -262,15 +267,14 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+             if (state) {
+                 const route = (0, core_1.findFocusedRoute)(state);
+                 const path = getPathForRoute(route, state);
+-                if (previousStateRef.current === undefined) {
++                if (history.replace({ path, state }) !== false && previousStateRef.current === undefined) {
+                     previousStateRef.current = state;
+                 }
+-                history.replace({ path, state });
+             }
+         }
+         const onStateChange = async () => {
+             const navigation = ref.current;
+-            if (!navigation || !enabled) {
++            if (!isActive || !navigation || !enabled) {
+                 return;
+             }
+             const previousState = previousStateRef.current;
+@@ -279,10 +283,14 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+             if (!state) {
+                 return;
+             }
++            if (failedTargetStateRef.current !== undefined &&
++                state === failedTargetStateRef.current) {
++                return;
++            }
++            failedTargetStateRef.current = undefined;
+             const pendingPath = pendingPopStatePathRef.current;
+             const route = (0, core_1.findFocusedRoute)(state);
+             const path = getPathForRoute(route, state);
+-            previousStateRef.current = state;
+             pendingPopStatePathRef.current = undefined;
+             // To detect the kind of state change, we need to:
+             // - Find the common focused navigation state in previous and current state
+@@ -301,7 +309,9 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+                 if (historyDelta > 0) {
+                     // If history length is increased, we should pushState
+                     // Note that path might not actually change here, for example, drawer open should pushState
+-                    history.push({ path, state });
++                    if (history.push({ path, state }) !== false) {
++                        previousStateRef.current = state;
++                    }
+                 }
+                 else if (historyDelta < 0) {
+                     // If history length is decreased, i.e. entries were removed, we want to go back
+@@ -321,28 +331,63 @@ function useLinking(ref, { enabled = true, config, getStateFromPath = core_1.get
+                             // Usually this shouldn't happen and this is a fallback for that
+                             await history.go(historyDelta);
+                         }
++                        if (!isActive || !ref.current || !enabled) {
++                            return;
++                        }
+                         // Store the updated state as well as fix the path if incorrect
+-                        history.replace({ path, state });
++                        if (history.replace({ path, state }) !== false) {
++                            previousStateRef.current = state;
++                        }
++                        else {
++                            const landedRecord = history.get(history.index);
++                            if (landedRecord?.state) {
++                                previousStateRef.current = landedRecord.state;
++                            }
++                        }
+                     }
+                     catch (e) {
+-                        // The navigation was interrupted
++                        // Traversal failed or was blocked: keep `previousStateRef` at the last
++                        // confirmed browser state and re-sync navigation when not superseded.
++                        if (!isActive || !ref.current || !enabled) {
++                            return;
++                        }
++                        if (e?.code && e.code !== 'INTERRUPTED') {
++                            failedTargetStateRef.current = state;
++                            if (ref.current.getRootState() === state) {
++                                const browserPath = window.location.pathname + window.location.search;
++                                const record = history.get(history.index);
++                                if (record?.path === browserPath && record?.state && browserPath !== path) {
++                                    pendingPopStatePathRef.current = browserPath;
++                                    ref.current.resetRoot(record.state);
++                                }
++                            }
++                        }
+                     }
+                 }
+                 else {
+                     // If history length is unchanged, we want to replaceState
+-                    history.replace({ path, state });
++                    if (history.replace({ path, state }) !== false) {
++                        previousStateRef.current = state;
++                    }
+                 }
+             }
+             else {
+                 // If no common navigation state was found, assume it's a replace
+                 // This would happen if the user did a reset/conditionally changed navigators
+-                history.replace({ path, state });
++                if (history.replace({ path, state }) !== false) {
++                    previousStateRef.current = state;
++                }
+             }
+         };
+         // We debounce onStateChange coz we don't want multiple state changes to be handled at one time
+         // This could happen since `history.go(n)` is asynchronous
+         // If `pushState` or `replaceState` were called before `history.go(n)` completes, it'll mess stuff up
+-        return ref.current?.addListener('state', (0, exports.series)(onStateChange));
++        const unsubscribe = ref.current?.addListener('state', (0, exports.series)(onStateChange));
++        return () => {
++            isActive = false;
++            unsubscribe?.();
++            history.cancelPending?.();
++        };
+     }, [enabled, history, ref]);
+     return {
+         getInitialState,

@@ -15,6 +15,15 @@ const patchedPackages = [
     nodeModulesPath: "node_modules/expo-modules-core",
     patchPrefix: "expo-modules-core+",
   },
+  // Web history traversal & linking lifecycle: serialize native history.go() traversals with
+  // target-ID verification, fail-closed timeout & route-leave-guard coordination, bounded
+  // reconciliation that notifies consumers on failure, re-entrancy/throw safety, independent
+  // listen() subscriptions, unmount cleanup, and series() error recovery across both fork and
+  // vendored react-navigation copies. Remove once upstream expo-router fixes these.
+  {
+    nodeModulesPath: "node_modules/expo-router",
+    patchPrefix: "expo-router+",
+  },
   // Registry cleanup: remove after react-native-unistyles ships
   // https://github.com/jpudysz/react-native-unistyles/pull/1203.
   // Adaptive themes: keep until colorScheme reads no longer consume listener-owned media changes.

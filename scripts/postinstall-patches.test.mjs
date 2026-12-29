@@ -440,3 +440,55 @@ test("patched react-native-gesture-handler Android root view passes mouse button
   const extensions = readFileSync(path.resolve(gestureHandlerDir, "react/Extensions.kt"), "utf8");
   assert.match(extensions, /fun MotionEvent\.isButtonAction\(\)[\s\S]*?ACTION_BUTTON_PRESS/);
 });
+
+test("patched expo-router createMemoryHistory and useLinking enforce serialization, cancelPending, and series recovery", async () => {
+  const nodeRequire = createRequire(import.meta.url);
+  for (const modPath of [
+    "expo-router/build/fork/createMemoryHistory",
+    "expo-router/build/react-navigation/native/createMemoryHistory",
+  ]) {
+    const { createMemoryHistory } = nodeRequire(modPath);
+    const history = createMemoryHistory();
+    assert.equal(typeof history.cancelPending, "function", `${modPath} must expose cancelPending`);
+  }
+  const forkLinkingSource = readFileSync(
+    path.resolve("node_modules/expo-router/build/fork/useLinking.js"),
+    "utf8",
+  );
+  assert.match(
+    forkLinkingSource,
+    /history\.get\(nextIndex\)/,
+    "fork/useLinking.js must look up backIndex entry by positive nextIndex",
+  );
+  for (const relPath of [
+    "node_modules/expo-router/build/fork/useLinking.js",
+    "node_modules/expo-router/build/react-navigation/native/useLinking.js",
+  ]) {
+    const code = readFileSync(path.resolve(relPath), "utf8");
+    const moduleObj = { exports: {} };
+    const warnings = [];
+    const sandbox = {
+      exports: moduleObj.exports,
+      module: moduleObj,
+      console: { ...console, warn: (...args) => warnings.push(args.join(" ")) },
+      require: (id) => (id === "fast-deep-equal" ? () => true : {}),
+    };
+    vm.runInNewContext(code, sandbox, { filename: relPath });
+    const { series } = moduleObj.exports;
+    assert.equal(typeof series, "function", `${relPath} must export series`);
+    const ran = [];
+    let shouldThrow = true;
+    const enqueue = series(async () => {
+      if (shouldThrow) {
+        shouldThrow = false;
+        throw new Error("boom");
+      }
+      ran.push("ok");
+    });
+    enqueue();
+    enqueue();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(ran, ["ok"], `${relPath} series() must recover after a rejected callback`);
+    assert.equal(warnings.length, 1);
+  }
+});
