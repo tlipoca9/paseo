@@ -35,6 +35,7 @@ import type {
   McpToolsListPayload,
   QueuedAgentMessagePayload,
 } from "@getpaseo/protocol/messages";
+import { normalizeAgentMessageNotification } from "@getpaseo/protocol/agent-notification";
 import { assertValidOrderedQueueIds } from "@getpaseo/protocol/agent-queue-reorder";
 import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
 import {
@@ -750,6 +751,19 @@ export interface SendMessageOptions {
    * interrupt and may also pass steer or queue.
    */
   activeTurnBehavior?: AgentActiveTurnBehavior;
+  images?: Array<{ data: string; mimeType: string }>;
+  attachments?: SendAgentMessageRequest["attachments"];
+}
+
+export interface NotifyAgentOptions {
+  /** Short single-line label for queue and timeline display (<= 120 chars). */
+  label?: string;
+  /** Logical event source identifier (<= 80 chars, e.g. a plugin id). */
+  source?: string;
+  messageId?: string;
+  /** Defaults to "steer" (steer when supported & safe, otherwise queue without interrupting). */
+  activeTurnBehavior?: "steer" | "queue";
+  sessionMode?: string;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: SendAgentMessageRequest["attachments"];
 }
@@ -5087,6 +5101,67 @@ export class DaemonClientCore {
     });
     if (!payload.accepted) {
       throw new Error(payload.error ?? "sendAgentMessage rejected");
+    }
+    return {
+      ...(payload.deliveryStatus ? { deliveryStatus: payload.deliveryStatus } : {}),
+      ...(payload.activeTurnBehavior ? { activeTurnBehavior: payload.activeTurnBehavior } : {}),
+      ...(payload.guidance ? { guidance: payload.guidance } : {}),
+      ...(payload.messageId ? { messageId: payload.messageId } : {}),
+    };
+  }
+
+  async notifyAgent(
+    agentId: string,
+    text: string,
+    options: NotifyAgentOptions = {},
+  ): Promise<AgentMessageReceipt> {
+    if (this.lastServerInfoMessage?.features?.agentMessageNotifications !== true) {
+      throw new Error("Update the Paseo host to send agent notifications.");
+    }
+    if (
+      options.activeTurnBehavior !== undefined &&
+      options.activeTurnBehavior !== "steer" &&
+      options.activeTurnBehavior !== "queue"
+    ) {
+      throw new Error('Notification messages cannot use activeTurnBehavior "interrupt".');
+    }
+    const notification = normalizeAgentMessageNotification({
+      ...(options.label !== undefined ? { label: options.label } : {}),
+      ...(options.source !== undefined ? { source: options.source } : {}),
+    });
+    const requestId = this.createRequestId();
+    const messageId = options.messageId ?? crypto.randomUUID();
+    const message = this.codec.parseInbound({
+      type: "send_agent_message_request",
+      requestId,
+      agentId,
+      text,
+      notification,
+      sessionMode: options.sessionMode,
+      ...(messageId ? { messageId } : {}),
+      ...(options.activeTurnBehavior !== undefined
+        ? { activeTurnBehavior: options.activeTurnBehavior }
+        : {}),
+      images: options.images,
+      attachments: options.attachments,
+    });
+    const payload = await this.sendRequest({
+      requestId,
+      message,
+      timeout: SEND_AGENT_MESSAGE_TIMEOUT_MS,
+      options: { skipQueue: true },
+      select: (msg) => {
+        if (msg.type !== "send_agent_message_response") {
+          return null;
+        }
+        if (msg.payload.requestId !== requestId) {
+          return null;
+        }
+        return msg.payload;
+      },
+    });
+    if (!payload.accepted) {
+      throw new Error(payload.error ?? "notifyAgent rejected");
     }
     return {
       ...(payload.deliveryStatus ? { deliveryStatus: payload.deliveryStatus } : {}),

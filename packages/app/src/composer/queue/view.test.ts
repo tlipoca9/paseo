@@ -147,6 +147,44 @@ describe("presentQueue", () => {
     ]);
   });
 
+  it("renders external notifications with label, source fallback, or default label and disables Edit", () => {
+    const rows = present([
+      item("n1", {
+        text: "  Remote job\ncompleted  ",
+        sender: { kind: "notification", label: "any62 · race test", source: "paseo-remote-exec" },
+      }),
+      item("n2", {
+        text: "Done",
+        sender: { kind: "notification", source: "paseo-bg-shell" },
+      }),
+      item("n3", {
+        text: "Plain notice",
+        sender: { kind: "notification" },
+      }),
+    ]).rows;
+
+    expect(rows).toMatchObject([
+      {
+        icon: "notification",
+        label: "any62 · race test",
+        preview: "Remote job completed",
+        canEdit: false,
+      },
+      {
+        icon: "notification",
+        label: "paseo-bg-shell",
+        preview: "Done",
+        canEdit: false,
+      },
+      {
+        icon: "notification",
+        label: "Notification",
+        preview: "Plain notice",
+        canEdit: false,
+      },
+    ]);
+  });
+
   it("disables a row that is dispatching or already running a command", () => {
     const rows = present([item("a", { state: "dispatching" }), item("b"), item("c")], {
       busy: ["b"],

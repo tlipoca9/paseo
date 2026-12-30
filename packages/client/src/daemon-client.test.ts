@@ -12281,4 +12281,84 @@ describe("agent activity stop RPC", () => {
       message: "No response to agent.activity.stop.request after 25ms",
     });
   });
+
+  test("notifyAgent enforces agentMessageNotifications capability, input validation, and wire payload", async () => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://localhost:1234",
+      clientId: "test-notify-client",
+      transportFactory: () => mock.transport,
+      logger: createMockLogger(),
+    });
+    const connectPromise = client.connect();
+    mock.triggerOpen({ features: { agentMessageNotifications: false } });
+    await connectPromise;
+
+    await expect(client.notifyAgent("agent-a", "Job finished")).rejects.toThrow(
+      "Update the Paseo host to send agent notifications.",
+    );
+    expect(mock.sent).toHaveLength(0);
+
+    // Re-open with capability enabled
+    mock.triggerOpen({ features: { agentMessageNotifications: true } });
+
+    await expect(
+      client.notifyAgent("agent-a", "Job finished", {
+        activeTurnBehavior: "interrupt" as unknown as "steer",
+      }),
+    ).rejects.toThrow('Notification messages cannot use activeTurnBehavior "interrupt".');
+    await expect(
+      client.notifyAgent("agent-a", "Job finished", { label: "   " }),
+    ).rejects.toThrow("Notification label must be non-empty single-line text");
+    await expect(
+      client.notifyAgent("agent-a", "Job finished", { label: "bad\nline" }),
+    ).rejects.toThrow("Notification label must be non-empty single-line text");
+    await expect(
+      client.notifyAgent("agent-a", "Job finished", { label: "\nvalid\t" }),
+    ).rejects.toThrow("Notification label must be non-empty single-line text");
+    await expect(
+      client.notifyAgent("agent-a", "Job finished", { source: "\tbad" }),
+    ).rejects.toThrow("Notification source must be non-empty single-line text");
+    await expect(
+      client.notifyAgent("agent-a", "Job finished", { source: "a".repeat(81) }),
+    ).rejects.toThrow("Notification source must be non-empty single-line text");
+    expect(mock.sent).toHaveLength(0);
+
+    const pending = client.notifyAgent("agent-a", "Job finished", {
+      messageId: "notif-1",
+      label: "  any62 · test  ",
+      source: "  paseo-remote-exec ",
+    });
+    const req = parseSentFrame(mock.sent.at(-1));
+    expect(req).toEqual({
+      type: "send_agent_message_request",
+      requestId: req.requestId,
+      agentId: "agent-a",
+      text: "Job finished",
+      messageId: "notif-1",
+      notification: {
+        label: "any62 · test",
+        source: "paseo-remote-exec",
+      },
+    });
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "send_agent_message_response",
+        payload: {
+          requestId: req.requestId,
+          agentId: "agent-a",
+          accepted: true,
+          deliveryStatus: "queued",
+          activeTurnBehavior: "steer",
+          messageId: "notif-1",
+          error: null,
+        },
+      }),
+    );
+    await expect(pending).resolves.toMatchObject({
+      deliveryStatus: "queued",
+      activeTurnBehavior: "steer",
+      messageId: "notif-1",
+    });
+  });
 });

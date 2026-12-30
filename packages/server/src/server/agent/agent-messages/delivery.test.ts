@@ -1,4 +1,8 @@
-import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
+import {
+  AgentPermissionPendingError,
+  AgentTurnBusyError,
+  AgentTurnChangedError,
+} from "../agent-prompt.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4136,4 +4140,645 @@ test("reorder updates dispatch order, ignores no-op notifications, rejects close
 
   await delivery.close();
   await expect(delivery.reorder("agent-1", ["h1"])).rejects.toThrow("closed");
+});
+
+test("external notifications coalesce in quiet window, steer safely, and isolate policies", async () => {
+  const clock = createClock();
+  let running = true;
+  let canSteer = true;
+  const listeners = new Set<(id: string) => void>();
+  const dispatches: Array<{
+    ids: readonly string[];
+    behavior: string;
+    replaceRunning: boolean;
+    clearPendingPermissions: boolean;
+    unarchive: boolean;
+  }> = [];
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteer: () => canSteer,
+    tryRunOutOfBand: async (request) => {
+      if (request.messageIds.some((id) => id.startsWith("n"))) {
+        throw new Error("external notifications must never be offered out-of-band");
+      }
+      return false;
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      dispatches.push({
+        ids: request.messageIds,
+        behavior: request.activeTurnBehavior,
+        replaceRunning: request.replaceRunning,
+        clearPendingPermissions: request.clearPendingPermissions,
+        unarchive: request.unarchive,
+      });
+      return running ? "steered" : "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  // Two external notifications (including one starting with /compact) coalesce in quiet window
+  const n1 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n1",
+    source: { kind: "notification", label: "any62 · test", source: "paseo-remote-exec" },
+    text: "/compact",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  expect(delivery.hasPending("agent-1", { includeNotifications: false })).toBe(true);
+  clock.advance(1000);
+  const n2 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n2",
+    source: { kind: "notification", label: "any64 · test", source: "paseo-remote-exec" },
+    text: "job 2 finished",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(2000);
+  await Promise.all([n1.dispatched, n2.dispatched]);
+
+  expect(dispatches).toEqual([
+    {
+      ids: ["n1", "n2"],
+      behavior: "steer",
+      replaceRunning: false,
+      clearPendingPermissions: false,
+      unarchive: false,
+    },
+  ]);
+
+  // Explicit queue notification is NOT dragged into a later steer notification
+  const nQueue = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-queue",
+    source: { kind: "notification", label: "queued" },
+    text: "wait for turn end",
+    activeTurnBehavior: "queue",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  const nSteer = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-steer",
+    source: { kind: "notification", label: "steered" },
+    text: "steer now",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(2000);
+  await nSteer.dispatched;
+  expect(dispatches.at(-1)?.ids).toEqual(["n-steer"]);
+
+  // Turning idle dispatches the explicit queue notification alone
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await nQueue.dispatched;
+  expect(dispatches.at(-1)?.ids).toEqual(["n-queue"]);
+
+  // Mixed batch isolation: notification (unarchive: false) does not merge with agent-message (unarchive: true),
+  // and later agent steer retains its own urgency.
+  running = true;
+  const nMixed = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-mixed",
+    source: { kind: "notification", label: "notice" },
+    text: "notice",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  const aMixed = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "a-mixed",
+    source: { kind: "agent-message", agentId: "peer-1" },
+    text: "peer message",
+    activeTurnBehavior: "steer",
+    unarchive: true,
+    clearPendingPermissions: false,
+  });
+  await Promise.all([nMixed.dispatched, aMixed.dispatched]);
+  expect(dispatches.slice(-2)).toEqual([
+    {
+      ids: ["n-mixed"],
+      behavior: "steer",
+      replaceRunning: false,
+      clearPendingPermissions: false,
+      unarchive: false,
+    },
+    {
+      ids: ["a-mixed"],
+      behavior: "steer",
+      replaceRunning: false,
+      clearPendingPermissions: false,
+      unarchive: true,
+    },
+  ]);
+
+  // Non-steerable provider queues notification without interrupting
+  canSteer = false;
+  const nNoSteer = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-nosteer",
+    source: { kind: "notification", label: "cursor-safe" },
+    text: "wait safely",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  expect(nNoSteer.activeTurnBehavior).toBe("queue");
+  clock.advance(2500);
+  expect(dispatches.at(-1)?.ids).toEqual(["a-mixed"]);
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await nNoSteer.dispatched;
+  expect(dispatches.at(-1)?.ids).toEqual(["n-nosteer"]);
+
+  await delivery.close();
+});
+
+test("pending permissions block notification dispatch (idle and running) and recover on resolution", async () => {
+  const clock = createClock();
+  let running = false;
+  let pendingPermission = true;
+  let injectRaceErrorOnce = false;
+  let resolveRaceTriggered!: () => void;
+  const raceTriggered = new Promise<void>((resolve) => {
+    resolveRaceTriggered = resolve;
+  });
+  const listeners = new Set<(id: string) => void>();
+  const dispatched: Array<readonly string[]> = [];
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteer: () => true,
+    hasPendingPermission: () => pendingPermission,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      if (injectRaceErrorOnce) {
+        injectRaceErrorOnce = false;
+        pendingPermission = true;
+        resolveRaceTriggered();
+        throw new AgentPermissionPendingError("pending approval arrived during start");
+      }
+      dispatched.push(request.messageIds);
+      return running ? "steered" : "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  // Idle agent with pending plan approval (e.g. Codex plan mode): notification MUST wait
+  const nIdle = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-idle-perm",
+    source: { kind: "notification", label: "idle-perm" },
+    text: "remote done",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(5000);
+  expect(dispatched).toEqual([]);
+
+  // Resolving pending permission immediately wakes and dispatches without dropping the message
+  pendingPermission = false;
+  for (const listener of listeners) listener("agent-1");
+  await nIdle.dispatched;
+  expect(dispatched).toEqual([["n-idle-perm"]]);
+
+  // Running turn: race raises AgentPermissionPendingError -> hands back preserving steer urgency
+  running = true;
+  injectRaceErrorOnce = true;
+  const nRace = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-race-perm",
+    source: { kind: "notification", label: "race-perm" },
+    text: "remote done during race",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(2000);
+  await raceTriggered;
+  // Let handleDispatchError finish handBack before resolving the pending permission
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(dispatched).toEqual([["n-idle-perm"]]);
+
+  // Clearing permission while turn is still running steers immediately
+  pendingPermission = false;
+  for (const listener of listeners) listener("agent-1");
+  await nRace.dispatched;
+  expect(dispatched).toEqual([["n-idle-perm"], ["n-race-perm"]]);
+
+  await delivery.close();
+});
+
+test("external notifications stay held after Stop and never reopen held human prompts on withdrawal", async () => {
+  const clock = createClock();
+  let running = true;
+  const stopListeners = new Set<(id: string) => void>();
+  const dispatched: Array<readonly string[]> = [];
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteer: () => true,
+    onStop: (listener) => {
+      stopListeners.add(listener);
+      return () => stopListeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      dispatched.push(request.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "human-1",
+    text: "queued human prompt",
+    activeTurnBehavior: "queue",
+  });
+  // Stop holds the queue
+  for (const stop of stopListeners) stop("agent-1");
+  running = false;
+  expect(delivery.isHeld("agent-1")).toBe(true);
+
+  // Notification arriving while held stays held
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "notif-held-1",
+    source: { kind: "notification", label: "remote" },
+    text: "done",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(5000);
+  expect(delivery.isHeld("agent-1")).toBe(true);
+  expect(dispatched).toEqual([]);
+
+  // Even if an agent message temporarily opens collecting, a notification arriving while held
+  // items exist is marked held so withdrawing the agent message restores the Stop hold.
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "agent-temp",
+    source: { kind: "agent-message", agentId: "peer-1" },
+    text: "temp",
+    activeTurnBehavior: "queue",
+  });
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "notif-held-2",
+    source: { kind: "notification", label: "remote-2" },
+    text: "done 2",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  await delivery.withdraw("agent-1", "agent-temp");
+  expect(delivery.isHeld("agent-1")).toBe(true);
+  clock.advance(5000);
+  expect(dispatched).toEqual([]);
+
+  await delivery.close();
+});
+
+test("three interleaved policy groups [n1, f, n2] all steer in FIFO order without dropping n2 urgency", async () => {
+  const clock = createClock();
+  const dispatched: Array<{ ids: readonly string[]; behavior?: string }> = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => true,
+    canSteer: () => true,
+    dispatch: async (request) => {
+      dispatched.push({ ids: request.messageIds, behavior: request.activeTurnBehavior });
+      return "steered";
+    },
+    subscribe: () => () => {},
+    schedule: clock.schedule,
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n1",
+    source: { kind: "notification", label: "job 1" },
+    text: "n1",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "f",
+    source: { kind: "agent-notification", agentId: "child", event: "finished" },
+    text: "f",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n2",
+    source: { kind: "notification", label: "job 2" },
+    text: "n2",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+
+  clock.advance(2000);
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(dispatched).toEqual([
+    { ids: ["n1"], behavior: "steer" },
+    { ids: ["f"], behavior: "steer" },
+    { ids: ["n2"], behavior: "steer" },
+  ]);
+  expect(delivery.hasPending("agent-1")).toBe(false);
+  await delivery.close();
+});
+
+test("direct provider switch does not prematurely steer queued or busy-downgraded notifications while running", async () => {
+  const clock = createClock();
+  let running = true;
+  const listeners = new Set<(id: string) => void>();
+  const fireState = () => {
+    for (const listener of listeners) listener("agent-1");
+  };
+  let busyOnce = true;
+  const dispatched: Array<{
+    ids: readonly string[];
+    behavior?: string;
+    replace?: boolean;
+    switchTo?: string;
+  }> = [];
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => running,
+    canSteer: () => true,
+    dispatch: async (request) => {
+      if (busyOnce && request.messageIds.includes("n-busy")) {
+        busyOnce = false;
+        throw new AgentTurnBusyError("turn busy");
+      }
+      dispatched.push({
+        ids: request.messageIds,
+        behavior: request.activeTurnBehavior,
+        replace: request.replaceRunning,
+        switchTo: request.providerSwitch?.provider,
+      });
+      return request.providerSwitch ? "turn_started" : "steered";
+    },
+    subscribe: (onSettled) => {
+      listeners.add(onSettled);
+      return () => {
+        listeners.delete(onSettled);
+      };
+    },
+    schedule: clock.schedule,
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  // Case 1: explicit queue notification + direct providerSwitch while running
+  const q1 = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-queued",
+    source: { kind: "notification", label: "queued" },
+    text: "queued notification",
+    activeTurnBehavior: "queue",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  const sw1 = await delivery.sendDirect(
+    {
+      recipientId: "agent-1",
+      messageId: "sw-1",
+      prompt: "switch",
+      text: "switch",
+      providerSwitch: { provider: "codex" },
+    },
+    async () => ({ disposition: "turn_started", started: Promise.resolve() }),
+  );
+  await new Promise((r) => setImmediate(r));
+  expect(dispatched).toEqual([]);
+
+  // Turn ends -> n-queued runs first on old provider, then sw-1 switches provider on next turn end.
+  running = false;
+  fireState();
+  await q1.dispatched;
+  expect(dispatched).toEqual([
+    { ids: ["n-queued"], behavior: "steer", replace: false, switchTo: undefined },
+  ]);
+  fireState();
+  const queuedSwitch = expectQueuedReceipt(sw1);
+  await queuedSwitch.dispatched;
+  expect(dispatched).toEqual([
+    { ids: ["n-queued"], behavior: "steer", replace: false, switchTo: undefined },
+    { ids: ["sw-1"], behavior: "steer", replace: false, switchTo: "codex" },
+  ]);
+
+  // Case 2: busy-downgraded steer notification + direct providerSwitch while running
+  dispatched.length = 0;
+  running = true;
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "n-busy",
+    source: { kind: "notification", label: "busy" },
+    text: "busy notification",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  expect(dispatched).toEqual([]);
+
+  await delivery.sendDirect(
+    {
+      recipientId: "agent-1",
+      messageId: "sw-2",
+      prompt: "switch 2",
+      text: "switch 2",
+      providerSwitch: { provider: "codex" },
+    },
+    async () => ({ disposition: "turn_started", started: Promise.resolve() }),
+  );
+  await new Promise((r) => setImmediate(r));
+  expect(dispatched).toEqual([]);
+
+  await delivery.close();
+});
+
+test("unpromoted notification arriving after promote() does not inherit replaceRunning while waiting on permission", async () => {
+  const clock = createClock();
+  let running = true;
+  let pendingPermission = true;
+  const listeners = new Set<(id: string) => void>();
+  const dispatched: Array<{
+    ids: readonly string[];
+    behavior?: string;
+    replace: boolean;
+  }> = [];
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => running,
+    canSteer: () => true,
+    hasPendingPermission: () => pendingPermission,
+    dispatch: async (request) => {
+      dispatched.push({
+        ids: request.messageIds,
+        behavior: request.activeTurnBehavior,
+        replace: request.replaceRunning,
+      });
+      return "steered";
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    schedule: clock.schedule,
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  const nA = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "A",
+    source: { kind: "notification", label: "A" },
+    text: "A",
+    activeTurnBehavior: "queue",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  await delivery.promote("agent-1", "A", "steer");
+
+  const nB = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "B",
+    source: { kind: "notification", label: "B" },
+    text: "B",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  expect(dispatched).toEqual([]);
+
+  pendingPermission = false;
+  for (const listener of listeners) listener("agent-1");
+  await nA.dispatched;
+
+  // A (explicitly promoted) dispatches alone with replaceRunning=true; B stays queued and NEVER inherits replaceRunning=true.
+  expect(dispatched).toEqual([{ ids: ["A"], behavior: "steer", replace: true }]);
+
+  running = false;
+  for (const listener of listeners) listener("agent-1");
+  await nB.dispatched;
+  expect(dispatched).toEqual([
+    { ids: ["A"], behavior: "steer", replace: true },
+    { ids: ["B"], behavior: "steer", replace: false },
+  ]);
+  await delivery.close();
+});
+
+test("ordinary agent_state events while running do not prematurely close notification quiet window behind a waiting human prompt", async () => {
+  const clock = createClock();
+  const listeners = new Set<(id: string) => void>();
+  const dispatched: Array<{ ids: readonly string[]; behavior?: string }> = [];
+
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => true,
+    canSteer: () => true,
+    hasPendingPermission: () => false,
+    dispatch: async (request) => {
+      dispatched.push({ ids: request.messageIds, behavior: request.activeTurnBehavior });
+      return "steered";
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    schedule: clock.schedule,
+    onError: (error) => {
+      throw error;
+    },
+  });
+
+  await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "human-q",
+    text: "wait for turn end",
+    activeTurnBehavior: "queue",
+  });
+  const nA = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "A",
+    source: { kind: "notification", label: "A" },
+    text: "A",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+
+  // Ordinary agent_state update (e.g. options/thinking update) while running with no permission block
+  for (const listener of listeners) listener("agent-1");
+  await new Promise((r) => setImmediate(r));
+  expect(dispatched).toEqual([]);
+
+  const nB = await delivery.enqueue({
+    recipientId: "agent-1",
+    messageId: "B",
+    source: { kind: "notification", label: "B" },
+    text: "B",
+    activeTurnBehavior: "steer",
+    unarchive: false,
+    clearPendingPermissions: false,
+  });
+  for (const listener of listeners) listener("agent-1");
+  await new Promise((r) => setImmediate(r));
+  expect(dispatched).toEqual([]);
+
+  // After the 2s quiet window elapses, A and B coalesce into ONE single steer batch!
+  clock.advance(2000);
+  await Promise.all([nA.dispatched, nB.dispatched]);
+  expect(dispatched).toEqual([{ ids: ["A", "B"], behavior: "steer" }]);
+  await delivery.close();
 });

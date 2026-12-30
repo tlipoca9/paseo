@@ -1,4 +1,5 @@
 import {
+  AgentPermissionPendingError,
   AgentTurnBusyError,
   AgentTurnChangedError,
   type PromptDispatchDisposition,
@@ -113,6 +114,8 @@ interface Inbox {
   advancing: boolean;
   /** Stops seen. A queue step reserved before a Stop is void, whatever is admitted afterwards. */
   stops: number;
+  /** True when dispatch/attempt was explicitly deferred by a pending permission prompt. */
+  permissionBlocked: boolean;
 }
 interface DispatchRequest {
   recipientId: string;
@@ -276,6 +279,9 @@ const isWithdrawn = (message: Admitted): boolean => message.state === "withdrawn
 const isUrgent = (message: Admitted): boolean => isQueued(message) && message.urgency !== null;
 const isHumanQueued = (message: Admitted): boolean =>
   message.source === null && message.urgency === null;
+const waitsForTurnEnd = (message: Admitted): boolean =>
+  message.urgency === null &&
+  (message.source === null || message.source.kind === "notification");
 const isDirectUrgent = (message: Admitted): boolean =>
   isUrgent(message) && (message.promoted || message.source === null);
 const canInterruptOrDirectSteer = (message: Admitted): boolean =>
@@ -283,6 +289,7 @@ const canInterruptOrDirectSteer = (message: Admitted): boolean =>
 const isOfferable = (message: Admitted): boolean =>
   isQueued(message) &&
   !message.outOfBandDeclined &&
+  message.source?.kind !== "notification" &&
   message.sessionMode === undefined &&
   message.providerSwitch === undefined;
 const offerable = ({ message }: Ready): boolean => isOfferable(message);
@@ -334,6 +341,10 @@ interface DispatchBoundary {
   readonly source: AgentPromptSource | null | undefined;
   readonly sessionMode?: string;
   readonly providerSwitch?: QueuedProviderSwitch;
+  readonly unarchive: boolean;
+  readonly clearPendingPermissions: boolean;
+  readonly isNotification: boolean;
+  readonly promoted: boolean;
 }
 
 function travelsAlone(entry: DispatchBoundary): boolean {
@@ -349,9 +360,18 @@ function hasConflictingSessionMode(input: {
   return input.nextMode !== undefined && input.groupMode !== input.nextMode;
 }
 
+function hasConflictingPolicy(group: DispatchBoundary, next: DispatchBoundary): boolean {
+  return (
+    group.unarchive !== next.unarchive ||
+    group.clearPendingPermissions !== next.clearPendingPermissions ||
+    group.isNotification !== next.isNotification ||
+    (group.isNotification && group.promoted !== next.promoted)
+  );
+}
+
 /**
- * Provider switches, human messages, and explicitly conflicting session modes require
- * separate, ordered dispatches.
+ * Provider switches, human messages, conflicting policies, and explicitly conflicting session
+ * modes require separate, ordered dispatches.
  */
 function dispatchGroups<Entry>(input: {
   entries: readonly Entry[];
@@ -359,6 +379,7 @@ function dispatchGroups<Entry>(input: {
 }): Entry[][] {
   const groups: Entry[][] = [];
   let group: Entry[] = [];
+  let groupBoundary: DispatchBoundary | undefined;
   let mode: string | undefined;
   for (const entry of input.entries) {
     const boundary = input.boundaryOf(entry);
@@ -366,6 +387,7 @@ function dispatchGroups<Entry>(input: {
       if (group.length) {
         groups.push(group);
         group = [];
+        groupBoundary = undefined;
         mode = undefined;
       }
       groups.push([entry]);
@@ -373,13 +395,16 @@ function dispatchGroups<Entry>(input: {
     }
     if (
       group.length > 0 &&
-      hasConflictingSessionMode({ groupMode: mode, nextMode: boundary.sessionMode })
+      (hasConflictingSessionMode({ groupMode: mode, nextMode: boundary.sessionMode }) ||
+        (groupBoundary !== undefined && hasConflictingPolicy(groupBoundary, boundary)))
     ) {
       groups.push(group);
       group = [];
+      groupBoundary = undefined;
       mode = undefined;
     }
     group.push(entry);
+    groupBoundary ??= boundary;
     mode ??= boundary.sessionMode;
   }
   if (group.length) groups.push(group);
@@ -392,6 +417,10 @@ function boundaryOfAdmitted(message: Admitted): DispatchBoundary {
     source: message.source,
     sessionMode: message.sessionMode,
     providerSwitch: message.providerSwitch,
+    unarchive: message.unarchive,
+    clearPendingPermissions: message.clearPendingPermissions,
+    isNotification: message.source?.kind === "notification",
+    promoted: message.promoted,
   };
 }
 
@@ -481,6 +510,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const canSteer = (recipientId: string): boolean =>
     dependencies.canSteer ? dependencies.canSteer(recipientId) : true;
   const isHeld = (recipientId: string): boolean => inboxes.get(recipientId)?.phase === "held";
+  const hasPendingPermission = (recipientId: string): boolean =>
+    Boolean(dependencies.hasPendingPermission?.(recipientId));
+  const permissionBlocksBatch = (recipientId: string, batch: readonly Admitted[]): boolean =>
+    hasPendingPermission(recipientId) && !batch.some((message) => message.clearPendingPermissions);
 
   function report(error: unknown, recipientId: string, messageIds: readonly string[] = []): void {
     dependencies.onError(error, { recipientId, messageIds });
@@ -745,6 +778,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       await handBack(recipientId, messages);
       return "retry";
     }
+    if (error instanceof AgentPermissionPendingError) {
+      // A pending approval blocked admission: keep urgency intact and wait for permission resolution.
+      const inbox = inboxes.get(recipientId);
+      if (inbox) inbox.permissionBlocked = true;
+      await handBack(recipientId, messages);
+      return "done";
+    }
     if (error instanceof AgentTurnBusyError) {
       await handBack(recipientId, messages);
       // A non-replacing steer that found a busy/non-steering turn drops its urgency so it
@@ -876,30 +916,87 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const sweepsHumanQueued = prefix.some(isDirectUrgent);
     const replaceActiveTurn = behavior === "interrupt" || sweepsHumanQueued;
     const running = isRunning(recipientId);
-    // While a turn is running, agent steers and interrupts leave human-queued items untouched.
+    // While a turn is running, agent steers leave human-queued and explicit-queue notifications
+    // untouched; an unpromoted notification also never rides an interrupt batch or a direct
+    // provider switch when it was queued for turn end.
     // Once idle, release in strict FIFO order so agent steers never overtake waiting human items.
-    const released =
+    let released =
       sweepsHumanQueued || !running
         ? segment
-        : segment.filter((message) => !isHumanQueued(message));
+        : segment.filter((message) => !waitsForTurnEnd(message));
+    if (running) {
+      released = released.filter(
+        (message) =>
+          message.source?.kind !== "notification" ||
+          message.promoted ||
+          (!waitsForTurnEnd(message) && behavior !== "interrupt"),
+      );
+    }
     const [head] = released;
     if (!head) return false;
     const now = head.providerSwitch ? [head] : (modeGroups(released)[0] ?? []);
-    // A non-steering provider keeps agent/finish steer messages queued until turn end rather
-    // than interrupting it. Human promotions ("Send now") and interrupts still replace it.
-    if (running && behavior === "steer" && !replaceActiveTurn && !canSteer(recipientId)) {
-      await clearUrgency(recipientId, released);
+    if (permissionBlocksBatch(recipientId, now)) {
+      const inbox = inboxes.get(recipientId);
+      if (inbox) inbox.permissionBlocked = true;
       return false;
     }
-    // The rest follows when the turn these start ends. Persist the downgrade before dispatching
-    // so a daemon restart while the first group runs does not revive consumed urgency.
+    const effectiveBehavior: QueuedMessageUrgency =
+      now[0]?.source?.kind === "notification" && !now.every((message) => message.promoted)
+        ? "steer"
+        : behavior;
+    const effectiveReplace =
+      now[0]?.source?.kind === "notification" && !now.every((message) => message.promoted)
+        ? false
+        : replaceActiveTurn;
+    // A non-steering provider keeps agent/finish steer messages queued until turn end rather
+    // than interrupting it. Human promotions ("Send now") and interrupts still replace it.
+    if (
+      running &&
+      effectiveBehavior === "steer" &&
+      !effectiveReplace &&
+      !canSteer(recipientId)
+    ) {
+      await clearUrgency(recipientId, now);
+      return false;
+    }
+    // Clear urgency on other urgent items in `prefix` when this batch replaces the active turn,
+    // or when they sit behind a provider switch or conflicting session mode. Distinct policy-only
+    // groups (e.g. [notification, agent-notification, notification]) keep their own urgency for
+    // subsequent passes in `advance()`.
     const nowIds = new Set(idsOf(now));
-    const deferred = prefix.filter((message) => isUrgent(message) && !nowIds.has(message.id));
+    const deferred: Admitted[] = [];
+    let seenNow = false;
+    let modeBlocked = false;
+    let activeMode = head.sessionMode;
+    for (const message of prefix) {
+      if (nowIds.has(message.id)) {
+        seenNow = true;
+        continue;
+      }
+      if (effectiveReplace) {
+        if (isUrgent(message)) deferred.push(message);
+        continue;
+      }
+      if (!seenNow) continue;
+      if (message.providerSwitch) {
+        modeBlocked = true;
+      } else if (
+        !modeBlocked &&
+        hasConflictingSessionMode({ groupMode: activeMode, nextMode: message.sessionMode })
+      ) {
+        modeBlocked = true;
+      } else if (!modeBlocked && activeMode === undefined && message.sessionMode !== undefined) {
+        activeMode = message.sessionMode;
+      }
+      if (modeBlocked && isUrgent(message)) {
+        deferred.push(message);
+      }
+    }
     await clearUrgency(recipientId, deferred);
     await deliver(recipientId, now, stopped, {
-      idleOnly: !replaceActiveTurn && isHumanQueued(head),
-      activeTurnBehavior: behavior,
-      allowReplace: replaceActiveTurn,
+      idleOnly: !effectiveReplace && isHumanQueued(head),
+      activeTurnBehavior: effectiveBehavior,
+      allowReplace: effectiveReplace,
     });
     return true;
   }
@@ -929,7 +1026,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       // A command the provider runs beside the turn replaces nothing, so it takes nothing along.
       await offerOutOfBand(recipientId, beforeSwitch(urgent), stopped);
       if (stopped()) return;
-      if (await release(recipientId, currentAhead(), stopped)) return;
+      let releasedAny = false;
+      while (!stopped()) {
+        const beforeCount = inbox.messages.length;
+        if (!(await release(recipientId, currentAhead(), stopped))) break;
+        releasedAny = true;
+        // Continue releasing distinct urgent policy groups only when the prior batch actually left the queue.
+        if (inbox.messages.length >= beforeCount || !currentAhead().some(isUrgent)) break;
+      }
+      if (releasedAny) return;
     }
     const waiting = (): boolean => inbox.phase === "waiting" && !inbox.restoring;
     if (!waiting()) return;
@@ -937,10 +1042,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (running())
       await offerOutOfBand(recipientId, beforeSwitch(currentAhead()), stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
-    if (waiting() && !isRunning(recipientId))
-      await deliver(recipientId, modeGroups(currentAhead().filter(isQueued))[0] ?? [], stopped, {
-        idleOnly: true,
-      });
+    if (waiting() && !isRunning(recipientId)) {
+      const nextIdleBatch = modeGroups(currentAhead().filter(isQueued))[0] ?? [];
+      if (nextIdleBatch.length > 0) {
+        if (permissionBlocksBatch(recipientId, nextIdleBatch)) {
+          inbox.permissionBlocked = true;
+        } else {
+          await deliver(recipientId, nextIdleBatch, stopped, {
+            idleOnly: true,
+          });
+        }
+      }
+    }
   }
 
   /**
@@ -973,6 +1086,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     clearCap(inbox);
     inbox.phase = "waiting";
     const running = isRunning(recipientId);
+    if (
+      hasPendingPermission(recipientId) &&
+      !inbox.messages.some((message) => isQueued(message) && message.clearPendingPermissions)
+    ) {
+      inbox.permissionBlocked = true;
+      return;
+    }
+    inbox.permissionBlocked = false;
     if (running) inbox.cancelTimer = schedule(QUIET_MS, () => attempt(recipientId));
     const hasSteerableUrgent = inbox.messages.some(
       (message) =>
@@ -992,6 +1113,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       cancelCap: null,
       advancing: false,
       stops: 0,
+      permissionBlocked: false,
     };
   }
 
@@ -1003,9 +1125,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       : -1;
     if (insertIndex >= 0) inbox.messages.splice(insertIndex, 0, item);
     else inbox.messages.push(item);
+    if (
+      item.source?.kind === "notification" &&
+      (inbox.phase === "held" || inbox.messages.some((entry) => entry !== item && entry.held))
+    ) {
+      item.held = true;
+      item.urgency = null;
+      return;
+    }
     inbox.cancelTimer();
     const batchesInQuietWindow =
-      item.source?.kind === "agent-notification" && item.urgency !== "interrupt";
+      (item.source?.kind === "agent-notification" || item.source?.kind === "notification") &&
+      item.urgency !== "interrupt";
     if (item.urgency && !batchesInQuietWindow) {
       // A steer or an interrupt closes the window and releases at once without waiting for the
       // quiet spell; reserving its place now stops a later prompt from overtaking it.
@@ -1242,8 +1373,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   }
 
   const unsubscribe = dependencies.subscribe?.((recipientId) => {
-    if (inboxes.get(recipientId)?.phase === "waiting" && !isRunning(recipientId))
+    const inbox = inboxes.get(recipientId);
+    if (
+      inbox?.phase === "waiting" &&
+      (!isRunning(recipientId) || (inbox.permissionBlocked && !hasPendingPermission(recipientId)))
+    ) {
+      inbox.permissionBlocked = false;
       attempt(recipientId);
+    }
   });
   const unsubscribeStop = dependencies.onStop?.((recipientId) => {
     const inbox = inboxes.get(recipientId);

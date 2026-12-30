@@ -38,6 +38,7 @@ import type {
   CreationSnapshot,
   AgentCreateRequest,
 } from "@getpaseo/protocol/messages";
+import { normalizeAgentMessageNotification } from "@getpaseo/protocol/agent-notification";
 import { fingerprintRequest, type MessageReceipts } from "./message-receipts/index.js";
 import { startProviderSwitchTurn } from "./agent/provider-switch-turn.js";
 import { writeUploadedImage } from "./file-upload/index.js";
@@ -11762,20 +11763,37 @@ export class Session {
         "agent.session.send_agent_message",
       );
       const requested = msg.activeTurnBehavior;
+      let normalizedNotification: { label?: string; source?: string } | undefined;
+      if (msg.notification !== undefined) {
+        if (msg.sourceAgentId || msg.sourceAgentServerId) {
+          throw new Error(
+            "Notification messages cannot specify sourceAgentId or sourceAgentServerId.",
+          );
+        }
+        if (requested === "interrupt") {
+          throw new Error('Notification messages cannot use activeTurnBehavior "interrupt".');
+        }
+        normalizedNotification = normalizeAgentMessageNotification(msg.notification);
+      }
       const request = {
         prompt,
         ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
         sourceAgentId: msg.sourceAgentId,
         sourceAgentServerId: msg.sourceAgentServerId,
+        ...(normalizedNotification !== undefined ? { notification: normalizedNotification } : {}),
         sessionMode: msg.sessionMode,
-        activeTurnBehavior: msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
+        activeTurnBehavior:
+          msg.activeTurnBehavior ??
+          (msg.sourceAgentId || normalizedNotification !== undefined ? "steer" : "interrupt"),
       };
       const fingerprint = msg.messageId ? fingerprintRequest(request) : undefined;
       let queuedReceipt:
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
       const enqueue = async () => {
-        if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
+        if (!msg.sourceAgentId && normalizedNotification === undefined) {
+          await this.prepareAgentMessage(agentId, msg.text);
+        }
         const receipt = await this.agentMessages.enqueue({
           recipientId: agentId,
           messageId: msg.messageId,
@@ -11793,9 +11811,23 @@ export class Session {
                     : undefined,
                 },
               }
-            : {}),
-          activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
+            : normalizedNotification !== undefined
+              ? {
+                  source: {
+                    kind: "notification" as const,
+                    ...normalizedNotification,
+                  },
+                }
+              : {}),
+          activeTurnBehavior: msg.sourceAgentId
+            ? this.agentSenderBehavior(requested)
+            : normalizedNotification !== undefined
+              ? requested === "queue"
+                ? "queue"
+                : "steer"
+              : "queue",
           sessionMode: msg.sessionMode,
+          ...(normalizedNotification !== undefined ? { unarchive: false } : {}),
           clearPendingPermissions: false,
         });
         queuedReceipt = receipt;
@@ -11842,7 +11874,7 @@ export class Session {
           );
         }
       };
-      if (msg.sourceAgentId || requested === "queue") {
+      if (msg.sourceAgentId || normalizedNotification !== undefined || requested === "queue") {
         // The queue owns the message until it is delivered, so a retry is answered at once.
         if (msg.messageId)
           await this.messageReceipts.accept({

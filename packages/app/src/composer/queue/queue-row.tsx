@@ -5,6 +5,7 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import {
   ArrowRightLeft,
   ArrowUp,
+  Bell,
   Bot,
   GitPullRequest,
   Paperclip,
@@ -20,6 +21,7 @@ import type { QueueRowView } from "./view";
 
 const ThemedArrowRightLeft = withUnistyles(ArrowRightLeft);
 const ThemedArrowUp = withUnistyles(ArrowUp);
+const ThemedBell = withUnistyles(Bell);
 const ThemedBot = withUnistyles(Bot);
 const ThemedGitPullRequest = withUnistyles(GitPullRequest);
 const ThemedPaperclip = withUnistyles(Paperclip);
@@ -95,6 +97,8 @@ export function QueueRowContent({
             <QueueLineIcon>
               {row.icon === "change_request" ? (
                 <ThemedGitPullRequest size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
+              ) : row.icon === "notification" ? (
+                <ThemedBell size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
               ) : (
                 <ThemedBot size={ICON_SIZE.xs} uniProps={mutedIconColorMapping} />
               )}

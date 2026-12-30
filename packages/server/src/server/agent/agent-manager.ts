@@ -12,7 +12,11 @@ import {
   ensureAgentLoaded,
   ensureUnarchivedAgentLoaded,
 } from "./agent-loading.js";
-import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
+import {
+  AgentPermissionPendingError,
+  AgentTurnBusyError,
+  AgentTurnChangedError,
+} from "./agent-prompt.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -158,6 +162,7 @@ import {
   type RewindMode,
 } from "./rewind/rewind.js";
 import {
+  isExternalNotificationPrompt,
   isNotificationOnlyPrompt,
   parseAgentMessage,
   projectAgentMessages,
@@ -649,6 +654,8 @@ export type ActiveTurnSteerDispatchResult =
 export interface AgentPromptSubmissionOptions extends AgentRunOptions {
   /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
   uploadedImages?: readonly UploadedImage[];
+  /** Refuse provider admission if pending permissions exist; never forwarded to providers. */
+  preservePendingPermissions?: boolean;
 }
 
 export interface AgentPromptSteerOptions extends AgentSteerOptions {
@@ -656,6 +663,8 @@ export interface AgentPromptSteerOptions extends AgentSteerOptions {
   uploadedImages?: readonly UploadedImage[];
   /** Whether unavailable/rejected mid-turn steering may cancel and replace the running turn. */
   allowReplace?: boolean;
+  /** Refuse provider admission if pending permissions exist; never forwarded to providers. */
+  preservePendingPermissions?: boolean;
 }
 
 function stripSteerOptions(
@@ -668,13 +677,22 @@ function stripSteerOptions(
 
 function toProviderRunOptions(options?: AgentPromptSubmissionOptions): AgentRunOptions | undefined {
   if (!options) return undefined;
-  const { uploadedImages: _, ...providerOptions } = options;
+  const {
+    uploadedImages: _,
+    preservePendingPermissions: _preservePendingPermissions,
+    ...providerOptions
+  } = options;
   return providerOptions;
 }
 
 function toProviderSteerOptions(options?: AgentPromptSteerOptions): AgentSteerOptions | undefined {
   if (!options) return undefined;
-  const { uploadedImages: _, allowReplace: _allowReplace, ...providerOptions } = options;
+  const {
+    uploadedImages: _,
+    allowReplace: _allowReplace,
+    preservePendingPermissions: _preservePendingPermissions,
+    ...providerOptions
+  } = options;
   return providerOptions;
 }
 
@@ -5931,6 +5949,7 @@ export class AgentManager {
   ): Promise<boolean> {
     const agent = await this.findOutOfBandRecipient(agentId);
     if (!agent) return false;
+    if (isExternalNotificationPrompt(prompt)) return false;
     // Providers parse slash commands from the raw text, so a command another agent sent
     // must reach them without its sender envelope.
     const agentMessage = typeof prompt === "string" ? parseAgentMessage(prompt) : null;
@@ -6137,6 +6156,9 @@ export class AgentManager {
       // A rewind still open from an earlier failure must settle before the conversation moves on.
       await this.settleOpenRewind(agent, { judge: false });
       effectivePrompt = await this.maybeAttachEmptySegmentHandoff(agent, prompt);
+      if (options?.preservePendingPermissions && agent.pendingPermissions.size > 0) {
+        throw new AgentPermissionPendingError(`Agent ${agentId} has pending permissions`);
+      }
       this.trackPendingSubmittedPrompt(options, effectivePrompt);
       const result = await agent.session.startTurn(effectivePrompt, toProviderRunOptions(options));
       if (pendingRun.settled) {
@@ -6178,6 +6200,17 @@ export class AgentManager {
           status: "failed",
           error: error.message,
           stale: true,
+        });
+        agent.pendingReplacement = false;
+        if (!agent.activeForegroundTurnId) agent.lifecycle = "idle";
+        this.runs.settleForegroundRun(agentId, pendingRun.token);
+        throw error;
+      }
+      if (error instanceof AgentPermissionPendingError) {
+        this.runs.settleForegroundStart(pendingRun, {
+          status: "failed",
+          error: error.message,
+          cause: error,
         });
         agent.pendingReplacement = false;
         if (!agent.activeForegroundTurnId) agent.lifecycle = "idle";
@@ -6626,6 +6659,9 @@ export class AgentManager {
 
     const result = agent.session.steerActiveTurn
       ? await this.runSteerAdmission(agent, expectedTurnId, async () => {
+          if (options?.preservePendingPermissions && agent.pendingPermissions.size > 0) {
+            throw new AgentPermissionPendingError(`Agent ${agent.id} has pending permissions`);
+          }
           const admission = await agent.session.steerActiveTurn!(prompt, {
             ...toProviderSteerOptions(options),
             expectedTurnId,
@@ -6648,6 +6684,9 @@ export class AgentManager {
       : { status: "unavailable" as const };
     if (result.status === "accepted") {
       return { status: "steered" };
+    }
+    if (options?.preservePendingPermissions && agent.pendingPermissions.size > 0) {
+      throw new AgentPermissionPendingError(`Agent ${agent.id} has pending permissions`);
     }
 
     // Providers without autonomous steering keep their existing dispatch behavior. The shared

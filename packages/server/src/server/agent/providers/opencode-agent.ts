@@ -1,5 +1,6 @@
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../option-controls.js";
+import { isExternalNotificationPrompt } from "../agent-messages/index.js";
 import { assertChangesAreLive, validateProviderOptions } from "../provider-options.js";
 import {
   createOpencodeClient,
@@ -5198,6 +5199,9 @@ class OpenCodeAgentSession implements AgentSession {
   }
 
   private parseSlashCommandInput(text: string): { commandName: string; args?: string } | null {
+    if (isExternalNotificationPrompt(text)) {
+      return null;
+    }
     const trimmed = text.trim();
     if (!trimmed.startsWith("/") || trimmed.length <= 1) {
       return null;

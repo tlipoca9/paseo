@@ -203,6 +203,7 @@ export const ko: TranslationResources = {
       agentClosed: "{{title}} 종료됨",
       changeRequestUpdate: "PR 업데이트",
       changeRequestUpdate_mr: "MR 업데이트",
+      notification: "알림",
       switchesTo: "{{provider}}(으)로 전환",
       attachmentCount_one: "첨부 파일 {{count}}개",
       attachmentCount_other: "첨부 파일 {{count}}개",

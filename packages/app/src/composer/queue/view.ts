@@ -5,7 +5,7 @@ import type { AgentQueueSnapshot } from "@/agent-queue";
 export interface QueueRowView {
   id: string;
   state: PaseoAgentQueueItem["state"];
-  icon: "agent" | "change_request" | null;
+  icon: "agent" | "change_request" | "notification" | null;
   /** Who or what queued the message. Null for the user's own messages. */
   label: string | null;
   preview: string;
@@ -101,6 +101,14 @@ function presentSender(
       icon: "change_request",
       label: t("composer.queue.changeRequestUpdate", { context: isMergeRequest ? "mr" : "" }),
       preview: sender.url,
+    };
+  }
+  if (sender.kind === "notification") {
+    const preview = item.text.replace(/\s+/g, " ").trim();
+    return {
+      icon: "notification",
+      label: sender.label || sender.source || t("composer.queue.notification"),
+      preview,
     };
   }
   const title = agentTitle(sender.agentId, sender.serverId) || sender.title || sender.agentId;

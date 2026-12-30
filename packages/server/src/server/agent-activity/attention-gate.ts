@@ -71,6 +71,10 @@ export function createAttentionGate(deps: AttentionGateDeps): AttentionGate {
       return true;
     }
 
+    if (deps.hasPendingMessages(agentId)) {
+      return true;
+    }
+
     return false;
   }
 

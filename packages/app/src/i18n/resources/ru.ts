@@ -204,6 +204,7 @@ export const ru: TranslationResources = {
       agentClosed: "{{title}}: закрыт",
       changeRequestUpdate: "Обновление PR",
       changeRequestUpdate_mr: "Обновление MR",
+      notification: "Уведомление",
       switchesTo: "Переключится на {{provider}}",
       attachmentCount_one: "Вложений: {{count}}",
       attachmentCount_other: "Вложений: {{count}}",

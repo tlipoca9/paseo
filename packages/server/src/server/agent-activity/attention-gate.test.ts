@@ -206,6 +206,13 @@ describe("AttentionGate unit behavior", () => {
     pluginWaking.delete("parent");
     gate.drainDeferredFinishes();
     expect(raised).toHaveLength(4);
+
+    // Pending queued message (e.g. notification in quiet window after plugin handoff) suppresses finish too.
+    pendingMsgs.add("parent");
+    expect(gate.shouldSuppressFinishAttention("parent")).toBe(true);
+    pendingMsgs.delete("parent");
+    gate.drainDeferredFinishes();
+    expect(raised).toHaveLength(5);
   });
 
   test("routes delegated permissions based on workspace, monitoring subscription, and caller health", () => {

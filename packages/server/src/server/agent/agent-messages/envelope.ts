@@ -25,16 +25,24 @@ const agentNotificationSourceSchema = z.object({
   title: z.string().min(1).optional(),
   event: z.enum(["finished", "errored", "permission-required", "closed"]),
 });
+const singleLineNotificationText = /^[^\r\n\u0000-\u001f\u007f]+$/;
+const notificationSourceSchema = z.object({
+  kind: z.literal("notification"),
+  label: z.string().min(1).max(120).regex(singleLineNotificationText).optional(),
+  source: z.string().min(1).max(80).regex(singleLineNotificationText).optional(),
+});
 /** Senders a delivery names. A schedule fire is marked by the schedule module alone. */
 export const agentPromptSourceSchema = z.discriminatedUnion("kind", [
   changeRequestSourceSchema,
   agentMessageSourceSchema,
   agentNotificationSourceSchema,
+  notificationSourceSchema,
 ]);
 const markedSourceSchema = z.discriminatedUnion("kind", [
   changeRequestSourceSchema,
   agentMessageSourceSchema,
   agentNotificationSourceSchema,
+  notificationSourceSchema,
   z.object({ kind: z.literal("schedule") }),
 ]);
 export type AgentPromptSource = z.infer<typeof agentPromptSourceSchema>;
@@ -63,8 +71,14 @@ const NOTIFICATION_TOOL_NAMES: Record<AgentNotificationEvent, string> = {
  */
 const MARKER_START = "\n\n<paseo-message ";
 const MARKER_PATTERN = /^<paseo-message((?:\s+[a-z-]+="[^"<>]*")+)\/>$/;
+/**
+ * Leading guard emitted on external notifications so char 0 is never "/" — preventing providers
+ * like Pi RPC, Claude CLI, or OMP from interpreting external notification bodies as slash commands
+ * or skill/template expansions. Stripped losslessly in `parseMarkedMessages`.
+ */
+const NOTIFICATION_LEADING_GUARD = "<paseo-notification/>";
 /** A person's prompt containing this syntax gets its own marker so it replays as their text. */
-const RESERVED_SYNTAX = /<paseo-(?:message|system)\b/;
+const RESERVED_SYNTAX = /<paseo-(?:message|system|notification)\b/;
 
 function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => {
@@ -114,6 +128,10 @@ function markerAttributes(message: AgentMessage): Array<[string, string]> {
   }
   if (source?.kind === "agent-notification") attributes.push(["event", source.event]);
   if (source?.kind === "change-request-update") attributes.push(["source-url", source.url]);
+  if (source?.kind === "notification") {
+    if (source.label) attributes.push(["notification-label", source.label]);
+    if (source.source) attributes.push(["notification-source", source.source]);
+  }
   attributes.push(["length", String(message.text.length)]);
   return attributes;
 }
@@ -125,7 +143,9 @@ export function formatAgentMessage(message: AgentMessage): string {
   const attributes = markerAttributes({ ...message, text })
     .map(([name, value]) => ` ${name}="${escapeXml(value)}"`)
     .join("");
-  return `${text}\n\n<paseo-message${attributes}/>`;
+  const prefix =
+    message.source?.kind === "notification" ? `${NOTIFICATION_LEADING_GUARD}\n` : "";
+  return `${prefix}${text}\n\n<paseo-message${attributes}/>`;
 }
 
 function parseAttributes(raw: string): Map<string, string> | null {
@@ -142,7 +162,14 @@ function toMessage(attributes: Map<string, string>, text: string): AgentMessage 
   const id = attributes.get("message-id");
   if (!id) return null;
   if (attributes.get("kind") === "user-message") {
-    if (attributes.has("source-agent-id") || attributes.has("event")) return null;
+    if (
+      attributes.has("source-agent-id") ||
+      attributes.has("event") ||
+      attributes.has("notification-label") ||
+      attributes.has("notification-source")
+    ) {
+      return null;
+    }
     return { id, source: null, text };
   }
   const source = markedSourceSchema.safeParse({
@@ -152,6 +179,8 @@ function toMessage(attributes: Map<string, string>, text: string): AgentMessage 
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
     url: attributes.get("source-url"),
+    label: attributes.get("notification-label"),
+    source: attributes.get("notification-source"),
   });
   return source.success ? { id, source: source.data, text } : null;
 }
@@ -175,6 +204,12 @@ function parseMarkedMessages(text: string): AgentMessage[] | null {
     rest = rest.slice(0, bodyStart);
     // Providers replay joined text blocks of a batch with 0, 1, or 2 newlines between them.
     rest = rest.replace(/\n+$/, "");
+    if (
+      message.source?.kind === "notification" &&
+      rest.endsWith(NOTIFICATION_LEADING_GUARD)
+    ) {
+      rest = rest.slice(0, -NOTIFICATION_LEADING_GUARD.length).replace(/\n+$/, "");
+    }
   }
   return messages.length ? messages : null;
 }
@@ -235,6 +270,28 @@ export function isNotificationOnlyPrompt(prompt: AgentPromptInput): boolean {
     messages !== null &&
     messages.length > 0 &&
     messages.every((message) => message.source?.kind === "agent-notification")
+  );
+}
+
+/** True when the prompt carries only external/client-submitted notifications (never slash commands). */
+export function isExternalNotificationPrompt(prompt: AgentPromptInput): boolean {
+  let text: string;
+  if (typeof prompt === "string") {
+    text = prompt;
+  } else {
+    if (!Array.isArray(prompt)) return false;
+    const parts: string[] = [];
+    for (const block of prompt) {
+      if (block.type !== "text" || "mimeType" in block) return false;
+      parts.push(block.text);
+    }
+    text = parts.join("\n");
+  }
+  const messages = parseAgentMessages(text);
+  return (
+    messages !== null &&
+    messages.length > 0 &&
+    messages.every((message) => message.source?.kind === "notification")
   );
 }
 
@@ -309,13 +366,14 @@ export function projectAgentMessages(item: AgentTimelineItem): AgentTimelineItem
 
 const AGENT_MESSAGE_CALL = "paseo-agent-message:";
 const CHANGE_REQUEST_CALL = "paseo-change-request:";
+const NOTIFICATION_CALL = "paseo-notification:";
 
 /** The delivery ids a timeline item stands for, as the projection below names them. */
 export function projectedMessageIds(item: AgentTimelineItem): string[] {
   if (item.type === "user_message")
     return [item.clientMessageId, item.messageId].filter((id) => id !== undefined);
   if (item.type !== "tool_call") return [];
-  return [AGENT_MESSAGE_CALL, CHANGE_REQUEST_CALL]
+  return [AGENT_MESSAGE_CALL, CHANGE_REQUEST_CALL, NOTIFICATION_CALL]
     .filter((prefix) => item.callId.startsWith(prefix))
     .map((prefix) => item.callId.slice(prefix.length));
 }
@@ -351,6 +409,22 @@ function projectAgentMessage(
         error: null,
         detail: { type: "plain_text", label: source.url, text: message.text },
       };
+    case "notification": {
+      const label = source.label ?? source.source;
+      return {
+        type: "tool_call",
+        callId: `${NOTIFICATION_CALL}${message.id}`,
+        name: "notification",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "plain_text",
+          ...(label ? { label } : {}),
+          text: message.text,
+          icon: "sparkles",
+        },
+      };
+    }
     case "agent-notification":
       return {
         type: "tool_call",

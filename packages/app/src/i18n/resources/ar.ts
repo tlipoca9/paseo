@@ -203,6 +203,7 @@ export const ar: TranslationResources = {
       agentClosed: "أُغلق {{title}}",
       changeRequestUpdate: "تحديث PR",
       changeRequestUpdate_mr: "تحديث MR",
+      notification: "إشعار",
       switchesTo: "ينتقل إلى {{provider}}",
       attachmentCount_one: "المرفقات: {{count}}",
       attachmentCount_other: "المرفقات: {{count}}",

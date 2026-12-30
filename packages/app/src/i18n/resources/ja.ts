@@ -204,6 +204,7 @@ export const ja: TranslationResources = {
       agentClosed: "{{title}} が終了",
       changeRequestUpdate: "PR の更新",
       changeRequestUpdate_mr: "MR の更新",
+      notification: "通知",
       switchesTo: "{{provider}} に切り替え",
       attachmentCount_one: "添付 {{count}} 件",
       attachmentCount_other: "添付 {{count}} 件",

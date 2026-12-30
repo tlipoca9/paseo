@@ -1,4 +1,5 @@
 import { mapCustomMessageToToolCall } from "../custom-message.js";
+import { isExternalNotificationPrompt } from "../../agent-messages/index.js";
 import {
   MessageContentStream,
   type AssistantMessageContentChunk,
@@ -2036,6 +2037,9 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   private parseSlashCommandInput(text: string): PiSlashCommandInvocation | null {
+    if (isExternalNotificationPrompt(text)) {
+      return null;
+    }
     const trimmed = text.trim();
     if (!trimmed.startsWith("/") || trimmed.length <= 1) {
       return null;

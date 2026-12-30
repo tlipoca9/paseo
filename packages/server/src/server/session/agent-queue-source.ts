@@ -35,6 +35,12 @@ function toQueuedMessageSender(source: PersistedQueuedMessage["source"]): Queued
         kind: "change_request_update",
         url: source.url,
       };
+    case "notification":
+      return {
+        kind: "notification",
+        ...(source.label ? { label: source.label } : {}),
+        ...(source.source ? { source: source.source } : {}),
+      };
   }
 }
 

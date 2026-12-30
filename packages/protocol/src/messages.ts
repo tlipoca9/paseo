@@ -1689,6 +1689,12 @@ export const FetchAgentRequestMessageSchema = z.object({
   agentId: z.string(),
 });
 
+export const AgentMessageNotificationSchema = z.object({
+  label: z.string().min(1).max(120).optional(),
+  source: z.string().min(1).max(80).optional(),
+});
+export type AgentMessageNotification = z.infer<typeof AgentMessageNotificationSchema>;
+
 export const SendAgentMessageRequestSchema = z.object({
   type: z.literal("send_agent_message_request"),
   requestId: z.string(),
@@ -1698,9 +1704,11 @@ export const SendAgentMessageRequestSchema = z.object({
   /** Opaque sender identity for agent-originated prompts. */
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
+  /** Marks this message as an external event notification (steers when safe, otherwise queues). */
+  notification: AgentMessageNotificationSchema.optional(),
   sessionMode: z.string().optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
-  /** Non-agent senders default to interrupt; agent senders default to queue. */
+  /** Non-agent senders default to interrupt; agent senders default to queue; notifications default to steer. */
   activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
   images: z.array(ImageAttachmentSchema).optional(),
   attachments: AgentAttachmentsSchema,
@@ -2415,6 +2423,11 @@ export const QueuedMessageSenderSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("change_request_update"),
     url: z.string(),
+  }),
+  z.object({
+    kind: z.literal("notification"),
+    label: z.string().optional(),
+    source: z.string().optional(),
   }),
 ]);
 
@@ -4660,6 +4673,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentActiveTurnBehaviors: z.boolean().optional(),
         // COMPAT(nonAgentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         nonAgentMessageQueue: z.boolean().optional(),
+        agentMessageNotifications: z.boolean().optional(),
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: z.boolean().optional(),
         agentMessageQueueReorder: z.boolean().optional(),

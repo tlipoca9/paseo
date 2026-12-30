@@ -27,10 +27,14 @@ export type AgentRunController = Pick<
   | "steerOrReplaceActiveTurn"
   | "streamAgent"
 > & {
+  hasPendingPermissions?(agentId: string): boolean;
   reloadAgentSession(agentId: string): Promise<unknown>;
 };
 
 export class AgentTurnBusyError extends Error {}
+
+/** The recipient has pending permissions that this non-clearing prompt must not dismiss. */
+export class AgentPermissionPendingError extends Error {}
 
 /** The turn a steer targeted ended or changed before the provider took the steer. */
 export class AgentTurnChangedError extends Error {}
@@ -52,6 +56,8 @@ export interface StartAgentRunOptions {
   uploadedImages?: readonly UploadedImage[];
   /** Ask the provider to deny permissions blocking this steer. */
   clearPendingPermissions?: boolean;
+  /** Refuse provider admission when pending permissions exist so approvals are never dismissed. */
+  preservePendingPermissions?: boolean;
   /** Exclusive switch reservation token handed off from `switchAgentProvider` into `streamAgent`. */
   switchReservationToken?: string;
 }
@@ -59,11 +65,17 @@ export interface StartAgentRunOptions {
 function toSubmissionOptions(
   runOptions: AgentRunOptions | undefined,
   uploadedImages: readonly UploadedImage[] | undefined,
+  preservePendingPermissions?: boolean,
 ): AgentPromptSubmissionOptions | undefined {
-  if (!uploadedImages || uploadedImages.length === 0) {
+  const hasImages = Boolean(uploadedImages && uploadedImages.length > 0);
+  if (!hasImages && !preservePendingPermissions) {
     return runOptions;
   }
-  return { ...runOptions, uploadedImages };
+  return {
+    ...runOptions,
+    ...(hasImages ? { uploadedImages } : {}),
+    ...(preservePendingPermissions ? { preservePendingPermissions: true } : {}),
+  };
 }
 
 export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started";
@@ -90,7 +102,11 @@ async function steerOrReplaceActiveRun(
   if (options?.activeTurnBehavior !== "steer") {
     return null;
   }
-  const submissionOptions = toSubmissionOptions(options.runOptions, options.uploadedImages);
+  const submissionOptions = toSubmissionOptions(
+    options.runOptions,
+    options.uploadedImages,
+    options.preservePendingPermissions,
+  );
   const steerOptions =
     submissionOptions || options.clearPendingPermissions || options.replaceRunning === false
       ? {
@@ -127,7 +143,11 @@ async function startOrReplaceRun(
   iterator: AsyncGenerator<import("./agent-sdk-types.js").AgentStreamEvent>;
   replaced: boolean;
 }> {
-  const submissionOptions = toSubmissionOptions(options?.runOptions, options?.uploadedImages);
+  const submissionOptions = toSubmissionOptions(
+    options?.runOptions,
+    options?.uploadedImages,
+    options?.preservePendingPermissions,
+  );
   const replaced = Boolean(options?.replaceRunning && agentManager.hasInFlightRun(agentId));
   const iterator = replaced
     ? await agentManager.replaceAgentRun(agentId, prompt, submissionOptions, promptStart)
@@ -430,7 +450,13 @@ export async function waitForQueuedRunStart(
   try {
     await waitForAgentRunStartWithTimeout(agentManager, agentId, started);
   } catch (error) {
-    if (!(error instanceof Error) || error.name === "AbortError") throw error;
+    if (
+      !(error instanceof Error) ||
+      error.name === "AbortError" ||
+      error instanceof AgentPermissionPendingError
+    ) {
+      throw error;
+    }
     throw new AgentTurnStartRejectedError(error.message, { cause: error });
   }
 }
@@ -447,7 +473,14 @@ async function resolvePromptSource(
   manager: Pick<AgentManager, "getAgent">,
   storage: AgentStorage,
 ): Promise<AgentPromptSource | undefined> {
-  if (!source || source.kind === "change-request-update" || source.title) return source;
+  if (
+    !source ||
+    source.kind === "change-request-update" ||
+    source.kind === "notification" ||
+    source.title
+  ) {
+    return source;
+  }
   const title = (
     manager.getAgent(source.agentId)?.config.title ?? (await storage.get(source.agentId))?.title
   )?.trim();
@@ -549,6 +582,10 @@ export async function sendPreparedPromptToAgent(
   if (params.idleOnly && params.agentManager.hasInFlightRun(params.agentId)) {
     throw new AgentTurnBusyError(`Agent ${params.agentId} is running`);
   }
+  const preservePendingPermissions = params.clearPendingPermissions === false;
+  if (preservePendingPermissions && params.agentManager.hasPendingPermissions?.(params.agentId)) {
+    throw new AgentPermissionPendingError(`Agent ${params.agentId} has pending permissions`);
+  }
   if (params.sessionMode) {
     await params.agentManager.setAgentMode(params.agentId, params.sessionMode);
   }
@@ -564,6 +601,7 @@ export async function sendPreparedPromptToAgent(
     onDispatch: params.onDispatch,
     activeTurnBehavior: params.activeTurnBehavior,
     clearPendingPermissions: params.clearPendingPermissions,
+    preservePendingPermissions,
     runOptions: params.runOptions,
     uploadedImages: params.uploadedImages,
   });

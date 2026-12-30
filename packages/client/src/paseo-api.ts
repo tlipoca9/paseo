@@ -111,6 +111,7 @@ import type {
   FetchAgentTimelineDirection,
   FetchAgentTimelinePayload,
   FetchAgentTimelineProjection,
+  NotifyAgentOptions,
   SendMessageOptions,
   StopAgentActivityResult,
   WaitForFinishResult,
@@ -362,6 +363,7 @@ export interface PaseoAgentTimelineRefetchOptions {
 }
 
 export type PaseoAgentSendOptions = SendMessageOptions;
+export type PaseoAgentNotifyOptions = NotifyAgentOptions;
 
 export interface PaseoAgentRunOptions extends PaseoAgentSendOptions {
   timeoutMs?: number;
@@ -596,6 +598,11 @@ export interface PaseoAgentHandle {
    */
   switchProvider(options: PaseoAgentSwitchProviderOptions): Promise<PaseoAgent | null>;
   send(text: string, options?: PaseoAgentSendOptions): Promise<void>;
+  /**
+   * Sends an external event notification to this agent (steers when the provider supports it and
+   * no approval is pending, otherwise queues without interrupting or unarchiving).
+   */
+  notify(text: string, options?: PaseoAgentNotifyOptions): Promise<void>;
   respondToPermission(options: PaseoAgentRespondToPermissionOptions): Promise<void>;
   /**
    * Changes the agent's own options: top-level keys replace, `null` removes the key so the
@@ -1493,6 +1500,9 @@ function createAgentHandleFactory(
       },
       send: async (text, options) => {
         await daemonClient.sendAgentMessage(id, text, options);
+      },
+      notify: async (text, options) => {
+        await daemonClient.notifyAgent(id, text, options);
       },
       setOptions: async (patch) => {
         await daemonClient.setAgentOptions(id, patch);

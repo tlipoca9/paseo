@@ -483,14 +483,26 @@ it("validates agent.queue outbound responses and update events via zod-aot", () 
     held: false,
     state: "queued",
   };
+  const notificationItem = {
+    ...item,
+    id: "notif-1",
+    seq: 2,
+    sender: { kind: "notification" as const, label: "any62 · race", source: "paseo-remote-exec" },
+  };
   for (const message of [
     {
       type: "agent.queue.sync.response",
       payload: {
         requestId: "req-1",
         subscriptionId: "sub-1",
-        sync: { mode: "snapshot", epoch: "epoch-1", headSeq: 1, reason: "no_cursor" },
-        snapshot: { items: [{ seq: 1, value: item }], meta: { held: false } },
+        sync: { mode: "snapshot", epoch: "epoch-1", headSeq: 2, reason: "no_cursor" },
+        snapshot: {
+          items: [
+            { seq: 1, value: item },
+            { seq: 2, value: notificationItem },
+          ],
+          meta: { held: false },
+        },
         error: null,
       },
     },
@@ -500,7 +512,11 @@ it("validates agent.queue outbound responses and update events via zod-aot", () 
         requestId: "req-1b",
         subscriptionId: "sub-1",
         sync: { mode: "changes", epoch: "epoch-1", headSeq: 4 },
-        delta: { upserts: [], removals: [{ id: "msg-0", seq: 4 }], meta: { held: true } },
+        delta: {
+          upserts: [{ seq: 3, value: { ...notificationItem, id: "notif-2", seq: 3, sender: { kind: "notification" as const } } }],
+          removals: [{ id: "msg-0", seq: 4 }],
+          meta: { held: true },
+        },
         error: null,
       },
     },
@@ -509,9 +525,9 @@ it("validates agent.queue outbound responses and update events via zod-aot", () 
       payload: {
         requestId: "req-2",
         agentId: "agent-1",
-        messageId: "msg-1",
+        messageId: "notif-1",
         withdrawn: true,
-        item,
+        item: notificationItem,
         reason: null,
         error: null,
       },
@@ -544,7 +560,7 @@ it("validates agent.queue outbound responses and update events via zod-aot", () 
         epoch: "epoch-1",
         prevSeq: 4,
         seq: 5,
-        event: { upserts: [{ seq: 5, value: item }], removals: [] },
+        event: { upserts: [{ seq: 5, value: notificationItem }], removals: [] },
       },
     },
     {

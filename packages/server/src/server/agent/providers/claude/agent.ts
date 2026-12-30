@@ -3,6 +3,7 @@ import { ClaudeResultMeter } from "./metrics.js";
 import { ClaudeRuntimeSafety } from "./runtime-safety.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../../option-controls.js";
+import { isExternalNotificationPrompt } from "../../agent-messages/index.js";
 import { assertChangesAreLive, validateProviderOptions } from "../../provider-options.js";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -3658,6 +3659,9 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private parseSlashCommandInput(text: string): SlashCommandInvocation | null {
+    if (isExternalNotificationPrompt(text)) {
+      return null;
+    }
     const trimmed = text.trim();
     if (!trimmed.startsWith("/") || trimmed.length <= 1) {
       return null;
