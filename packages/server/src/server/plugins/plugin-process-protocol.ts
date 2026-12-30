@@ -191,6 +191,7 @@ export type PluginProcessRequest =
       appVersion: string;
       pluginDirectory: string;
       settingsDirectory?: string;
+      daemonReady?: boolean;
     }
   | {
       type: "provider.catalog_key";
@@ -237,6 +238,7 @@ export type PluginProcessRequest =
   | { type: "notification.result"; requestId: string; result: PluginNotificationSendResult }
   | { type: "notification.error"; requestId: string; error: string }
   | { type: "activity.stop"; requestId: string; agentId: string; id?: string }
+  | { type: "daemon_ready" }
   | { type: "shutdown" }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
@@ -428,6 +430,7 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         appVersion: z.string(),
         pluginDirectory: z.string(),
         settingsDirectory: z.string().optional(),
+        daemonReady: z.boolean().optional(),
       })
       .strict(),
     z
@@ -595,6 +598,7 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         id: z.string().min(1).optional(),
       })
       .strict(),
+    z.object({ type: z.literal("daemon_ready") }).strict(),
     z.object({ type: z.literal("shutdown") }).strict(),
     z.object({ type: z.literal("paseo_frame"), ...frameFields }).strict(),
     z.object({ type: z.literal("paseo_close") }).strict(),

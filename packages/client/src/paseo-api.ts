@@ -747,10 +747,41 @@ export interface PaseoConfigActions {
   ): Promise<{ requestId: string; config: MutableDaemonConfig }>;
 }
 
+export interface PaseoPluginRpcInvokeOptions {
+  timeout?: number;
+}
+
+export interface PaseoPluginRpcSubscriptionObserver {
+  event(event: unknown): void;
+  closed(error?: Error): void;
+}
+
+export type PaseoPluginRpcSubscriptionHandle = (() => void) & {
+  readonly ready: Promise<void>;
+  release(): Promise<void>;
+};
+
+export interface PaseoPluginActions {
+  invokeRpc(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    options?: PaseoPluginRpcInvokeOptions,
+  ): Promise<unknown>;
+  observeRpc(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    observer: PaseoPluginRpcSubscriptionObserver,
+    options?: { signal?: AbortSignal },
+  ): PaseoPluginRpcSubscriptionHandle;
+}
+
 export interface PaseoApi {
   readonly hosts: PaseoHostActions;
   dispose(): Promise<void>;
   observeEvents: DaemonClientCore["observeEvents"];
+  readonly plugins: PaseoPluginActions;
   readonly terminals: PaseoTerminalActions;
   readonly workspaces: PaseoWorkspaceActions;
   readonly projects: PaseoProjectActions;
@@ -960,10 +991,72 @@ export function createPaseoApi(
     return { ...(await subscription.ready), subscription };
   }
 
+  const plugins: PaseoPluginActions = {
+    invokeRpc(pluginId, method, input, options) {
+      if (lifetime.signal.aborted) return Promise.reject(new Error("Paseo API is disposed"));
+      return daemonClient.invokePluginRpc(pluginId, method, input, options);
+    },
+    observeRpc(pluginId, method, input, observer, options) {
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      lifetime.signal.addEventListener("abort", abort, { once: true });
+      options?.signal?.addEventListener("abort", abort, { once: true });
+      controller.signal.addEventListener(
+        "abort",
+        () => {
+          lifetime.signal.removeEventListener("abort", abort);
+          options?.signal?.removeEventListener("abort", abort);
+        },
+        { once: true },
+      );
+      if (lifetime.signal.aborted || options?.signal?.aborted) controller.abort();
+
+      const owned = own(() => {
+        const subscription = daemonClient.observePluginRpc(pluginId, method, input, {
+          signal: controller.signal,
+        });
+        let closedNotified = false;
+        const notifyClosed = (error?: Error) => {
+          if (closedNotified) return;
+          closedNotified = true;
+          controller.abort();
+          observer.closed(error);
+        };
+        subscription.subscribe({
+          snapshot: () => undefined,
+          update: (message) => {
+            if (message.type === "plugin.rpc.event") observer.event(message.payload.event);
+            else if (message.type === "plugin.rpc.closed") {
+              const error = message.payload.error;
+              notifyClosed(error === undefined ? undefined : new Error(error));
+            }
+          },
+          binary: (payload) => observer.event(payload),
+          error: (error) => {
+            notifyClosed(error instanceof Error ? error : new Error(String(error)));
+          },
+        });
+        return {
+          ready: subscription.ready.then(() => undefined),
+          release: () => {
+            controller.abort();
+            return subscription.release();
+          },
+        };
+      });
+      const release = () => owned.release();
+      return Object.assign(() => void release().catch(() => undefined), {
+        ready: owned.ready,
+        release,
+      });
+    },
+  };
+
   return {
     dispose,
     hosts: createHostActions(daemonClient, { own, signal: lifetime.signal, api: createPaseoApi }),
     observeEvents,
+    plugins,
     terminals,
     projects: {
       list: (options) => daemonClient.listProjects(options),

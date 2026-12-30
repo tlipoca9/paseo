@@ -67,6 +67,16 @@ export interface PluginSettings<Schema extends ZodType> {
 }
 
 export interface PluginServerContext extends PluginLifecycleRegistration {
+  /**
+   * Connected host Paseo SDK available during server startup, before any RPC or hook runs.
+   * Undefined on older hosts that only expose `paseo` inside handler/hook contexts.
+   */
+  readonly paseo?: PluginServerPaseoApi;
+  /**
+   * Resolves once the host daemon has restored its persistent agent message queues and dispatched
+   * restart recovery. Resolves immediately for plugins loaded after daemon startup.
+   */
+  readonly daemonReady?: Promise<void>;
   registerSettings<Schema extends ZodType>(
     definition: import("../settings.js").SettingsDefinition<Schema>,
   ): PluginSettings<Schema>;

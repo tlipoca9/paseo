@@ -116,13 +116,15 @@ const FAST_WORKER_REQUEST_VALIDATORS: Record<string, (record: Record<string, unk
       typeof record.isBinary === "boolean" &&
       (typeof record.data === "string" || record.data instanceof Uint8Array),
     paseo_close: (record) => Object.keys(record).length === 1,
+    daemon_ready: (record) => Object.keys(record).length === 1,
     shutdown: (record) => Object.keys(record).length === 1,
     initialize: (record) =>
       isNonEmptyString(record.pluginId) &&
       typeof record.bundle === "string" &&
       typeof record.appVersion === "string" &&
       typeof record.pluginDirectory === "string" &&
-      (record.settingsDirectory === undefined || typeof record.settingsDirectory === "string"),
+      (record.settingsDirectory === undefined || typeof record.settingsDirectory === "string") &&
+      (record.daemonReady === undefined || typeof record.daemonReady === "boolean"),
     "usage.fetch": (record) =>
       typeof record.requestId === "string" && typeof record.sourceId === "string",
     "tool.cancel": (record) => typeof record.requestId === "string",
@@ -274,6 +276,17 @@ export function createPluginWorker(options: {
   const search = createSessionSearch(channel);
   let paseo: PluginServerPaseoApi | null = null;
   let stopping = false;
+  let resolveDaemonReady: (() => void) | null = null;
+  let daemonReadyResolved = false;
+  const daemonReady = new Promise<void>((resolve) => {
+    resolveDaemonReady = resolve;
+  });
+  function markDaemonReady(): void {
+    if (daemonReadyResolved) return;
+    daemonReadyResolved = true;
+    resolveDaemonReady?.();
+    resolveDaemonReady = null;
+  }
   function send(message: PluginProcessMessage): void {
     channel.send(message);
   }
@@ -817,7 +830,10 @@ export function createPluginWorker(options: {
           send({ type: "settings.changed", settingsId }),
         )
       : null;
+    if (message.daemonReady !== false) markDaemonReady();
     const contributedCleanup = contribute({
+      paseo,
+      daemonReady,
       handle,
       registerProvider,
       registerUsageSource,
@@ -1214,6 +1230,10 @@ export function createPluginWorker(options: {
         await paseo?.dispose().catch((failure) => logError("Plugin API cleanup failed", failure));
         await daemonClient?.close().catch(() => undefined);
       });
+      return;
+    }
+    if (message.type === "daemon_ready") {
+      if (!stopping) markDaemonReady();
       return;
     }
     if (message.type === "shutdown") {

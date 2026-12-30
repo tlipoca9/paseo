@@ -7980,7 +7980,12 @@ export class DaemonClientCore {
    * A `Uint8Array` input or output crosses the wire as a binary frame. Any other value is JSON and
    * must not contain a `Uint8Array`.
    */
-  async invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown> {
+  async invokePluginRpc(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    options?: { timeout?: number },
+  ): Promise<unknown> {
     assertPluginWireValue(input, "input");
     const requestId = this.createRequestId();
     if (!(input instanceof Uint8Array)) {
@@ -7994,6 +7999,7 @@ export class DaemonClientCore {
           input,
         },
         responseType: "plugin.rpc.invoke.response",
+        ...(options?.timeout !== undefined ? { timeout: options.timeout } : {}),
       });
       return payload.output;
     }
@@ -8003,6 +8009,7 @@ export class DaemonClientCore {
       requestId,
       message: { type: "plugin.rpc.invoke.request", requestId, pluginId, method, input: null },
       responseType: "plugin.rpc.invoke.response",
+      ...(options?.timeout !== undefined ? { timeout: options.timeout } : {}),
       options: { skipQueue: true },
       transmit: () => this.sendBinaryFrame(frame),
     });

@@ -799,6 +799,7 @@ async function assemblePaseoDaemon({
     settingsDirectory: path.join(config.paseoHome, "plugin-settings"),
     compileCacheDirectory: path.join(config.paseoHome, "cache", "plugins"),
     circuitBreakerPath: path.join(config.paseoHome, "runtime", "plugin-circuit-breaker.json"),
+    deferDaemonReady: true,
   });
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
@@ -2330,6 +2331,7 @@ async function assemblePaseoDaemon({
                 restartRecovery.waitForResume(agentId, new AbortController().signal),
             });
             restartRecovery.resumePending();
+            pluginRuntime.markDaemonReady();
             await finishSubscriptions.start();
             await changeRequestWatches.start();
             await listeners.apply(config.listen);

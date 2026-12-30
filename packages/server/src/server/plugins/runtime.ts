@@ -272,6 +272,7 @@ export interface PluginRuntimeDependencies {
   sessionHost?: PluginPaseoSessionHost;
   activityRegistry?: PluginActivityHostPort;
   activityStopTimeoutMs?: number;
+  deferDaemonReady?: boolean;
 }
 
 interface PluginLogTail {
@@ -448,6 +449,8 @@ function send(child: PluginChild, message: PluginProcessRequest): Promise<void> 
 class CorePluginRuntime {
   protected readonly supervisor: PluginHostSupervisor;
   private readonly plugins = new Map<string, LoadedPlugin>();
+  private readonly liveChildren = new Set<PluginChild>();
+  private daemonReady: boolean;
   private readonly pendingEvents = new Set<Promise<void>>();
   private readonly logTails = new Map<string, PluginLogTail>();
   private readonly logger: pino.Logger;
@@ -464,6 +467,7 @@ class CorePluginRuntime {
     private readonly daemonVersion: string,
     private readonly dependencies: PluginRuntimeDependencies = {},
   ) {
+    this.daemonReady = dependencies.deferDaemonReady !== true;
     this.logger = logger.child({ module: "plugins" });
     this.spawnChild = dependencies.spawnChild ?? spawnPluginChild;
     this.supervisor = new PluginHostSupervisor({
@@ -1357,6 +1361,16 @@ class CorePluginRuntime {
     }).finally(endRequest);
   }
 
+  markDaemonReady(): void {
+    if (this.daemonReady) return;
+    this.daemonReady = true;
+    for (const child of this.liveChildren) {
+      if (!child.killed && child.connected) {
+        void send(child, { type: "daemon_ready" }).catch(() => undefined);
+      }
+    }
+  }
+
   async stopAll(): Promise<void> {
     const loaded = [...this.plugins.values()];
     this.plugins.clear();
@@ -1516,6 +1530,7 @@ class CorePluginRuntime {
             }
           });
           child.on("close", () => {
+            this.liveChildren.delete(child);
             session.socket.peerClosed();
             if (!loaded) {
               preReadyActivityBuffer.length = 0;
@@ -1524,6 +1539,8 @@ class CorePluginRuntime {
             }
             void this.handleChildClose(loaded);
           });
+          const daemonReadyAtInit = this.daemonReady;
+          this.liveChildren.add(child);
           void send(child, {
             type: "initialize",
             pluginId,
@@ -1533,10 +1550,15 @@ class CorePluginRuntime {
             settingsDirectory: this.dependencies.settingsDirectory
               ? path.join(this.dependencies.settingsDirectory, pluginId)
               : undefined,
+            daemonReady: daemonReadyAtInit,
           }).catch(fail);
+          if (!daemonReadyAtInit && this.daemonReady && !child.killed && child.connected) {
+            void send(child, { type: "daemon_ready" }).catch(() => undefined);
+          }
         },
       );
     } catch (error) {
+      this.liveChildren.delete(child);
       preReadyActivityBuffer.length = 0;
       session.socket.close();
       await sessionAttachment.closed;

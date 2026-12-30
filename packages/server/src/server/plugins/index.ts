@@ -96,6 +96,7 @@ interface PluginRuntimePort {
   resetPluginCircuitBreaker?(pluginId: string): boolean;
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void;
+  markDaemonReady?(): void;
   bindActivityRegistry?(registry: Parameters<PluginRuntime["bindActivityRegistry"]>[0]): void;
   stopPluginActivity?: PluginRuntime["stopPluginActivity"];
 }
@@ -113,6 +114,7 @@ interface PluginServiceDependencies {
   runtime?: PluginRuntimePort;
   managedSources?: ManagedPluginSources;
   builtinPlugins?: BuiltinPluginLoader;
+  deferDaemonReady?: boolean;
 }
 
 function resolvePluginStatus(input: {
@@ -188,6 +190,7 @@ export class PluginService {
         compileCache: dependencies.compileCache,
         circuitBreakerPath: dependencies.circuitBreakerPath,
         circuitBreakerStore: dependencies.circuitBreakerStore,
+        deferDaemonReady: dependencies.deferDaemonReady,
         onSettingsChanged: (pluginId, settingsId) => {
           for (const listener of this.settingsListeners) listener(pluginId, settingsId);
         },
@@ -330,6 +333,10 @@ export class PluginService {
 
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void {
     this.runtime.bindPaseoSessionHost(sessionHost);
+  }
+
+  markDaemonReady(): void {
+    this.runtime.markDaemonReady?.();
   }
 
   bindActivityRegistry(registry: Parameters<PluginRuntime["bindActivityRegistry"]>[0]): void {
